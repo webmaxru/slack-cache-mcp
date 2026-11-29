@@ -1810,6 +1810,15 @@ class SqliteRepository:
                 if force_fields:
                     if incoming is None:
                         return current
+                    # Do not regress a newer genuine field clock with an older repair.
+                    current_clock = field_hlcs.get(field)
+                    if (
+                        current is not None
+                        and current_clock
+                        and current_clock != _UNKNOWN_FIELD_HLC
+                        and not _hlc_dominates(hlc, current_clock)
+                    ):
+                        return current
                     forced = (
                         incoming_field_hlcs.get(field)
                         if incoming_field_hlcs is not None
@@ -1925,6 +1934,7 @@ class SqliteRepository:
         incoming_field_hlcs: dict[str, str] | None = None,
         force_fields: bool = False,
         fill_nulls_only: bool = False,
+        associate_workspace: bool = True,
     ) -> None:
         # Redux stub placeholders must never create/overwrite directory rows or
         # channel_workspaces associations (defense in depth vs extract filter).
@@ -1998,6 +2008,15 @@ class SqliteRepository:
                         return incoming
                     if force_fields:
                         if incoming is None:
+                            return current
+                        # Do not regress a newer genuine field clock with an older repair.
+                        current_clock = field_hlcs.get(field)
+                        if (
+                            current is not None
+                            and current_clock
+                            and current_clock != _UNKNOWN_FIELD_HLC
+                            and not _hlc_dominates(hlc, current_clock)
+                        ):
                             return current
                         forced = (
                             incoming_field_hlcs.get(field)
@@ -2091,13 +2110,14 @@ class SqliteRepository:
                         ch.channel_id,
                     ),
                 )
-            self._conn.execute(
-                """
-                INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
-                VALUES (?, ?)
-                """,
-                (ch.channel_id, ch.workspace_key),
-            )
+            if associate_workspace:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
+                    VALUES (?, ?)
+                    """,
+                    (ch.channel_id, ch.workspace_key),
+                )
             if ch.name:
                 self._conn.execute(
                     """
@@ -2134,6 +2154,7 @@ class SqliteRepository:
                         payload={
                             "channel_id": stored["channel_id"],
                             "workspace_key": stored["workspace_key"],
+                            "observed_workspace_key": ch.workspace_key,
                             "workspace_keys": ws_keys,
                             "aliases": [a["name"] for a in aliases],
                             "alias_records": aliases,
@@ -2200,13 +2221,14 @@ class SqliteRepository:
                 hlc,
             ),
         )
-        self._conn.execute(
-            """
-            INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
-            VALUES (?, ?)
-            """,
-            (ch.channel_id, ch.workspace_key),
-        )
+        if associate_workspace:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
+                VALUES (?, ?)
+                """,
+                (ch.channel_id, ch.workspace_key),
+            )
         if ch.name:
             self._conn.execute(
                 """
@@ -2224,6 +2246,7 @@ class SqliteRepository:
                 payload={
                     "channel_id": ch.channel_id,
                     "workspace_key": ch.workspace_key,
+                    "observed_workspace_key": ch.workspace_key,
                     "context_team_id": ch.context_team_id,
                     "name": ch.name,
                     "kind": ch.kind,
@@ -2240,7 +2263,6 @@ class SqliteRepository:
             )
         if commit:
             self._conn.commit()
-
     def upsert_user(
         self,
         user: User,
@@ -2323,6 +2345,15 @@ class SqliteRepository:
                         return incoming
                     if force_fields:
                         if incoming is None:
+                            return current
+                        # Do not regress a newer genuine field clock with an older repair.
+                        current_clock = field_hlcs.get(field)
+                        if (
+                            current is not None
+                            and current_clock
+                            and current_clock != _UNKNOWN_FIELD_HLC
+                            and not _hlc_dominates(hlc, current_clock)
+                        ):
                             return current
                         forced = (
                             incoming_field_hlcs.get(field)
@@ -3603,15 +3634,19 @@ class SqliteRepository:
 
     @staticmethod
     def _workspace_keys_from_payloads(payloads: list[dict[str, Any]]) -> list[str]:
-        """Collect home workspace_keys from non-stub observations only.
+        """Collect observing workspaces from non-stub sightings.
 
-        Do not trust accumulated ``workspace_keys`` snapshots — those may already
-        include stub-only associations written into earlier change_log rows.
+        Prefer ``observed_workspace_key`` (the workspace that extracted the channel).
+        Fall back to primary ``workspace_key`` for older log rows. Never trust the
+        accumulated ``workspace_keys`` snapshot (may include stub-only links).
         """
         keys: list[str] = []
         seen: set[str] = set()
         for payload in payloads:
-            wk = payload.get("workspace_key")
+            observed = payload.get("observed_workspace_key")
+            wk = observed if isinstance(observed, str) and observed else payload.get(
+                "workspace_key"
+            )
             if isinstance(wk, str) and wk and wk not in seen:
                 seen.add(wk)
                 keys.append(wk)
@@ -3645,6 +3680,20 @@ class SqliteRepository:
         ).fetchone()
         if stored is None:
             return
+        # Persist local repair marker so older peer repairs cannot undo this reset.
+        field_hlcs = _load_field_hlcs(stored["field_hlcs_json"])
+        prev_repair = field_hlcs.get(_REPAIR_HLC_KEY)
+        if not prev_repair or _hlc_dominates(hlc, prev_repair):
+            field_hlcs[_REPAIR_HLC_KEY] = hlc
+            self._conn.execute(
+                "UPDATE channels SET field_hlcs_json=? WHERE channel_id=?",
+                (_dump_field_hlcs(field_hlcs), channel_id),
+            )
+            stored = self._conn.execute(
+                "SELECT * FROM channels WHERE channel_id=?", (channel_id,)
+            ).fetchone()
+            if stored is None:
+                return
         aliases = [
             {"name": row["name"], "first_seen": row["first_seen"]}
             for row in self._conn.execute(

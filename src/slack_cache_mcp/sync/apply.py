@@ -371,6 +371,9 @@ def _apply_channel(
         row_hlc=hlc,
         existing_field_hlcs=_load_field_hlcs(existing["field_hlcs_json"] if existing else None),
     )
+    # Association membership is handled below (reset vs union). Avoid upsert's
+    # INSERT OR IGNORE so rejected repairs cannot sneak a workspace link back in.
+    do_reset = bool(payload.get("workspace_keys_reset") and force_fields)
     repo.upsert_channel(
         ch,
         hlc,
@@ -381,16 +384,18 @@ def _apply_channel(
         incoming_field_hlcs=clocks,
         force_fields=force_fields,
         fill_nulls_only=fill_nulls_only,
+        associate_workspace=False,
     )
     ws_keys = [
         wk
         for wk in (payload.get("workspace_keys") or [])
         if isinstance(wk, str) and wk
     ]
-    # Association reset is only convergent when this row's clock_repair won
-    # (force_fields). Rejected/obsolete repairs must not clobber a newer set;
-    # ordinary payloads only union.
-    if payload.get("workspace_keys_reset") and force_fields:
+    observed = payload.get("observed_workspace_key")
+    if isinstance(observed, str) and observed and observed not in ws_keys:
+        ws_keys.append(observed)
+    # Association reset is only convergent when this row's clock_repair won.
+    if do_reset:
         repo._conn.execute(  # noqa: SLF001
             "DELETE FROM channel_workspaces WHERE channel_id=?",
             (ch.channel_id,),
@@ -404,14 +409,26 @@ def _apply_channel(
                 (ch.channel_id, wk),
             )
     elif not fill_nulls_only:
-        for wk in ws_keys:
-            repo._conn.execute(  # noqa: SLF001
-                """
-                INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
-                VALUES (?, ?)
-                """,
-                (ch.channel_id, wk),
-            )
+        # After a newer association repair, older ordinary snapshots must not
+        # re-union removed links.
+        existing = repo._conn.execute(  # noqa: SLF001
+            "SELECT field_hlcs_json FROM channels WHERE channel_id=?",
+            (ch.channel_id,),
+        ).fetchone()
+        repair_clock = _load_field_hlcs(
+            existing["field_hlcs_json"] if existing else None
+        ).get(_REPAIR_HLC_KEY)
+        if repair_clock and not _hlc_dominates(hlc, repair_clock):
+            pass
+        else:
+            for wk in ws_keys:
+                repo._conn.execute(  # noqa: SLF001
+                    """
+                    INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
+                    VALUES (?, ?)
+                    """,
+                    (ch.channel_id, wk),
+                )
     alias_items: list[Any] = []
     if isinstance(payload.get("alias_records"), list):
         alias_items.extend(payload["alias_records"])
