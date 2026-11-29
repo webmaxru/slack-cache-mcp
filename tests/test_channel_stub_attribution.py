@@ -248,7 +248,9 @@ def test_repair_deletes_stub_only_channels(tmp_path: Path) -> None:
 
 
 def test_repair_cleans_stale_stub_associations_after_real_overwrite(tmp_path: Path) -> None:
-    """If raw is later real but channel_workspaces still has a stub workspace, drop it."""
+    """Stub association must not stick even if later real upserts logged it in workspace_keys."""
+    import json as _json
+
     db = tmp_path / "archive.db"
     repo = SqliteRepository(db, read_only=False)
     device = "01TESTDEVICE00000000000002"
@@ -272,12 +274,14 @@ def test_repair_cleans_stale_stub_associations_after_real_overwrite(tmp_path: Pa
         raw={"id": "CSHARED", "name": "shared", "is_private": True, "isNonExistent": False},
     )
     repo.upsert_channel(home, clock.now(), "2026-01-01T00:00:00Z", device_id=device)
-    # Poison association as if a stub workspace linked it, then raw recovered.
+    # Poison association as if a stub workspace linked it.
     repo._conn.execute(  # noqa: SLF001
         "INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key) VALUES (?, ?)",
         ("CSHARED", "EOTHER"),
     )
     repo._conn.commit()  # noqa: SLF001
+    # Later real upsert snapshots both associations into change_log.workspace_keys.
+    repo.upsert_channel(home, clock.now(), "2026-01-02T00:00:00Z", device_id=device)
 
     stats = repo.repair_nonexistent_channel_stubs(device_id=device)
     assert stats["associations_fixed"] == 1
@@ -289,7 +293,6 @@ def test_repair_cleans_stale_stub_associations_after_real_overwrite(tmp_path: Pa
         )
     }
     assert wks == {"EHOME"}
-    # Peer-facing repair carries an authoritative reset.
     last = repo._conn.execute(  # noqa: SLF001
         """
         SELECT payload_json FROM change_log
@@ -297,8 +300,6 @@ def test_repair_cleans_stale_stub_associations_after_real_overwrite(tmp_path: Pa
         ORDER BY seq DESC LIMIT 1
         """
     ).fetchone()
-    import json as _json
-
     payload = _json.loads(last["payload_json"])
     assert payload.get("workspace_keys_reset") is True
     assert payload.get("clock_repair") is True

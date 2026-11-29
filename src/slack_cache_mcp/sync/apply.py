@@ -387,8 +387,10 @@ def _apply_channel(
         for wk in (payload.get("workspace_keys") or [])
         if isinstance(wk, str) and wk
     ]
-    if payload.get("workspace_keys_reset"):
-        # Authoritative replacement (stub-association repair); do not union leftovers.
+    # Association reset is only convergent when this row's clock_repair won
+    # (force_fields). Rejected/obsolete repairs must not clobber a newer set;
+    # ordinary payloads only union.
+    if payload.get("workspace_keys_reset") and force_fields:
         repo._conn.execute(  # noqa: SLF001
             "DELETE FROM channel_workspaces WHERE channel_id=?",
             (ch.channel_id,),
@@ -401,8 +403,7 @@ def _apply_channel(
                 """,
                 (ch.channel_id, wk),
             )
-    else:
-        # Union observations independent of the LWW projection.
+    elif not fill_nulls_only:
         for wk in ws_keys:
             repo._conn.execute(  # noqa: SLF001
                 """

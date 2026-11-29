@@ -2041,9 +2041,19 @@ class SqliteRepository:
                     repair_hlc = incoming_field_hlcs.get(_REPAIR_HLC_KEY)
                     if repair_hlc:
                         field_hlcs[_REPAIR_HLC_KEY] = repair_hlc
-                # force_fields (clock_repair) must also replace kind/raw/flags, not only
-                # sparse nullable columns — otherwise a later stub HLC leaves poison raw.
-                row_wins = force_fields or _hlc_dominates(hlc, existing["updated_hlc"])
+                # Normal LWW for kind/raw/flags. force_fields may only override when the
+                # stored raw is still an isNonExistent stub (do not rewind newer real rows).
+                row_wins = _hlc_dominates(hlc, existing["updated_hlc"])
+                if force_fields and not row_wins:
+                    try:
+                        existing_raw = json.loads(existing["raw_json"] or "{}")
+                    except json.JSONDecodeError:
+                        existing_raw = {}
+                    if isinstance(existing_raw, dict) and (
+                        existing_raw.get("isNonExistent")
+                        or existing_raw.get("is_non_existent")
+                    ):
+                        row_wins = True
                 kind = ch.kind if row_wins else existing["kind"]
                 is_ext_shared = (
                     (1 if ch.is_ext_shared else 0) if row_wins else existing["is_ext_shared"]
@@ -3553,13 +3563,18 @@ class SqliteRepository:
     def _nonstub_channel_payloads(
         self, channel_id: str
     ) -> list[dict[str, Any]]:
-        """Return non-stub channel change_log payloads newest-first."""
-        out: list[dict[str, Any]] = []
+        """Return non-stub channel change_log payloads ordered by row HLC (desc).
+
+        ``seq`` is local arrival order and is not used — sync can insert an older
+        peer fact after a newer one.
+        """
+        from slack_cache_mcp.ingest.hlc import parse_hlc
+
+        scored: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
         for log in self._conn.execute(
             """
-            SELECT payload_json FROM change_log
+            SELECT hlc, payload_json FROM change_log
             WHERE entity='channel' AND entity_key=?
-            ORDER BY seq DESC
             """,
             (channel_id,),
         ):
@@ -3577,24 +3592,29 @@ class SqliteRepository:
                 continue
             if not payload.get("name") and str(payload.get("kind") or "unknown") == "unknown":
                 continue
-            out.append(payload)
-        return out
+            hlc_s = str(log["hlc"] or "")
+            try:
+                score = parse_hlc(hlc_s)
+            except ValueError:
+                score = (0, 0, hlc_s)
+            scored.append((score, payload))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [payload for _score, payload in scored]
 
     @staticmethod
     def _workspace_keys_from_payloads(payloads: list[dict[str, Any]]) -> list[str]:
+        """Collect home workspace_keys from non-stub observations only.
+
+        Do not trust accumulated ``workspace_keys`` snapshots — those may already
+        include stub-only associations written into earlier change_log rows.
+        """
         keys: list[str] = []
         seen: set[str] = set()
         for payload in payloads:
-            candidates: list[Any] = []
             wk = payload.get("workspace_key")
-            if isinstance(wk, str) and wk:
-                candidates.append(wk)
-            for item in payload.get("workspace_keys") or []:
-                candidates.append(item)
-            for item in candidates:
-                if isinstance(item, str) and item and item not in seen:
-                    seen.add(item)
-                    keys.append(item)
+            if isinstance(wk, str) and wk and wk not in seen:
+                seen.add(wk)
+                keys.append(wk)
         return keys
 
     def _replace_channel_workspaces(
