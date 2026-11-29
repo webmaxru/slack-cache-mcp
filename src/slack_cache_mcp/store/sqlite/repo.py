@@ -58,7 +58,9 @@ _DIRECTORY_CLOCK_EPOCH_META = "directory_clock_epoch"
 _DIRECTORY_CLOCK_EPOCH_REPAIR = 1
 # Internal field-map key: last winning clock_repair HLC (not a Slack field).
 _REPAIR_HLC_KEY = "_repair_hlc"
-
+# Distinct marker for stub-association resets so directory clock_repair backfills
+# do not permanently block legacy workspace_keys unions.
+_ASSOC_REPAIR_HLC_KEY = "_assoc_repair_hlc"
 
 def _hlc_dominates(incoming: str, existing: str | None) -> bool:
     """True when ``incoming`` should win field-level LWW (tie → device_id lex)."""
@@ -3674,24 +3676,63 @@ class SqliteRepository:
         scored.sort(key=lambda item: item[0], reverse=True)
         return [payload for _score, payload in scored]
 
-    @staticmethod
-    def _workspace_keys_from_payloads(payloads: list[dict[str, Any]]) -> list[str]:
-        """Collect observing workspaces from non-stub sightings.
+    def _stub_observed_workspaces(self, channel_id: str) -> set[str]:
+        """Workspaces that only appeared via isNonExistent stub channel facts."""
+        out: set[str] = set()
+        for log in self._conn.execute(
+            """
+            SELECT payload_json FROM change_log
+            WHERE entity='channel' AND entity_key=?
+            """,
+            (channel_id,),
+        ):
+            try:
+                payload = json.loads(log["payload_json"] or "{}")
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            raw_candidate = payload.get("raw")
+            praw: dict[str, Any] = (
+                raw_candidate if isinstance(raw_candidate, dict) else {}
+            )
+            if not (praw.get("isNonExistent") or praw.get("is_non_existent")):
+                continue
+            for key in (
+                payload.get("observed_workspace_key"),
+                payload.get("workspace_key"),
+            ):
+                if isinstance(key, str) and key:
+                    out.add(key)
+        return out
+
+    def _workspace_keys_from_payloads(
+        self, payloads: list[dict[str, Any]], *, stub_workspaces: set[str] | None = None
+    ) -> list[str]:
+        """Collect workspaces from non-stub sightings.
 
         Prefer ``observed_workspace_key`` (the workspace that extracted the channel).
-        Fall back to primary ``workspace_key`` for older log rows. Never trust the
-        accumulated ``workspace_keys`` snapshot (may include stub-only links).
+        Fall back to primary ``workspace_key`` for older log rows. Also keep
+        ``workspace_keys`` entries that are not known stub-only workspaces so
+        legitimate shared-channel memberships from backfill survive rebuild.
         """
+        banned = stub_workspaces or set()
         keys: list[str] = []
         seen: set[str] = set()
-        for payload in payloads:
-            observed = payload.get("observed_workspace_key")
-            wk = observed if isinstance(observed, str) and observed else payload.get(
-                "workspace_key"
-            )
-            if isinstance(wk, str) and wk and wk not in seen:
+
+        def _add(wk: object) -> None:
+            if isinstance(wk, str) and wk and wk not in seen and wk not in banned:
                 seen.add(wk)
                 keys.append(wk)
+
+        for payload in payloads:
+            observed = payload.get("observed_workspace_key")
+            if isinstance(observed, str) and observed:
+                _add(observed)
+            else:
+                _add(payload.get("workspace_key"))
+            for item in payload.get("workspace_keys") or []:
+                _add(item)
         return keys
 
     def _replace_channel_workspaces(
@@ -3722,10 +3763,12 @@ class SqliteRepository:
         ).fetchone()
         if stored is None:
             return
-        # Persist local repair marker so older peer repairs cannot undo this reset.
+        # Persist association-repair marker so older peer repairs / legacy unions
+        # cannot undo this reset (distinct from directory clock_repair).
         field_hlcs = _load_field_hlcs(stored["field_hlcs_json"])
-        prev_repair = field_hlcs.get(_REPAIR_HLC_KEY)
-        if not prev_repair or _hlc_dominates(hlc, prev_repair):
+        prev_assoc = field_hlcs.get(_ASSOC_REPAIR_HLC_KEY)
+        if not prev_assoc or _hlc_dominates(hlc, prev_assoc):
+            field_hlcs[_ASSOC_REPAIR_HLC_KEY] = hlc
             field_hlcs[_REPAIR_HLC_KEY] = hlc
             self._conn.execute(
                 "UPDATE channels SET field_hlcs_json=? WHERE channel_id=?",
@@ -3832,7 +3875,10 @@ class SqliteRepository:
             )
             payloads = self._nonstub_channel_payloads(cid)
             good = payloads[0] if payloads else None
-            allowed = self._workspace_keys_from_payloads(payloads)
+            stub_ws = self._stub_observed_workspaces(cid)
+            allowed = self._workspace_keys_from_payloads(
+                payloads, stub_workspaces=stub_ws
+            )
             if not allowed and crow["workspace_key"] and not is_stub:
                 allowed = [str(crow["workspace_key"])]
 
@@ -3926,19 +3972,22 @@ class SqliteRepository:
                     (cid,),
                 )
             }
-            if current == set(allowed):
-                continue
             if crow["updated_hlc"]:
                 clock.observe(str(crow["updated_hlc"]))
             hlc = clock.now()
-            self._replace_channel_workspaces(cid, allowed)
+            if current != set(allowed):
+                self._replace_channel_workspaces(cid, allowed)
+                associations_fixed += 1
+            elif not stub_ws:
+                continue
+            # Associations already clean, but stub history exists: still stamp
+            # _assoc_repair_hlc so later legacy workspace_keys unions cannot re-add stubs.
             self._emit_channel_association_repair(
                 channel_id=cid,
                 device_id=device_id,
                 hlc=hlc,
                 workspace_keys=allowed,
             )
-            associations_fixed += 1
 
         if commit:
             self._conn.commit()

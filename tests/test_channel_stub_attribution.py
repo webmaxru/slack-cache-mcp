@@ -274,7 +274,23 @@ def test_repair_cleans_stale_stub_associations_after_real_overwrite(tmp_path: Pa
         raw={"id": "CSHARED", "name": "shared", "is_private": True, "isNonExistent": False},
     )
     repo.upsert_channel(home, clock.now(), "2026-01-01T00:00:00Z", device_id=device)
-    # Poison association as if a stub workspace linked it.
+    # Record a historical stub sighting from EOTHER, then a poisoned association.
+    stub_hlc = clock.now()
+    repo.append_entity_change(
+        hlc=stub_hlc,
+        device_id=device,
+        entity="channel",
+        entity_key="CSHARED",
+        payload={
+            "channel_id": "CSHARED",
+            "workspace_key": "EOTHER",
+            "observed_workspace_key": "EOTHER",
+            "workspace_keys": ["EHOME", "EOTHER"],
+            "name": None,
+            "kind": "unknown",
+            "raw": {"id": "CSHARED", "isNonExistent": True},
+        },
+    )
     repo._conn.execute(  # noqa: SLF001
         "INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key) VALUES (?, ?)",
         ("CSHARED", "EOTHER"),

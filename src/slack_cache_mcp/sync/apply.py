@@ -10,6 +10,7 @@ from slack_cache_mcp.desktop.sanitize import sanitize
 from slack_cache_mcp.domain.models import Channel, MessageObservation, User, Workspace
 from slack_cache_mcp.ingest.hlc import HLC
 from slack_cache_mcp.store.sqlite.repo import (
+    _ASSOC_REPAIR_HLC_KEY,
     _REPAIR_HLC_KEY,
     SqliteRepository,
     _hlc_dominates,
@@ -429,15 +430,16 @@ def _apply_channel(
             "SELECT field_hlcs_json FROM channels WHERE channel_id=?",
             (ch.channel_id,),
         ).fetchone()
-        repair_clock = _load_field_hlcs(
+        field_map = _load_field_hlcs(
             existing2["field_hlcs_json"] if existing2 else None
-        ).get(_REPAIR_HLC_KEY)
-        # After a newer association repair, older ordinary snapshots must not
-        # re-union removed links.
-        blocked_by_repair = bool(
-            repair_clock and not _hlc_dominates(hlc, repair_clock)
         )
-        if blocked_by_repair:
+        assoc_repair_clock = field_map.get(_ASSOC_REPAIR_HLC_KEY)
+        # After a newer stub-association repair, older ordinary snapshots must not
+        # re-union removed links. Directory-only clock_repair must not block this.
+        blocked_by_assoc_repair = bool(
+            assoc_repair_clock and not _hlc_dominates(hlc, assoc_repair_clock)
+        )
+        if blocked_by_assoc_repair:
             pass
         elif has_explicit_observed:
             repo._conn.execute(  # noqa: SLF001
@@ -447,10 +449,10 @@ def _apply_channel(
                 """,
                 (ch.channel_id, observed_raw),
             )
-        elif not repair_clock:
+        elif not assoc_repair_clock:
             # Legacy/backfill: no observed_workspace_key. Prefer workspace_keys;
             # fall back to primary. Also allow lower-epoch (fill_nulls_only) rows
-            # to contribute associations as a G-set until a stub-repair runs.
+            # to contribute associations as a G-set until a stub-assoc repair runs.
             legacy_keys = assoc_keys if assoc_keys else (
                 [primary_wk] if primary_wk else []
             )
