@@ -58,7 +58,9 @@ _DIRECTORY_CLOCK_EPOCH_META = "directory_clock_epoch"
 _DIRECTORY_CLOCK_EPOCH_REPAIR = 1
 # Internal field-map key: last winning clock_repair HLC (not a Slack field).
 _REPAIR_HLC_KEY = "_repair_hlc"
-
+# Distinct marker for stub-association resets so directory clock_repair backfills
+# do not permanently block legacy workspace_keys unions.
+_ASSOC_REPAIR_HLC_KEY = "_assoc_repair_hlc"
 
 def _hlc_dominates(incoming: str, existing: str | None) -> bool:
     """True when ``incoming`` should win field-level LWW (tie → device_id lex)."""
@@ -1810,12 +1812,33 @@ class SqliteRepository:
                 if force_fields:
                     if incoming is None:
                         return current
+                    incoming_clock = hlc
+                    if incoming_field_hlcs is not None and incoming_field_hlcs.get(field):
+                        incoming_clock = incoming_field_hlcs[field]
+                    current_clock = field_hlcs.get(field)
+                    if (
+                        current is not None
+                        and current_clock
+                        and current_clock != _UNKNOWN_FIELD_HLC
+                        and not _hlc_dominates(incoming_clock, current_clock)
+                    ):
+                        return current
                     forced = (
                         incoming_field_hlcs.get(field)
                         if incoming_field_hlcs is not None
                         else None
                     )
-                    field_hlcs[field] = forced if forced else _UNKNOWN_FIELD_HLC
+                    if not forced:
+                        if current is not None:
+                            cur_clock = field_hlcs.get(field)
+                            if cur_clock in (None, _UNKNOWN_FIELD_HLC):
+                                if str(incoming) > str(current):
+                                    field_hlcs[field] = _UNKNOWN_FIELD_HLC
+                                    return incoming
+                            return current
+                        field_hlcs[field] = _UNKNOWN_FIELD_HLC
+                        return incoming
+                    field_hlcs[field] = forced
                     return incoming
                 if incoming_field_hlcs is not None:
                     clock_in: str | None = incoming_field_hlcs.get(field)
@@ -1925,7 +1948,12 @@ class SqliteRepository:
         incoming_field_hlcs: dict[str, str] | None = None,
         force_fields: bool = False,
         fill_nulls_only: bool = False,
+        associate_workspace: bool = True,
     ) -> None:
+        # Redux stub placeholders must never create/overwrite directory rows or
+        # channel_workspaces associations (defense in depth vs extract filter).
+        if ch.raw.get("isNonExistent") or ch.raw.get("is_non_existent"):
+            return
         raw = json.dumps(ch.raw, ensure_ascii=False)
         if hlc_lww:
             existing = self._conn.execute(
@@ -1995,12 +2023,36 @@ class SqliteRepository:
                     if force_fields:
                         if incoming is None:
                             return current
+                        # Compare the incoming field's own clock (not only row HLC).
+                        incoming_clock = hlc
+                        if incoming_field_hlcs is not None and incoming_field_hlcs.get(field):
+                            incoming_clock = incoming_field_hlcs[field]
+                        current_clock = field_hlcs.get(field)
+                        if (
+                            current is not None
+                            and current_clock
+                            and current_clock != _UNKNOWN_FIELD_HLC
+                            and not _hlc_dominates(incoming_clock, current_clock)
+                        ):
+                            return current
                         forced = (
                             incoming_field_hlcs.get(field)
                             if incoming_field_hlcs is not None
                             else None
                         )
-                        field_hlcs[field] = forced if forced else _UNKNOWN_FIELD_HLC
+                        if not forced:
+                            # Missing provenance: do not mint row-HLC authority.
+                            if current is not None:
+                                cur_clock = field_hlcs.get(field)
+                                if cur_clock in (None, _UNKNOWN_FIELD_HLC):
+                                    # Both unknown: deterministic value LWW.
+                                    if str(incoming) > str(current):
+                                        field_hlcs[field] = _UNKNOWN_FIELD_HLC
+                                        return incoming
+                                return current
+                            field_hlcs[field] = _UNKNOWN_FIELD_HLC
+                            return incoming
+                        field_hlcs[field] = forced
                         return incoming
                     if incoming_field_hlcs is not None:
                         clock_in: str | None = incoming_field_hlcs.get(field)
@@ -2037,7 +2089,19 @@ class SqliteRepository:
                     repair_hlc = incoming_field_hlcs.get(_REPAIR_HLC_KEY)
                     if repair_hlc:
                         field_hlcs[_REPAIR_HLC_KEY] = repair_hlc
+                # Normal LWW for kind/raw/flags. force_fields may only override when the
+                # stored raw is still an isNonExistent stub (do not rewind newer real rows).
                 row_wins = _hlc_dominates(hlc, existing["updated_hlc"])
+                if force_fields and not row_wins:
+                    try:
+                        existing_raw = json.loads(existing["raw_json"] or "{}")
+                    except json.JSONDecodeError:
+                        existing_raw = {}
+                    if isinstance(existing_raw, dict) and (
+                        existing_raw.get("isNonExistent")
+                        or existing_raw.get("is_non_existent")
+                    ):
+                        row_wins = True
                 kind = ch.kind if row_wins else existing["kind"]
                 is_ext_shared = (
                     (1 if ch.is_ext_shared else 0) if row_wins else existing["is_ext_shared"]
@@ -2075,13 +2139,14 @@ class SqliteRepository:
                         ch.channel_id,
                     ),
                 )
-            self._conn.execute(
-                """
-                INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
-                VALUES (?, ?)
-                """,
-                (ch.channel_id, ch.workspace_key),
-            )
+            if associate_workspace:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
+                    VALUES (?, ?)
+                    """,
+                    (ch.channel_id, ch.workspace_key),
+                )
             if ch.name:
                 self._conn.execute(
                     """
@@ -2118,6 +2183,7 @@ class SqliteRepository:
                         payload={
                             "channel_id": stored["channel_id"],
                             "workspace_key": stored["workspace_key"],
+                            "observed_workspace_key": ch.workspace_key,
                             "workspace_keys": ws_keys,
                             "aliases": [a["name"] for a in aliases],
                             "alias_records": aliases,
@@ -2184,13 +2250,14 @@ class SqliteRepository:
                 hlc,
             ),
         )
-        self._conn.execute(
-            """
-            INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
-            VALUES (?, ?)
-            """,
-            (ch.channel_id, ch.workspace_key),
-        )
+        if associate_workspace:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
+                VALUES (?, ?)
+                """,
+                (ch.channel_id, ch.workspace_key),
+            )
         if ch.name:
             self._conn.execute(
                 """
@@ -2208,6 +2275,7 @@ class SqliteRepository:
                 payload={
                     "channel_id": ch.channel_id,
                     "workspace_key": ch.workspace_key,
+                    "observed_workspace_key": ch.workspace_key,
                     "context_team_id": ch.context_team_id,
                     "name": ch.name,
                     "kind": ch.kind,
@@ -2224,7 +2292,6 @@ class SqliteRepository:
             )
         if commit:
             self._conn.commit()
-
     def upsert_user(
         self,
         user: User,
@@ -2308,12 +2375,36 @@ class SqliteRepository:
                     if force_fields:
                         if incoming is None:
                             return current
+                        # Compare the incoming field's own clock (not only row HLC).
+                        incoming_clock = hlc
+                        if incoming_field_hlcs is not None and incoming_field_hlcs.get(field):
+                            incoming_clock = incoming_field_hlcs[field]
+                        current_clock = field_hlcs.get(field)
+                        if (
+                            current is not None
+                            and current_clock
+                            and current_clock != _UNKNOWN_FIELD_HLC
+                            and not _hlc_dominates(incoming_clock, current_clock)
+                        ):
+                            return current
                         forced = (
                             incoming_field_hlcs.get(field)
                             if incoming_field_hlcs is not None
                             else None
                         )
-                        field_hlcs[field] = forced if forced else _UNKNOWN_FIELD_HLC
+                        if not forced:
+                            # Missing provenance: do not mint row-HLC authority.
+                            if current is not None:
+                                cur_clock = field_hlcs.get(field)
+                                if cur_clock in (None, _UNKNOWN_FIELD_HLC):
+                                    # Both unknown: deterministic value LWW.
+                                    if str(incoming) > str(current):
+                                        field_hlcs[field] = _UNKNOWN_FIELD_HLC
+                                        return incoming
+                                return current
+                            field_hlcs[field] = _UNKNOWN_FIELD_HLC
+                            return incoming
+                        field_hlcs[field] = forced
                         return incoming
                     if incoming_field_hlcs is not None:
                         clock_in: str | None = incoming_field_hlcs.get(field)
@@ -3081,8 +3172,13 @@ class SqliteRepository:
         sql = "SELECT c.* FROM channels c WHERE 1=1"
         params: list[Any] = []
         if workspace:
-            sql += " AND c.workspace_key=?"
-            params.append(workspace)
+            # Primary row or any channel_workspaces association (Slack Connect).
+            sql += (
+                " AND (c.workspace_key=? OR EXISTS ("
+                "SELECT 1 FROM channel_workspaces cw "
+                "WHERE cw.channel_id=c.channel_id AND cw.workspace_key=?))"
+            )
+            params.extend([workspace, workspace])
         if kinds:
             sql += f" AND c.kind IN ({','.join('?' for _ in kinds)})"
             params.extend(kinds)
@@ -3538,6 +3634,379 @@ class SqliteRepository:
         """
         rows = self._conn.execute(sql, [*fparams, limit]).fetchall()
         return [self._msg_dict(r) for r in rows]
+
+    def _nonstub_channel_payloads(
+        self, channel_id: str
+    ) -> list[dict[str, Any]]:
+        """Return non-stub channel change_log payloads ordered by row HLC (desc).
+
+        ``seq`` is local arrival order and is not used — sync can insert an older
+        peer fact after a newer one.
+        """
+        from slack_cache_mcp.ingest.hlc import parse_hlc
+
+        scored: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
+        for log in self._conn.execute(
+            """
+            SELECT hlc, payload_json FROM change_log
+            WHERE entity='channel' AND entity_key=?
+            """,
+            (channel_id,),
+        ):
+            try:
+                payload = json.loads(log["payload_json"] or "{}")
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            raw_candidate = payload.get("raw")
+            praw: dict[str, Any] = (
+                raw_candidate if isinstance(raw_candidate, dict) else {}
+            )
+            if praw.get("isNonExistent") or praw.get("is_non_existent"):
+                continue
+            if not payload.get("name") and str(payload.get("kind") or "unknown") == "unknown":
+                continue
+            hlc_s = str(log["hlc"] or "")
+            try:
+                score = parse_hlc(hlc_s)
+            except ValueError:
+                score = (0, 0, hlc_s)
+            scored.append((score, payload))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [payload for _score, payload in scored]
+
+    def _stub_observed_workspaces(self, channel_id: str) -> set[str]:
+        """Workspaces that only appeared via isNonExistent stub channel facts."""
+        out: set[str] = set()
+        for log in self._conn.execute(
+            """
+            SELECT payload_json FROM change_log
+            WHERE entity='channel' AND entity_key=?
+            """,
+            (channel_id,),
+        ):
+            try:
+                payload = json.loads(log["payload_json"] or "{}")
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            raw_candidate = payload.get("raw")
+            praw: dict[str, Any] = (
+                raw_candidate if isinstance(raw_candidate, dict) else {}
+            )
+            if not (praw.get("isNonExistent") or praw.get("is_non_existent")):
+                continue
+            for key in (
+                payload.get("observed_workspace_key"),
+                payload.get("workspace_key"),
+            ):
+                if isinstance(key, str) and key:
+                    out.add(key)
+        return out
+
+    def _workspace_keys_from_payloads(
+        self, payloads: list[dict[str, Any]], *, stub_workspaces: set[str] | None = None
+    ) -> list[str]:
+        """Collect workspaces from non-stub sightings.
+
+        Prefer ``observed_workspace_key`` (the workspace that extracted the channel).
+        Fall back to primary ``workspace_key`` for older log rows. Also keep
+        ``workspace_keys`` entries that are not known stub-only workspaces so
+        legitimate shared-channel memberships from backfill survive rebuild.
+        """
+        banned = stub_workspaces or set()
+        keys: list[str] = []
+        seen: set[str] = set()
+
+        def _add(wk: object) -> None:
+            if isinstance(wk, str) and wk and wk not in seen and wk not in banned:
+                seen.add(wk)
+                keys.append(wk)
+
+        for payload in payloads:
+            observed = payload.get("observed_workspace_key")
+            if isinstance(observed, str) and observed:
+                _add(observed)
+            else:
+                _add(payload.get("workspace_key"))
+            for item in payload.get("workspace_keys") or []:
+                _add(item)
+        return keys
+
+    def _replace_channel_workspaces(
+        self, channel_id: str, workspace_keys: list[str]
+    ) -> None:
+        self._conn.execute(
+            "DELETE FROM channel_workspaces WHERE channel_id=?", (channel_id,)
+        )
+        for wk in workspace_keys:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
+                VALUES (?, ?)
+                """,
+                (channel_id, wk),
+            )
+
+    def _emit_channel_association_repair(
+        self,
+        *,
+        channel_id: str,
+        device_id: str,
+        hlc: str,
+        workspace_keys: list[str],
+    ) -> None:
+        stored = self._conn.execute(
+            "SELECT * FROM channels WHERE channel_id=?", (channel_id,)
+        ).fetchone()
+        if stored is None:
+            return
+        # Persist association-repair marker so older peer repairs / legacy unions
+        # cannot undo this reset (distinct from directory clock_repair).
+        field_hlcs = _load_field_hlcs(stored["field_hlcs_json"])
+        prev_assoc = field_hlcs.get(_ASSOC_REPAIR_HLC_KEY)
+        if not prev_assoc or _hlc_dominates(hlc, prev_assoc):
+            field_hlcs[_ASSOC_REPAIR_HLC_KEY] = hlc
+            field_hlcs[_REPAIR_HLC_KEY] = hlc
+            self._conn.execute(
+                "UPDATE channels SET field_hlcs_json=? WHERE channel_id=?",
+                (_dump_field_hlcs(field_hlcs), channel_id),
+            )
+            stored = self._conn.execute(
+                "SELECT * FROM channels WHERE channel_id=?", (channel_id,)
+            ).fetchone()
+            if stored is None:
+                return
+        aliases = [
+            {"name": row["name"], "first_seen": row["first_seen"]}
+            for row in self._conn.execute(
+                "SELECT name, first_seen FROM channel_aliases WHERE channel_id=?",
+                (channel_id,),
+            ).fetchall()
+        ]
+        try:
+            raw_obj = json.loads(stored["raw_json"] or "{}")
+        except json.JSONDecodeError:
+            raw_obj = {}
+        if not isinstance(raw_obj, dict):
+            raw_obj = {}
+        self.append_entity_change(
+            hlc=hlc,
+            device_id=device_id,
+            entity="channel",
+            entity_key=channel_id,
+            payload={
+                "channel_id": channel_id,
+                "workspace_key": stored["workspace_key"],
+                "workspace_keys": workspace_keys,
+                "workspace_keys_reset": True,
+                "aliases": [a["name"] for a in aliases],
+                "alias_records": aliases,
+                "context_team_id": stored["context_team_id"],
+                "name": stored["name"],
+                "kind": stored["kind"],
+                "is_ext_shared": bool(stored["is_ext_shared"]),
+                "is_archived": bool(stored["is_archived"]),
+                "is_member": bool(stored["is_member"]),
+                "topic": stored["topic"],
+                "purpose": stored["purpose"],
+                "im_user_id": stored["im_user_id"],
+                "raw": raw_obj,
+                "first_seen": stored["first_seen"],
+                "last_seen": stored["last_seen"],
+                "field_hlcs": {
+                    k: v
+                    for k, v in _load_field_hlcs(stored["field_hlcs_json"]).items()
+                    if v and v != _UNKNOWN_FIELD_HLC and not k.startswith("_")
+                },
+                "clock_epoch": self.directory_clock_epoch(),
+                "clock_repair": True,
+            },
+        )
+
+    def repair_nonexistent_channel_stubs(
+        self,
+        *,
+        device_id: str | None = None,
+        commit: bool = True,
+    ) -> dict[str, int]:
+        """Restore stub-poisoned channels and drop stub-only workspace associations.
+
+        Prefers the latest non-stub ``channel`` change_log payload for directory
+        fields. Stub-only rows with no messages are deleted. ``channel_workspaces``
+        is reset from non-stub evidence (including channels whose raw was later
+        overwritten by a real observation) and peers receive
+        ``workspace_keys_reset`` + ``clock_repair``.
+        """
+        from slack_cache_mcp.ingest.hlc import HLC
+
+        restored = 0
+        deleted = 0
+        skipped = 0
+        associations_fixed = 0
+        if device_id is None:
+            raise ValueError(
+                "repair_nonexistent_channel_stubs requires the local device_id "
+                "(pass ensure_local_device(...).device_id) so clock_repair outbox exports"
+            )
+        clock = HLC(device_id)
+        # Dominate recent log HLCs and every channel row clock (sync can reorder seq).
+        for row in self._conn.execute(
+            "SELECT hlc FROM change_log ORDER BY seq DESC LIMIT 256"
+        ):
+            if row["hlc"]:
+                clock.observe(str(row["hlc"]))
+        for row in self._conn.execute("SELECT updated_hlc FROM channels"):
+            if row["updated_hlc"]:
+                clock.observe(str(row["updated_hlc"]))
+
+        for crow in self._conn.execute("SELECT * FROM channels").fetchall():
+            cid = crow["channel_id"]
+            try:
+                raw_obj = json.loads(crow["raw_json"] or "{}")
+            except json.JSONDecodeError:
+                raw_obj = {}
+            if not isinstance(raw_obj, dict):
+                raw_obj = {}
+            is_stub = bool(
+                raw_obj.get("isNonExistent") or raw_obj.get("is_non_existent")
+            )
+            payloads = self._nonstub_channel_payloads(cid)
+            good = payloads[0] if payloads else None
+            stub_ws = self._stub_observed_workspaces(cid)
+            # Only ban workspaces that never appear as a real non-stub observation.
+            nonstub_observed: set[str] = set()
+            for payload in payloads:
+                for key in (
+                    payload.get("observed_workspace_key"),
+                    payload.get("workspace_key"),
+                ):
+                    if isinstance(key, str) and key:
+                        nonstub_observed.add(key)
+            stub_only = stub_ws - nonstub_observed
+            allowed = self._workspace_keys_from_payloads(
+                payloads, stub_workspaces=stub_only
+            )
+            if not allowed and crow["workspace_key"] and not is_stub:
+                allowed = [str(crow["workspace_key"])]
+
+            if is_stub:
+                if good is None:
+                    msg_n = self._conn.execute(
+                        "SELECT COUNT(*) AS c FROM messages WHERE channel_id=?",
+                        (cid,),
+                    ).fetchone()["c"]
+                    if msg_n == 0:
+                        self._conn.execute(
+                            "DELETE FROM channel_workspaces WHERE channel_id=?", (cid,)
+                        )
+                        self._conn.execute(
+                            "DELETE FROM channel_aliases WHERE channel_id=?", (cid,)
+                        )
+                        self._conn.execute(
+                            "DELETE FROM channel_status WHERE channel_id=?", (cid,)
+                        )
+                        self._conn.execute(
+                            "DELETE FROM channels WHERE channel_id=?", (cid,)
+                        )
+                        deleted += 1
+                    else:
+                        skipped += 1
+                    continue
+
+                if crow["updated_hlc"]:
+                    clock.observe(str(crow["updated_hlc"]))
+                hlc = clock.now()
+                seen_at = str(
+                    good.get("last_seen") or good.get("first_seen") or _utc_now()
+                )
+                good_raw_candidate = good.get("raw")
+                good_raw: dict[str, Any] = (
+                    good_raw_candidate if isinstance(good_raw_candidate, dict) else {}
+                )
+                ch = Channel(
+                    channel_id=cid,
+                    workspace_key=str(good["workspace_key"]),
+                    context_team_id=good.get("context_team_id"),
+                    name=good.get("name"),
+                    kind=str(good.get("kind") or "unknown"),
+                    is_ext_shared=bool(good.get("is_ext_shared")),
+                    is_archived=bool(good.get("is_archived")),
+                    is_member=bool(good.get("is_member")),
+                    topic=good.get("topic"),
+                    purpose=good.get("purpose"),
+                    im_user_id=good.get("im_user_id"),
+                    raw=good_raw,
+                )
+                field_hlcs = {
+                    "workspace_key": hlc,
+                    "name": hlc,
+                    "topic": hlc,
+                    "purpose": hlc,
+                    "im_user_id": hlc,
+                    "context_team_id": hlc,
+                    _REPAIR_HLC_KEY: hlc,
+                }
+                self.upsert_channel(
+                    ch,
+                    hlc,
+                    seen_at,
+                    device_id=device_id,
+                    write_change_log=False,
+                    hlc_lww=True,
+                    commit=False,
+                    incoming_field_hlcs=field_hlcs,
+                    force_fields=True,
+                )
+                if ch.workspace_key and ch.workspace_key not in allowed:
+                    allowed = [*allowed, ch.workspace_key]
+                self._replace_channel_workspaces(cid, allowed)
+                self._emit_channel_association_repair(
+                    channel_id=cid,
+                    device_id=device_id,
+                    hlc=hlc,
+                    workspace_keys=allowed,
+                )
+                restored += 1
+                continue
+
+            # Non-stub row: still drop associations that only ever came from stubs.
+            if not payloads:
+                continue
+            current = {
+                row["workspace_key"]
+                for row in self._conn.execute(
+                    "SELECT workspace_key FROM channel_workspaces WHERE channel_id=?",
+                    (cid,),
+                )
+            }
+            if crow["updated_hlc"]:
+                clock.observe(str(crow["updated_hlc"]))
+            hlc = clock.now()
+            if current != set(allowed):
+                self._replace_channel_workspaces(cid, allowed)
+                associations_fixed += 1
+            elif not stub_ws:
+                continue
+            # Associations already clean, but stub history exists: still stamp
+            # _assoc_repair_hlc so later legacy workspace_keys unions cannot re-add stubs.
+            self._emit_channel_association_repair(
+                channel_id=cid,
+                device_id=device_id,
+                hlc=hlc,
+                workspace_keys=allowed,
+            )
+
+        if commit:
+            self._conn.commit()
+        return {
+            "restored": restored,
+            "deleted": deleted,
+            "skipped": skipped,
+            "associations_fixed": associations_fixed,
+        }
 
     def rebuild_fts(self) -> dict[str, int]:
         """Rebuild messages_fts and messages_trigram from the current messages view."""

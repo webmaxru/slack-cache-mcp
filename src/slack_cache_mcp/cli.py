@@ -376,6 +376,14 @@ def rebuild_cmd(
         # Projection only after lock + demotion check succeeded.
         if do_all or projection:
             _fence_lock()
+            # Undo isNonExistent stub LWW damage before message workspace_key reproject.
+            # Repair outbox must use the local device identity so sync export includes it.
+            from slack_cache_mcp.sync.bundle import ensure_local_device
+
+            local_id = ensure_local_device(repo, settings.data_dir).device_id
+            result["channel_stub_repair"] = repo.repair_nonexistent_channel_stubs(
+                device_id=local_id
+            )
             rows = repo._conn.execute(  # noqa: SLF001
                 "SELECT DISTINCT channel_id, ts FROM message_versions"
             ).fetchall()
