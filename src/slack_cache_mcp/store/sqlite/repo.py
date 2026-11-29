@@ -1810,13 +1810,15 @@ class SqliteRepository:
                 if force_fields:
                     if incoming is None:
                         return current
-                    # Do not regress a newer genuine field clock with an older repair.
+                    incoming_clock = hlc
+                    if incoming_field_hlcs is not None and incoming_field_hlcs.get(field):
+                        incoming_clock = incoming_field_hlcs[field]
                     current_clock = field_hlcs.get(field)
                     if (
                         current is not None
                         and current_clock
                         and current_clock != _UNKNOWN_FIELD_HLC
-                        and not _hlc_dominates(hlc, current_clock)
+                        and not _hlc_dominates(incoming_clock, current_clock)
                     ):
                         return current
                     forced = (
@@ -1824,7 +1826,7 @@ class SqliteRepository:
                         if incoming_field_hlcs is not None
                         else None
                     )
-                    field_hlcs[field] = forced if forced else _UNKNOWN_FIELD_HLC
+                    field_hlcs[field] = forced if forced else incoming_clock
                     return incoming
                 if incoming_field_hlcs is not None:
                     clock_in: str | None = incoming_field_hlcs.get(field)
@@ -2009,13 +2011,16 @@ class SqliteRepository:
                     if force_fields:
                         if incoming is None:
                             return current
-                        # Do not regress a newer genuine field clock with an older repair.
+                        # Compare the incoming field's own clock (not only row HLC).
+                        incoming_clock = hlc
+                        if incoming_field_hlcs is not None and incoming_field_hlcs.get(field):
+                            incoming_clock = incoming_field_hlcs[field]
                         current_clock = field_hlcs.get(field)
                         if (
                             current is not None
                             and current_clock
                             and current_clock != _UNKNOWN_FIELD_HLC
-                            and not _hlc_dominates(hlc, current_clock)
+                            and not _hlc_dominates(incoming_clock, current_clock)
                         ):
                             return current
                         forced = (
@@ -2023,7 +2028,7 @@ class SqliteRepository:
                             if incoming_field_hlcs is not None
                             else None
                         )
-                        field_hlcs[field] = forced if forced else _UNKNOWN_FIELD_HLC
+                        field_hlcs[field] = forced if forced else incoming_clock
                         return incoming
                     if incoming_field_hlcs is not None:
                         clock_in: str | None = incoming_field_hlcs.get(field)
@@ -2346,13 +2351,16 @@ class SqliteRepository:
                     if force_fields:
                         if incoming is None:
                             return current
-                        # Do not regress a newer genuine field clock with an older repair.
+                        # Compare the incoming field's own clock (not only row HLC).
+                        incoming_clock = hlc
+                        if incoming_field_hlcs is not None and incoming_field_hlcs.get(field):
+                            incoming_clock = incoming_field_hlcs[field]
                         current_clock = field_hlcs.get(field)
                         if (
                             current is not None
                             and current_clock
                             and current_clock != _UNKNOWN_FIELD_HLC
-                            and not _hlc_dominates(hlc, current_clock)
+                            and not _hlc_dominates(incoming_clock, current_clock)
                         ):
                             return current
                         forced = (
@@ -2360,7 +2368,7 @@ class SqliteRepository:
                             if incoming_field_hlcs is not None
                             else None
                         )
-                        field_hlcs[field] = forced if forced else _UNKNOWN_FIELD_HLC
+                        field_hlcs[field] = forced if forced else incoming_clock
                         return incoming
                     if incoming_field_hlcs is not None:
                         clock_in: str | None = incoming_field_hlcs.get(field)
