@@ -3604,7 +3604,10 @@ class SqliteRepository:
                     continue
                 if not isinstance(payload, dict):
                     continue
-                praw = payload.get("raw") if isinstance(payload.get("raw"), dict) else {}
+                raw_candidate = payload.get("raw")
+                praw: dict[str, Any] = (
+                    raw_candidate if isinstance(raw_candidate, dict) else {}
+                )
                 if praw.get("isNonExistent") or praw.get("is_non_existent"):
                     continue
                 # Require a real directory fact (name or typed kind), not an empty shell.
@@ -3636,6 +3639,10 @@ class SqliteRepository:
 
             hlc = clock.now()
             seen_at = str(good.get("last_seen") or good.get("first_seen") or _utc_now())
+            good_raw_candidate = good.get("raw")
+            good_raw: dict[str, Any] = (
+                good_raw_candidate if isinstance(good_raw_candidate, dict) else {}
+            )
             ch = Channel(
                 channel_id=cid,
                 workspace_key=str(good["workspace_key"]),
@@ -3648,7 +3655,7 @@ class SqliteRepository:
                 topic=good.get("topic"),
                 purpose=good.get("purpose"),
                 im_user_id=good.get("im_user_id"),
-                raw=good.get("raw") if isinstance(good.get("raw"), dict) else {},
+                raw=good_raw,
             )
             field_hlcs = {
                 "workspace_key": hlc,
