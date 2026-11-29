@@ -401,23 +401,22 @@ def _apply_channel(
         fill_nulls_only=fill_nulls_only,
         associate_workspace=False,
     )
-    # Authoritative reset set from repair; ordinary facts only add the observing
-    # workspace (never accumulated workspace_keys, which can carry stub links).
-    reset_keys = [
+    # Authoritative reset set from repair; ordinary facts prefer observed_workspace_key.
+    assoc_keys = [
         wk
         for wk in (payload.get("workspace_keys") or [])
         if isinstance(wk, str) and wk
     ]
-    observed = payload.get("observed_workspace_key")
-    if not isinstance(observed, str) or not observed:
-        primary = payload.get("workspace_key")
-        observed = primary if isinstance(primary, str) else None
+    primary = payload.get("workspace_key")
+    primary_wk = primary if isinstance(primary, str) and primary else None
+    observed_raw = payload.get("observed_workspace_key")
+    has_explicit_observed = isinstance(observed_raw, str) and bool(observed_raw)
     if do_reset:
         repo._conn.execute(  # noqa: SLF001
             "DELETE FROM channel_workspaces WHERE channel_id=?",
             (ch.channel_id,),
         )
-        for wk in reset_keys:
+        for wk in assoc_keys:
             repo._conn.execute(  # noqa: SLF001
                 """
                 INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
@@ -425,7 +424,7 @@ def _apply_channel(
                 """,
                 (ch.channel_id, wk),
             )
-    elif not fill_nulls_only:
+    else:
         existing2 = repo._conn.execute(  # noqa: SLF001
             "SELECT field_hlcs_json FROM channels WHERE channel_id=?",
             (ch.channel_id,),
@@ -435,20 +434,27 @@ def _apply_channel(
         ).get(_REPAIR_HLC_KEY)
         # After a newer association repair, older ordinary snapshots must not
         # re-union removed links.
-        if repair_clock and not _hlc_dominates(hlc, repair_clock):
+        blocked_by_repair = bool(
+            repair_clock and not _hlc_dominates(hlc, repair_clock)
+        )
+        if blocked_by_repair:
             pass
-        elif isinstance(observed, str) and observed:
+        elif has_explicit_observed:
             repo._conn.execute(  # noqa: SLF001
                 """
                 INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
                 VALUES (?, ?)
                 """,
-                (ch.channel_id, observed),
+                (ch.channel_id, observed_raw),
             )
         elif not repair_clock:
-            # Legacy/backfill payloads lack observed_workspace_key; until a local
-            # stub-repair runs, accept their workspace_keys union.
-            for wk in reset_keys:
+            # Legacy/backfill: no observed_workspace_key. Prefer workspace_keys;
+            # fall back to primary. Also allow lower-epoch (fill_nulls_only) rows
+            # to contribute associations as a G-set until a stub-repair runs.
+            legacy_keys = assoc_keys if assoc_keys else (
+                [primary_wk] if primary_wk else []
+            )
+            for wk in legacy_keys:
                 repo._conn.execute(  # noqa: SLF001
                     """
                     INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)

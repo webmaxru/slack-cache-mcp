@@ -1828,6 +1828,11 @@ class SqliteRepository:
                     )
                     if not forced:
                         if current is not None:
+                            cur_clock = field_hlcs.get(field)
+                            if cur_clock in (None, _UNKNOWN_FIELD_HLC):
+                                if str(incoming) > str(current):
+                                    field_hlcs[field] = _UNKNOWN_FIELD_HLC
+                                    return incoming
                             return current
                         field_hlcs[field] = _UNKNOWN_FIELD_HLC
                         return incoming
@@ -2034,9 +2039,14 @@ class SqliteRepository:
                             else None
                         )
                         if not forced:
-                            # Missing provenance: do not mint row-HLC authority over
-                            # an existing genuine field; only fill nulls.
+                            # Missing provenance: do not mint row-HLC authority.
                             if current is not None:
+                                cur_clock = field_hlcs.get(field)
+                                if cur_clock in (None, _UNKNOWN_FIELD_HLC):
+                                    # Both unknown: deterministic value LWW.
+                                    if str(incoming) > str(current):
+                                        field_hlcs[field] = _UNKNOWN_FIELD_HLC
+                                        return incoming
                                 return current
                             field_hlcs[field] = _UNKNOWN_FIELD_HLC
                             return incoming
@@ -2381,9 +2391,14 @@ class SqliteRepository:
                             else None
                         )
                         if not forced:
-                            # Missing provenance: do not mint row-HLC authority over
-                            # an existing genuine field; only fill nulls.
+                            # Missing provenance: do not mint row-HLC authority.
                             if current is not None:
+                                cur_clock = field_hlcs.get(field)
+                                if cur_clock in (None, _UNKNOWN_FIELD_HLC):
+                                    # Both unknown: deterministic value LWW.
+                                    if str(incoming) > str(current):
+                                        field_hlcs[field] = _UNKNOWN_FIELD_HLC
+                                        return incoming
                                 return current
                             field_hlcs[field] = _UNKNOWN_FIELD_HLC
                             return incoming
