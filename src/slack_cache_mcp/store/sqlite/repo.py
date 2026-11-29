@@ -3642,6 +3642,10 @@ class SqliteRepository:
 
         ``seq`` is local arrival order and is not used — sync can insert an older
         peer fact after a newer one.
+
+        Association-repair rows (``workspace_keys_reset``) are excluded: they
+        snapshot the current primary and must not rank as directory evidence
+        when that primary was still stub-poisoned.
         """
         from slack_cache_mcp.ingest.hlc import parse_hlc
 
@@ -3658,6 +3662,10 @@ class SqliteRepository:
             except json.JSONDecodeError:
                 continue
             if not isinstance(payload, dict):
+                continue
+            # Ignore association-repair snapshots — they may re-emit a wrong
+            # primary after stub field-LWW; original observations stay below.
+            if payload.get("workspace_keys_reset"):
                 continue
             raw_candidate = payload.get("raw")
             praw: dict[str, Any] = (
@@ -3835,10 +3843,11 @@ class SqliteRepository:
         """Restore stub-poisoned channels and drop stub-only workspace associations.
 
         Prefers the latest non-stub ``channel`` change_log payload for directory
-        fields. Stub-only rows with no messages are deleted. ``channel_workspaces``
-        is reset from non-stub evidence (including channels whose raw was later
-        overwritten by a real observation) and peers receive
-        ``workspace_keys_reset`` + ``clock_repair``.
+        fields (association-repair snapshots excluded). Stub-only rows with no
+        messages are deleted. Non-stub rows whose primary ``workspace_key`` is
+        outside allowed evidence (stub field-LWW residue) are restored the same
+        way. ``channel_workspaces`` is reset from non-stub evidence and peers
+        receive ``workspace_keys_reset`` + ``clock_repair``.
         """
         from slack_cache_mcp.ingest.hlc import HLC
 
@@ -3972,9 +3981,71 @@ class SqliteRepository:
                 restored += 1
                 continue
 
-            # Non-stub row: still drop associations that only ever came from stubs.
+            # Non-stub row: restore primary if stub field-LWW left workspace_key
+            # outside allowed evidence, then drop stub-only associations.
             if not payloads:
                 continue
+            primary = str(crow["workspace_key"] or "")
+            primary_bad = bool(primary) and (
+                primary not in allowed or primary in stub_only
+            )
+            if primary_bad and good is not None:
+                if crow["updated_hlc"]:
+                    clock.observe(str(crow["updated_hlc"]))
+                hlc = clock.now()
+                seen_at = str(
+                    good.get("last_seen") or good.get("first_seen") or _utc_now()
+                )
+                good_raw_candidate = good.get("raw")
+                good_raw: dict[str, Any] = (
+                    good_raw_candidate if isinstance(good_raw_candidate, dict) else {}
+                )
+                ch = Channel(
+                    channel_id=cid,
+                    workspace_key=str(good["workspace_key"]),
+                    context_team_id=good.get("context_team_id"),
+                    name=good.get("name"),
+                    kind=str(good.get("kind") or "unknown"),
+                    is_ext_shared=bool(good.get("is_ext_shared")),
+                    is_archived=bool(good.get("is_archived")),
+                    is_member=bool(good.get("is_member")),
+                    topic=good.get("topic"),
+                    purpose=good.get("purpose"),
+                    im_user_id=good.get("im_user_id"),
+                    raw=good_raw,
+                )
+                field_hlcs = {
+                    "workspace_key": hlc,
+                    "name": hlc,
+                    "topic": hlc,
+                    "purpose": hlc,
+                    "im_user_id": hlc,
+                    "context_team_id": hlc,
+                    _REPAIR_HLC_KEY: hlc,
+                }
+                self.upsert_channel(
+                    ch,
+                    hlc,
+                    seen_at,
+                    device_id=device_id,
+                    write_change_log=False,
+                    hlc_lww=True,
+                    commit=False,
+                    incoming_field_hlcs=field_hlcs,
+                    force_fields=True,
+                )
+                if ch.workspace_key and ch.workspace_key not in allowed:
+                    allowed = [*allowed, ch.workspace_key]
+                self._replace_channel_workspaces(cid, allowed)
+                self._emit_channel_association_repair(
+                    channel_id=cid,
+                    device_id=device_id,
+                    hlc=hlc,
+                    workspace_keys=allowed,
+                )
+                restored += 1
+                continue
+
             current = {
                 row["workspace_key"]
                 for row in self._conn.execute(

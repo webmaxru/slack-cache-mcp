@@ -321,3 +321,315 @@ def test_repair_cleans_stale_stub_associations_after_real_overwrite(tmp_path: Pa
     assert payload.get("clock_repair") is True
     assert payload.get("workspace_keys") == ["EHOME"]
     repo.close()
+
+
+def test_repair_restores_primary_when_nonstub_row_keeps_stub_workspace(
+    tmp_path: Path,
+) -> None:
+    """URN4 residual: stub field-LWW on workspace_key + later non-stub raw.
+
+    Associations may already be Spotify-only while primary stays LEGORA. A prior
+    association-repair emission that re-copied the wrong primary must not be
+    treated as non-stub evidence (or repair would keep LEGORA and widen assoc).
+    """
+    import json as _json
+
+    db = tmp_path / "archive.db"
+    repo = SqliteRepository(db, read_only=False)
+    device = "01TESTDEVICE00000000000003"
+    peer = "01PEERDEVICE000000000000004"
+    repo.upsert_device(device, "test")
+    clock = HLC(device)
+    repo.upsert_workspace(_ws("EHOME"), clock.now(), "2026-01-01T00:00:00Z", device_id=device)
+    repo.upsert_workspace(_ws("EOTHER"), clock.now(), "2026-01-01T00:00:00Z", device_id=device)
+
+    home = Channel(
+        channel_id="C0BN2871CBA",
+        workspace_key="EHOME",
+        context_team_id="THOME",
+        name="ext-portal-azure-partnership",
+        kind="private",
+        is_ext_shared=False,
+        is_archived=False,
+        is_member=True,
+        topic="t",
+        purpose="p",
+        im_user_id=None,
+        raw={
+            "id": "C0BN2871CBA",
+            "name": "ext-portal-azure-partnership",
+            "context_team_id": "THOME",
+            "is_private": True,
+            "is_channel": True,
+            "isNonExistent": False,
+        },
+    )
+    h_home = clock.now()
+    repo.upsert_channel(home, h_home, "2026-01-01T00:00:00Z", device_id=device)
+
+    # Historical stub fact from EOTHER (field LWW poison source).
+    stub_hlc = clock.now()
+    repo.append_entity_change(
+        hlc=stub_hlc,
+        device_id=device,
+        entity="channel",
+        entity_key="C0BN2871CBA",
+        payload={
+            "channel_id": "C0BN2871CBA",
+            "workspace_key": "EOTHER",
+            "observed_workspace_key": "EOTHER",
+            "workspace_keys": ["EHOME", "EOTHER"],
+            "name": None,
+            "kind": "unknown",
+            "raw": {"id": "C0BN2871CBA", "isNonExistent": True},
+        },
+    )
+
+    # Simulate stub field win on primary while raw was later non-stub again
+    # (peer merged name/kind/raw; workspace_key field_hlc stayed on stub).
+    poison_hlc = clock.now()
+    good_raw = _json.dumps(home.raw, ensure_ascii=False)
+    repo._conn.execute(  # noqa: SLF001
+        """
+        UPDATE channels SET
+          workspace_key=?, kind='private', name=?, raw_json=?,
+          updated_hlc=?, field_hlcs_json=?
+        WHERE channel_id=?
+        """,
+        (
+            "EOTHER",
+            "ext-portal-azure-partnership",
+            good_raw,
+            poison_hlc,
+            _json.dumps(
+                {
+                    "workspace_key": poison_hlc,
+                    "name": h_home,
+                    "topic": h_home,
+                    "purpose": h_home,
+                    "context_team_id": h_home,
+                }
+            ),
+            "C0BN2871CBA",
+        ),
+    )
+    # Associations already corrected (Spotify-only), matching URN4 post-PR#10.
+    repo._conn.execute(  # noqa: SLF001
+        "DELETE FROM channel_workspaces WHERE channel_id=?", ("C0BN2871CBA",)
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "INSERT INTO channel_workspaces(channel_id, workspace_key) VALUES (?, ?)",
+        ("C0BN2871CBA", "EHOME"),
+    )
+
+    # Poisoned association-repair: wrong primary + correct workspace_keys list.
+    # Highest HLC so naive ranking would prefer it as "good".
+    bad_repair_hlc = clock.now()
+    repo.append_entity_change(
+        hlc=bad_repair_hlc,
+        device_id=peer,
+        entity="channel",
+        entity_key="C0BN2871CBA",
+        payload={
+            "channel_id": "C0BN2871CBA",
+            "workspace_key": "EOTHER",
+            "workspace_keys": ["EHOME"],
+            "workspace_keys_reset": True,
+            "name": "ext-portal-azure-partnership",
+            "kind": "private",
+            "raw": home.raw,
+            "clock_repair": True,
+            "clock_epoch": 1,
+        },
+    )
+    repo._conn.commit()  # noqa: SLF001
+
+    obs = MessageObservation(
+        channel_id="C0BN2871CBA",
+        ts="1.000000",
+        workspace_key="EOTHER",
+        user_id="U1",
+        thread_ts=None,
+        subtype=None,
+        text="spotify azure",
+        search_text="spotify azure",
+        content_sha256="def",
+        edited_ts=None,
+        is_deletion=False,
+        is_partial=False,
+        source="redux.messages",
+        source_rank=100,
+        raw={"ts": "1.000000", "text": "spotify azure", "user": "U1"},
+    )
+    repo.ingest_observation(
+        obs,
+        device_id=device,
+        snapshot_id="snap1",
+        state_sha256="state1",
+        seen_at="2026-01-01T00:00:00Z",
+        hlc=clock.now(),
+    )
+
+    stats = repo.repair_nonexistent_channel_stubs(device_id=device)
+    assert stats["restored"] == 1
+    row = repo._conn.execute(  # noqa: SLF001
+        "SELECT workspace_key, kind, name FROM channels WHERE channel_id=?",
+        ("C0BN2871CBA",),
+    ).fetchone()
+    assert row["workspace_key"] == "EHOME"
+    assert row["kind"] == "private"
+    assert row["name"] == "ext-portal-azure-partnership"
+    wks = {
+        r["workspace_key"]
+        for r in repo._conn.execute(  # noqa: SLF001
+            "SELECT workspace_key FROM channel_workspaces WHERE channel_id=?",
+            ("C0BN2871CBA",),
+        )
+    }
+    assert wks == {"EHOME"}
+
+    last = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT payload_json FROM change_log
+        WHERE entity='channel' AND entity_key='C0BN2871CBA'
+        ORDER BY seq DESC LIMIT 1
+        """
+    ).fetchone()
+    payload = _json.loads(last["payload_json"])
+    assert payload.get("workspace_key") == "EHOME"
+    assert payload.get("workspace_keys") == ["EHOME"]
+    assert payload.get("workspace_keys_reset") is True
+    assert payload.get("clock_repair") is True
+
+    repo.reproject_message("C0BN2871CBA", "1.000000")
+    msg = repo._conn.execute(  # noqa: SLF001
+        "SELECT workspace_key FROM messages WHERE channel_id=? AND ts=?",
+        ("C0BN2871CBA", "1.000000"),
+    ).fetchone()
+    assert msg["workspace_key"] == "EHOME"
+
+    # Idempotent: second repair must not re-widen associations or flip primary.
+    stats2 = repo.repair_nonexistent_channel_stubs(device_id=device)
+    assert stats2["restored"] == 0
+    row2 = repo._conn.execute(  # noqa: SLF001
+        "SELECT workspace_key FROM channels WHERE channel_id=?",
+        ("C0BN2871CBA",),
+    ).fetchone()
+    assert row2["workspace_key"] == "EHOME"
+    wks2 = {
+        r["workspace_key"]
+        for r in repo._conn.execute(  # noqa: SLF001
+            "SELECT workspace_key FROM channel_workspaces WHERE channel_id=?",
+            ("C0BN2871CBA",),
+        )
+    }
+    assert wks2 == {"EHOME"}
+    repo.close()
+
+
+def test_sync_apply_accepts_primary_restore_clock_repair(tmp_path: Path) -> None:
+    """Peer clock_repair with corrected primary must overwrite stub field-LWW."""
+    import json as _json
+
+    from slack_cache_mcp.sync.apply import apply_change_rows
+
+    db = tmp_path / "archive.db"
+    repo = SqliteRepository(db, read_only=False)
+    device = "01TESTDEVICE00000000000005"
+    peer = "01PEERDEVICE000000000000006"
+    repo.upsert_device(device, "local")
+    clock = HLC(device)
+    repo.upsert_workspace(_ws("EHOME"), clock.now(), "2026-01-01T00:00:00Z", device_id=device)
+    repo.upsert_workspace(_ws("EOTHER"), clock.now(), "2026-01-01T00:00:00Z", device_id=device)
+
+    home = Channel(
+        channel_id="CPEERFIX",
+        workspace_key="EHOME",
+        context_team_id="THOME",
+        name="shared-chan",
+        kind="private",
+        is_ext_shared=False,
+        is_archived=False,
+        is_member=True,
+        topic=None,
+        purpose=None,
+        im_user_id=None,
+        raw={"id": "CPEERFIX", "name": "shared-chan", "is_private": True, "isNonExistent": False},
+    )
+    h_home = clock.now()
+    repo.upsert_channel(home, h_home, "2026-01-01T00:00:00Z", device_id=device)
+
+    # Poison primary only; associations already home-only; raw stays non-stub.
+    poison_hlc = clock.now()
+    repo._conn.execute(  # noqa: SLF001
+        """
+        UPDATE channels SET workspace_key=?, updated_hlc=?, field_hlcs_json=?
+        WHERE channel_id=?
+        """,
+        (
+            "EOTHER",
+            poison_hlc,
+            _json.dumps({"workspace_key": poison_hlc, "name": h_home}),
+            "CPEERFIX",
+        ),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "DELETE FROM channel_workspaces WHERE channel_id=?", ("CPEERFIX",)
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "INSERT INTO channel_workspaces(channel_id, workspace_key) VALUES (?, ?)",
+        ("CPEERFIX", "EHOME"),
+    )
+    repo._conn.commit()  # noqa: SLF001
+
+    repair_hlc = clock.now()
+    # Dominate local poison clocks the way a peer repair after observe would.
+    peer_clock = HLC(peer)
+    peer_clock.observe(poison_hlc)
+    peer_clock.observe(repair_hlc)
+    peer_hlc = peer_clock.now()
+    rows = [
+        {
+            "hlc": peer_hlc,
+            "device_id": peer,
+            "entity": "channel",
+            "entity_key": "CPEERFIX",
+            "payload_json": _json.dumps(
+                {
+                    "channel_id": "CPEERFIX",
+                    "workspace_key": "EHOME",
+                    "workspace_keys": ["EHOME"],
+                    "workspace_keys_reset": True,
+                    "name": "shared-chan",
+                    "kind": "private",
+                    "raw": home.raw,
+                    "field_hlcs": {
+                        "workspace_key": peer_hlc,
+                        "name": peer_hlc,
+                    },
+                    "clock_repair": True,
+                    "clock_epoch": 1,
+                    "first_seen": "2026-01-01T00:00:00Z",
+                    "last_seen": "2026-01-02T00:00:00Z",
+                }
+            ),
+        }
+    ]
+    stats = apply_change_rows(repo, rows)
+    assert stats["failed"] == 0
+    assert stats["applied"] == 1
+    row = repo._conn.execute(  # noqa: SLF001
+        "SELECT workspace_key, kind FROM channels WHERE channel_id=?",
+        ("CPEERFIX",),
+    ).fetchone()
+    assert row["workspace_key"] == "EHOME"
+    assert row["kind"] == "private"
+    wks = {
+        r["workspace_key"]
+        for r in repo._conn.execute(  # noqa: SLF001
+            "SELECT workspace_key FROM channel_workspaces WHERE channel_id=?",
+            ("CPEERFIX",),
+        )
+    }
+    assert wks == {"EHOME"}
+    repo.close()
