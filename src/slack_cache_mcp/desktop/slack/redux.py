@@ -224,9 +224,12 @@ def extract_channels(state: Mapping[str, Any], workspace_key: str) -> list[Chann
     for cid, c in as_dict(clean.get("channels")).items():
         if not isinstance(c, dict):
             continue
-        if is_nonexistent_channel(c):
-            continue
         kind = channel_kind(c)
+        # Directory upserts reject isNonExistent stubs, but IM/MPIM stubs must still
+        # appear here so ``_filter_dms`` can suppress their messages when capture_dms
+        # is false (otherwise stub DMs bypass the opt-out).
+        if is_nonexistent_channel(c) and kind not in {"im", "mpim"}:
+            continue
         out.append(
             Channel(
                 channel_id=str(cid),

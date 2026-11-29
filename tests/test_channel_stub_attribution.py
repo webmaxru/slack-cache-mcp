@@ -48,12 +48,21 @@ def test_extract_channels_skips_nonexistent_stubs() -> None:
                 "is_im": False,
                 "is_mpim": False,
             },
+            "DSTUB": {
+                "id": "DSTUB",
+                "isNonExistent": True,
+                "is_im": True,
+                "user": "U1",
+            },
         }
     }
     channels = extract_channels(state, "EOTHER")
-    ids = {c.channel_id for c in channels}
-    assert ids == {"CGOOD"}
-    assert channels[0].workspace_key == "EOTHER"
+    by_id = {c.channel_id: c for c in channels}
+    assert "CGOOD" in by_id
+    assert "CSTUB" not in by_id
+    # Stub DMs are kept so capture_dms=false filtering still sees their IDs.
+    assert by_id["DSTUB"].kind == "im"
+    assert by_id["DSTUB"].raw.get("isNonExistent") is True
 
 
 def test_upsert_ignores_stub_and_repair_restores_home(tmp_path: Path) -> None:
@@ -235,4 +244,63 @@ def test_repair_deletes_stub_only_channels(tmp_path: Path) -> None:
         ).fetchone()["c"]
         == 0
     )
+    repo.close()
+
+
+def test_repair_cleans_stale_stub_associations_after_real_overwrite(tmp_path: Path) -> None:
+    """If raw is later real but channel_workspaces still has a stub workspace, drop it."""
+    db = tmp_path / "archive.db"
+    repo = SqliteRepository(db, read_only=False)
+    device = "01TESTDEVICE00000000000002"
+    repo.upsert_device(device, "test")
+    clock = HLC(device)
+    repo.upsert_workspace(_ws("EHOME"), clock.now(), "2026-01-01T00:00:00Z", device_id=device)
+    repo.upsert_workspace(_ws("EOTHER"), clock.now(), "2026-01-01T00:00:00Z", device_id=device)
+
+    home = Channel(
+        channel_id="CSHARED",
+        workspace_key="EHOME",
+        context_team_id="THOME",
+        name="shared",
+        kind="private",
+        is_ext_shared=False,
+        is_archived=False,
+        is_member=True,
+        topic=None,
+        purpose=None,
+        im_user_id=None,
+        raw={"id": "CSHARED", "name": "shared", "is_private": True, "isNonExistent": False},
+    )
+    repo.upsert_channel(home, clock.now(), "2026-01-01T00:00:00Z", device_id=device)
+    # Poison association as if a stub workspace linked it, then raw recovered.
+    repo._conn.execute(  # noqa: SLF001
+        "INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key) VALUES (?, ?)",
+        ("CSHARED", "EOTHER"),
+    )
+    repo._conn.commit()  # noqa: SLF001
+
+    stats = repo.repair_nonexistent_channel_stubs(device_id=device)
+    assert stats["associations_fixed"] == 1
+    wks = {
+        r["workspace_key"]
+        for r in repo._conn.execute(  # noqa: SLF001
+            "SELECT workspace_key FROM channel_workspaces WHERE channel_id=?",
+            ("CSHARED",),
+        )
+    }
+    assert wks == {"EHOME"}
+    # Peer-facing repair carries an authoritative reset.
+    last = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT payload_json FROM change_log
+        WHERE entity='channel' AND entity_key='CSHARED'
+        ORDER BY seq DESC LIMIT 1
+        """
+    ).fetchone()
+    import json as _json
+
+    payload = _json.loads(last["payload_json"])
+    assert payload.get("workspace_keys_reset") is True
+    assert payload.get("clock_repair") is True
+    assert payload.get("workspace_keys") == ["EHOME"]
     repo.close()

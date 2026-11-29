@@ -382,9 +382,28 @@ def _apply_channel(
         force_fields=force_fields,
         fill_nulls_only=fill_nulls_only,
     )
-    # Union observations independent of the LWW projection.
-    for wk in payload.get("workspace_keys") or []:
-        if isinstance(wk, str) and wk:
+    ws_keys = [
+        wk
+        for wk in (payload.get("workspace_keys") or [])
+        if isinstance(wk, str) and wk
+    ]
+    if payload.get("workspace_keys_reset"):
+        # Authoritative replacement (stub-association repair); do not union leftovers.
+        repo._conn.execute(  # noqa: SLF001
+            "DELETE FROM channel_workspaces WHERE channel_id=?",
+            (ch.channel_id,),
+        )
+        for wk in ws_keys:
+            repo._conn.execute(  # noqa: SLF001
+                """
+                INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
+                VALUES (?, ?)
+                """,
+                (ch.channel_id, wk),
+            )
+    else:
+        # Union observations independent of the LWW projection.
+        for wk in ws_keys:
             repo._conn.execute(  # noqa: SLF001
                 """
                 INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)

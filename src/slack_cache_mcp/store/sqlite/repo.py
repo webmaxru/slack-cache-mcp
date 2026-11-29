@@ -2041,7 +2041,9 @@ class SqliteRepository:
                     repair_hlc = incoming_field_hlcs.get(_REPAIR_HLC_KEY)
                     if repair_hlc:
                         field_hlcs[_REPAIR_HLC_KEY] = repair_hlc
-                row_wins = _hlc_dominates(hlc, existing["updated_hlc"])
+                # force_fields (clock_repair) must also replace kind/raw/flags, not only
+                # sparse nullable columns — otherwise a later stub HLC leaves poison raw.
+                row_wins = force_fields or _hlc_dominates(hlc, existing["updated_hlc"])
                 kind = ch.kind if row_wins else existing["kind"]
                 is_ext_shared = (
                     (1 if ch.is_ext_shared else 0) if row_wins else existing["is_ext_shared"]
@@ -3548,202 +3550,293 @@ class SqliteRepository:
         rows = self._conn.execute(sql, [*fparams, limit]).fetchall()
         return [self._msg_dict(r) for r in rows]
 
+    def _nonstub_channel_payloads(
+        self, channel_id: str
+    ) -> list[dict[str, Any]]:
+        """Return non-stub channel change_log payloads newest-first."""
+        out: list[dict[str, Any]] = []
+        for log in self._conn.execute(
+            """
+            SELECT payload_json FROM change_log
+            WHERE entity='channel' AND entity_key=?
+            ORDER BY seq DESC
+            """,
+            (channel_id,),
+        ):
+            try:
+                payload = json.loads(log["payload_json"] or "{}")
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            raw_candidate = payload.get("raw")
+            praw: dict[str, Any] = (
+                raw_candidate if isinstance(raw_candidate, dict) else {}
+            )
+            if praw.get("isNonExistent") or praw.get("is_non_existent"):
+                continue
+            if not payload.get("name") and str(payload.get("kind") or "unknown") == "unknown":
+                continue
+            out.append(payload)
+        return out
+
+    @staticmethod
+    def _workspace_keys_from_payloads(payloads: list[dict[str, Any]]) -> list[str]:
+        keys: list[str] = []
+        seen: set[str] = set()
+        for payload in payloads:
+            candidates: list[Any] = []
+            wk = payload.get("workspace_key")
+            if isinstance(wk, str) and wk:
+                candidates.append(wk)
+            for item in payload.get("workspace_keys") or []:
+                candidates.append(item)
+            for item in candidates:
+                if isinstance(item, str) and item and item not in seen:
+                    seen.add(item)
+                    keys.append(item)
+        return keys
+
+    def _replace_channel_workspaces(
+        self, channel_id: str, workspace_keys: list[str]
+    ) -> None:
+        self._conn.execute(
+            "DELETE FROM channel_workspaces WHERE channel_id=?", (channel_id,)
+        )
+        for wk in workspace_keys:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
+                VALUES (?, ?)
+                """,
+                (channel_id, wk),
+            )
+
+    def _emit_channel_association_repair(
+        self,
+        *,
+        channel_id: str,
+        device_id: str,
+        hlc: str,
+        workspace_keys: list[str],
+    ) -> None:
+        stored = self._conn.execute(
+            "SELECT * FROM channels WHERE channel_id=?", (channel_id,)
+        ).fetchone()
+        if stored is None:
+            return
+        aliases = [
+            {"name": row["name"], "first_seen": row["first_seen"]}
+            for row in self._conn.execute(
+                "SELECT name, first_seen FROM channel_aliases WHERE channel_id=?",
+                (channel_id,),
+            ).fetchall()
+        ]
+        try:
+            raw_obj = json.loads(stored["raw_json"] or "{}")
+        except json.JSONDecodeError:
+            raw_obj = {}
+        if not isinstance(raw_obj, dict):
+            raw_obj = {}
+        self.append_entity_change(
+            hlc=hlc,
+            device_id=device_id,
+            entity="channel",
+            entity_key=channel_id,
+            payload={
+                "channel_id": channel_id,
+                "workspace_key": stored["workspace_key"],
+                "workspace_keys": workspace_keys,
+                "workspace_keys_reset": True,
+                "aliases": [a["name"] for a in aliases],
+                "alias_records": aliases,
+                "context_team_id": stored["context_team_id"],
+                "name": stored["name"],
+                "kind": stored["kind"],
+                "is_ext_shared": bool(stored["is_ext_shared"]),
+                "is_archived": bool(stored["is_archived"]),
+                "is_member": bool(stored["is_member"]),
+                "topic": stored["topic"],
+                "purpose": stored["purpose"],
+                "im_user_id": stored["im_user_id"],
+                "raw": raw_obj,
+                "first_seen": stored["first_seen"],
+                "last_seen": stored["last_seen"],
+                "field_hlcs": {
+                    k: v
+                    for k, v in _load_field_hlcs(stored["field_hlcs_json"]).items()
+                    if v and v != _UNKNOWN_FIELD_HLC and not k.startswith("_")
+                },
+                "clock_epoch": self.directory_clock_epoch(),
+                "clock_repair": True,
+            },
+        )
+
     def repair_nonexistent_channel_stubs(
         self,
         *,
         device_id: str | None = None,
         commit: bool = True,
     ) -> dict[str, int]:
-        """Restore channels whose current ``raw_json`` is a Slack ``isNonExistent`` stub.
+        """Restore stub-poisoned channels and drop stub-only workspace associations.
 
-        Prefers the latest non-stub ``channel`` change_log payload. Stub-only rows with
-        no messages are deleted. After restore, ``channel_workspaces`` is reset to the
-        restored association set so stub workspaces do not keep a false link.
+        Prefers the latest non-stub ``channel`` change_log payload for directory
+        fields. Stub-only rows with no messages are deleted. ``channel_workspaces``
+        is reset from non-stub evidence (including channels whose raw was later
+        overwritten by a real observation) and peers receive
+        ``workspace_keys_reset`` + ``clock_repair``.
         """
         from slack_cache_mcp.ingest.hlc import HLC
 
         restored = 0
         deleted = 0
         skipped = 0
+        associations_fixed = 0
         if device_id is None:
-            row = self._conn.execute(
-                "SELECT device_id FROM devices ORDER BY created_at, device_id LIMIT 1"
-            ).fetchone()
-            device_id = row["device_id"] if row else "repair"
+            raise ValueError(
+                "repair_nonexistent_channel_stubs requires the local device_id "
+                "(pass ensure_local_device(...).device_id) so clock_repair outbox exports"
+            )
         clock = HLC(device_id)
-        max_hlc = self._conn.execute(
-            "SELECT hlc FROM change_log ORDER BY seq DESC LIMIT 1"
-        ).fetchone()
-        if max_hlc and max_hlc["hlc"]:
-            clock.observe(str(max_hlc["hlc"]))
+        # Dominate recent log HLCs and every channel row clock (sync can reorder seq).
+        for row in self._conn.execute(
+            "SELECT hlc FROM change_log ORDER BY seq DESC LIMIT 256"
+        ):
+            if row["hlc"]:
+                clock.observe(str(row["hlc"]))
+        for row in self._conn.execute("SELECT updated_hlc FROM channels"):
+            if row["updated_hlc"]:
+                clock.observe(str(row["updated_hlc"]))
 
-        stub_rows = self._conn.execute("SELECT * FROM channels").fetchall()
-        for crow in stub_rows:
+        for crow in self._conn.execute("SELECT * FROM channels").fetchall():
+            cid = crow["channel_id"]
             try:
                 raw_obj = json.loads(crow["raw_json"] or "{}")
             except json.JSONDecodeError:
                 raw_obj = {}
             if not isinstance(raw_obj, dict):
                 raw_obj = {}
-            if not (raw_obj.get("isNonExistent") or raw_obj.get("is_non_existent")):
-                continue
+            is_stub = bool(
+                raw_obj.get("isNonExistent") or raw_obj.get("is_non_existent")
+            )
+            payloads = self._nonstub_channel_payloads(cid)
+            good = payloads[0] if payloads else None
+            allowed = self._workspace_keys_from_payloads(payloads)
+            if not allowed and crow["workspace_key"] and not is_stub:
+                allowed = [str(crow["workspace_key"])]
 
-            cid = crow["channel_id"]
-            good: dict[str, Any] | None = None
-            for log in self._conn.execute(
-                """
-                SELECT payload_json FROM change_log
-                WHERE entity='channel' AND entity_key=?
-                ORDER BY seq DESC
-                """,
-                (cid,),
-            ):
-                try:
-                    payload = json.loads(log["payload_json"] or "{}")
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(payload, dict):
-                    continue
-                raw_candidate = payload.get("raw")
-                praw: dict[str, Any] = (
-                    raw_candidate if isinstance(raw_candidate, dict) else {}
-                )
-                if praw.get("isNonExistent") or praw.get("is_non_existent"):
-                    continue
-                # Require a real directory fact (name or typed kind), not an empty shell.
-                if not payload.get("name") and str(payload.get("kind") or "unknown") == "unknown":
-                    continue
-                good = payload
-                break
-
-            if good is None:
-                msg_n = self._conn.execute(
-                    "SELECT COUNT(*) AS c FROM messages WHERE channel_id=?",
-                    (cid,),
-                ).fetchone()["c"]
-                if msg_n == 0:
-                    self._conn.execute(
-                        "DELETE FROM channel_workspaces WHERE channel_id=?", (cid,)
-                    )
-                    self._conn.execute(
-                        "DELETE FROM channel_aliases WHERE channel_id=?", (cid,)
-                    )
-                    self._conn.execute(
-                        "DELETE FROM channel_status WHERE channel_id=?", (cid,)
-                    )
-                    self._conn.execute("DELETE FROM channels WHERE channel_id=?", (cid,))
-                    deleted += 1
-                else:
-                    skipped += 1
-                continue
-
-            hlc = clock.now()
-            seen_at = str(good.get("last_seen") or good.get("first_seen") or _utc_now())
-            good_raw_candidate = good.get("raw")
-            good_raw: dict[str, Any] = (
-                good_raw_candidate if isinstance(good_raw_candidate, dict) else {}
-            )
-            ch = Channel(
-                channel_id=cid,
-                workspace_key=str(good["workspace_key"]),
-                context_team_id=good.get("context_team_id"),
-                name=good.get("name"),
-                kind=str(good.get("kind") or "unknown"),
-                is_ext_shared=bool(good.get("is_ext_shared")),
-                is_archived=bool(good.get("is_archived")),
-                is_member=bool(good.get("is_member")),
-                topic=good.get("topic"),
-                purpose=good.get("purpose"),
-                im_user_id=good.get("im_user_id"),
-                raw=good_raw,
-            )
-            field_hlcs = {
-                "workspace_key": hlc,
-                "name": hlc,
-                "topic": hlc,
-                "purpose": hlc,
-                "im_user_id": hlc,
-                "context_team_id": hlc,
-                _REPAIR_HLC_KEY: hlc,
-            }
-            # Force-apply over poisoned clocks; emit a single clock_repair outbox row.
-            self.upsert_channel(
-                ch,
-                hlc,
-                seen_at,
-                device_id=device_id,
-                write_change_log=False,
-                hlc_lww=True,
-                commit=False,
-                incoming_field_hlcs=field_hlcs,
-                force_fields=True,
-            )
-            # Reset associations to the restored set (drop stub-only workspace links).
-            ws_keys: list[str] = []
-            for wk in good.get("workspace_keys") or []:
-                if isinstance(wk, str) and wk:
-                    ws_keys.append(wk)
-            if ch.workspace_key and ch.workspace_key not in ws_keys:
-                ws_keys.append(ch.workspace_key)
-            self._conn.execute(
-                "DELETE FROM channel_workspaces WHERE channel_id=?", (cid,)
-            )
-            for wk in ws_keys:
-                self._conn.execute(
-                    """
-                    INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
-                    VALUES (?, ?)
-                    """,
-                    (cid, wk),
-                )
-            stored = self._conn.execute(
-                "SELECT * FROM channels WHERE channel_id=?", (cid,)
-            ).fetchone()
-            if stored is not None:
-                aliases = [
-                    {"name": row["name"], "first_seen": row["first_seen"]}
-                    for row in self._conn.execute(
-                        "SELECT name, first_seen FROM channel_aliases WHERE channel_id=?",
+            if is_stub:
+                if good is None:
+                    msg_n = self._conn.execute(
+                        "SELECT COUNT(*) AS c FROM messages WHERE channel_id=?",
                         (cid,),
-                    ).fetchall()
-                ]
-                self.append_entity_change(
-                    hlc=hlc,
-                    device_id=device_id,
-                    entity="channel",
-                    entity_key=cid,
-                    payload={
-                        "channel_id": cid,
-                        "workspace_key": stored["workspace_key"],
-                        "workspace_keys": ws_keys,
-                        "aliases": [a["name"] for a in aliases],
-                        "alias_records": aliases,
-                        "context_team_id": stored["context_team_id"],
-                        "name": stored["name"],
-                        "kind": stored["kind"],
-                        "is_ext_shared": bool(stored["is_ext_shared"]),
-                        "is_archived": bool(stored["is_archived"]),
-                        "is_member": bool(stored["is_member"]),
-                        "topic": stored["topic"],
-                        "purpose": stored["purpose"],
-                        "im_user_id": stored["im_user_id"],
-                        "raw": json.loads(stored["raw_json"] or "{}"),
-                        "first_seen": stored["first_seen"],
-                        "last_seen": stored["last_seen"],
-                        "field_hlcs": {
-                            k: v
-                            for k, v in _load_field_hlcs(stored["field_hlcs_json"]).items()
-                            if v and v != _UNKNOWN_FIELD_HLC and not k.startswith("_")
-                        },
-                        "clock_epoch": self.directory_clock_epoch(),
-                        "clock_repair": True,
-                    },
+                    ).fetchone()["c"]
+                    if msg_n == 0:
+                        self._conn.execute(
+                            "DELETE FROM channel_workspaces WHERE channel_id=?", (cid,)
+                        )
+                        self._conn.execute(
+                            "DELETE FROM channel_aliases WHERE channel_id=?", (cid,)
+                        )
+                        self._conn.execute(
+                            "DELETE FROM channel_status WHERE channel_id=?", (cid,)
+                        )
+                        self._conn.execute(
+                            "DELETE FROM channels WHERE channel_id=?", (cid,)
+                        )
+                        deleted += 1
+                    else:
+                        skipped += 1
+                    continue
+
+                if crow["updated_hlc"]:
+                    clock.observe(str(crow["updated_hlc"]))
+                hlc = clock.now()
+                seen_at = str(
+                    good.get("last_seen") or good.get("first_seen") or _utc_now()
                 )
-            restored += 1
+                good_raw_candidate = good.get("raw")
+                good_raw: dict[str, Any] = (
+                    good_raw_candidate if isinstance(good_raw_candidate, dict) else {}
+                )
+                ch = Channel(
+                    channel_id=cid,
+                    workspace_key=str(good["workspace_key"]),
+                    context_team_id=good.get("context_team_id"),
+                    name=good.get("name"),
+                    kind=str(good.get("kind") or "unknown"),
+                    is_ext_shared=bool(good.get("is_ext_shared")),
+                    is_archived=bool(good.get("is_archived")),
+                    is_member=bool(good.get("is_member")),
+                    topic=good.get("topic"),
+                    purpose=good.get("purpose"),
+                    im_user_id=good.get("im_user_id"),
+                    raw=good_raw,
+                )
+                field_hlcs = {
+                    "workspace_key": hlc,
+                    "name": hlc,
+                    "topic": hlc,
+                    "purpose": hlc,
+                    "im_user_id": hlc,
+                    "context_team_id": hlc,
+                    _REPAIR_HLC_KEY: hlc,
+                }
+                self.upsert_channel(
+                    ch,
+                    hlc,
+                    seen_at,
+                    device_id=device_id,
+                    write_change_log=False,
+                    hlc_lww=True,
+                    commit=False,
+                    incoming_field_hlcs=field_hlcs,
+                    force_fields=True,
+                )
+                if ch.workspace_key and ch.workspace_key not in allowed:
+                    allowed = [*allowed, ch.workspace_key]
+                self._replace_channel_workspaces(cid, allowed)
+                self._emit_channel_association_repair(
+                    channel_id=cid,
+                    device_id=device_id,
+                    hlc=hlc,
+                    workspace_keys=allowed,
+                )
+                restored += 1
+                continue
+
+            # Non-stub row: still drop associations that only ever came from stubs.
+            if not payloads:
+                continue
+            current = {
+                row["workspace_key"]
+                for row in self._conn.execute(
+                    "SELECT workspace_key FROM channel_workspaces WHERE channel_id=?",
+                    (cid,),
+                )
+            }
+            if current == set(allowed):
+                continue
+            if crow["updated_hlc"]:
+                clock.observe(str(crow["updated_hlc"]))
+            hlc = clock.now()
+            self._replace_channel_workspaces(cid, allowed)
+            self._emit_channel_association_repair(
+                channel_id=cid,
+                device_id=device_id,
+                hlc=hlc,
+                workspace_keys=allowed,
+            )
+            associations_fixed += 1
 
         if commit:
             self._conn.commit()
-        return {"restored": restored, "deleted": deleted, "skipped": skipped}
+        return {
+            "restored": restored,
+            "deleted": deleted,
+            "skipped": skipped,
+            "associations_fixed": associations_fixed,
+        }
 
     def rebuild_fts(self) -> dict[str, int]:
         """Rebuild messages_fts and messages_trigram from the current messages view."""
