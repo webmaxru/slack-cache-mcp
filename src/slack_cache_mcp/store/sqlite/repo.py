@@ -3758,6 +3758,67 @@ class SqliteRepository:
                 (channel_id, wk),
             )
 
+    def _force_restore_channel_from_payload(
+        self,
+        *,
+        channel_id: str,
+        good: dict[str, Any],
+        hlc: str,
+        device_id: str,
+        allowed: list[str],
+    ) -> list[str]:
+        """Overwrite directory fields from ``good`` and reset associations."""
+        seen_at = str(good.get("last_seen") or good.get("first_seen") or _utc_now())
+        raw_candidate = good.get("raw")
+        raw_obj: dict[str, Any] = (
+            raw_candidate if isinstance(raw_candidate, dict) else {}
+        )
+        ch = Channel(
+            channel_id=channel_id,
+            workspace_key=str(good["workspace_key"]),
+            context_team_id=good.get("context_team_id"),
+            name=good.get("name"),
+            kind=str(good.get("kind") or "unknown"),
+            is_ext_shared=bool(good.get("is_ext_shared")),
+            is_archived=bool(good.get("is_archived")),
+            is_member=bool(good.get("is_member")),
+            topic=good.get("topic"),
+            purpose=good.get("purpose"),
+            im_user_id=good.get("im_user_id"),
+            raw=raw_obj,
+        )
+        field_hlcs = {
+            "workspace_key": hlc,
+            "name": hlc,
+            "topic": hlc,
+            "purpose": hlc,
+            "im_user_id": hlc,
+            "context_team_id": hlc,
+            _REPAIR_HLC_KEY: hlc,
+        }
+        self.upsert_channel(
+            ch,
+            hlc,
+            seen_at,
+            device_id=device_id,
+            write_change_log=False,
+            hlc_lww=True,
+            commit=False,
+            incoming_field_hlcs=field_hlcs,
+            force_fields=True,
+        )
+        keys = list(allowed)
+        if ch.workspace_key and ch.workspace_key not in keys:
+            keys.append(ch.workspace_key)
+        self._replace_channel_workspaces(channel_id, keys)
+        self._emit_channel_association_repair(
+            channel_id=channel_id,
+            device_id=device_id,
+            hlc=hlc,
+            workspace_keys=keys,
+        )
+        return keys
+
     def _emit_channel_association_repair(
         self,
         *,
@@ -3928,55 +3989,12 @@ class SqliteRepository:
                 if crow["updated_hlc"]:
                     clock.observe(str(crow["updated_hlc"]))
                 hlc = clock.now()
-                seen_at = str(
-                    good.get("last_seen") or good.get("first_seen") or _utc_now()
-                )
-                good_raw_candidate = good.get("raw")
-                good_raw: dict[str, Any] = (
-                    good_raw_candidate if isinstance(good_raw_candidate, dict) else {}
-                )
-                ch = Channel(
+                allowed = self._force_restore_channel_from_payload(
                     channel_id=cid,
-                    workspace_key=str(good["workspace_key"]),
-                    context_team_id=good.get("context_team_id"),
-                    name=good.get("name"),
-                    kind=str(good.get("kind") or "unknown"),
-                    is_ext_shared=bool(good.get("is_ext_shared")),
-                    is_archived=bool(good.get("is_archived")),
-                    is_member=bool(good.get("is_member")),
-                    topic=good.get("topic"),
-                    purpose=good.get("purpose"),
-                    im_user_id=good.get("im_user_id"),
-                    raw=good_raw,
-                )
-                field_hlcs = {
-                    "workspace_key": hlc,
-                    "name": hlc,
-                    "topic": hlc,
-                    "purpose": hlc,
-                    "im_user_id": hlc,
-                    "context_team_id": hlc,
-                    _REPAIR_HLC_KEY: hlc,
-                }
-                self.upsert_channel(
-                    ch,
-                    hlc,
-                    seen_at,
-                    device_id=device_id,
-                    write_change_log=False,
-                    hlc_lww=True,
-                    commit=False,
-                    incoming_field_hlcs=field_hlcs,
-                    force_fields=True,
-                )
-                if ch.workspace_key and ch.workspace_key not in allowed:
-                    allowed = [*allowed, ch.workspace_key]
-                self._replace_channel_workspaces(cid, allowed)
-                self._emit_channel_association_repair(
-                    channel_id=cid,
-                    device_id=device_id,
+                    good=good,
                     hlc=hlc,
-                    workspace_keys=allowed,
+                    device_id=device_id,
+                    allowed=allowed,
                 )
                 restored += 1
                 continue
@@ -3993,55 +4011,12 @@ class SqliteRepository:
                 if crow["updated_hlc"]:
                     clock.observe(str(crow["updated_hlc"]))
                 hlc = clock.now()
-                seen_at = str(
-                    good.get("last_seen") or good.get("first_seen") or _utc_now()
-                )
-                good_raw_candidate = good.get("raw")
-                good_raw: dict[str, Any] = (
-                    good_raw_candidate if isinstance(good_raw_candidate, dict) else {}
-                )
-                ch = Channel(
+                allowed = self._force_restore_channel_from_payload(
                     channel_id=cid,
-                    workspace_key=str(good["workspace_key"]),
-                    context_team_id=good.get("context_team_id"),
-                    name=good.get("name"),
-                    kind=str(good.get("kind") or "unknown"),
-                    is_ext_shared=bool(good.get("is_ext_shared")),
-                    is_archived=bool(good.get("is_archived")),
-                    is_member=bool(good.get("is_member")),
-                    topic=good.get("topic"),
-                    purpose=good.get("purpose"),
-                    im_user_id=good.get("im_user_id"),
-                    raw=good_raw,
-                )
-                field_hlcs = {
-                    "workspace_key": hlc,
-                    "name": hlc,
-                    "topic": hlc,
-                    "purpose": hlc,
-                    "im_user_id": hlc,
-                    "context_team_id": hlc,
-                    _REPAIR_HLC_KEY: hlc,
-                }
-                self.upsert_channel(
-                    ch,
-                    hlc,
-                    seen_at,
-                    device_id=device_id,
-                    write_change_log=False,
-                    hlc_lww=True,
-                    commit=False,
-                    incoming_field_hlcs=field_hlcs,
-                    force_fields=True,
-                )
-                if ch.workspace_key and ch.workspace_key not in allowed:
-                    allowed = [*allowed, ch.workspace_key]
-                self._replace_channel_workspaces(cid, allowed)
-                self._emit_channel_association_repair(
-                    channel_id=cid,
-                    device_id=device_id,
+                    good=good,
                     hlc=hlc,
-                    workspace_keys=allowed,
+                    device_id=device_id,
+                    allowed=allowed,
                 )
                 restored += 1
                 continue
