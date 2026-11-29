@@ -153,6 +153,16 @@ def channel_kind(c: Mapping[str, Any]) -> str:
     return "unknown"
 
 
+def is_nonexistent_channel(c: Mapping[str, Any]) -> bool:
+    """True for Slack Redux stub rows (``isNonExistent``) that must not drive directory LWW.
+
+    Other workspaces can hold placeholder channel objects for IDs seen in mentions/unfurls.
+    Ingesting those stubs as real directory facts lets a later HLC overwrite the home
+    workspace_key (and then message projection inherits the wrong partition).
+    """
+    return bool(c.get("isNonExistent") or c.get("is_non_existent"))
+
+
 def channel_name(c: Mapping[str, Any], kind: str) -> str | None:
     if kind in ("public", "private", "mpim"):
         n = c.get("name")
@@ -213,6 +223,8 @@ def extract_channels(state: Mapping[str, Any], workspace_key: str) -> list[Chann
     out: list[Channel] = []
     for cid, c in as_dict(clean.get("channels")).items():
         if not isinstance(c, dict):
+            continue
+        if is_nonexistent_channel(c):
             continue
         kind = channel_kind(c)
         out.append(

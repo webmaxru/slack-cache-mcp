@@ -336,6 +336,9 @@ def _apply_channel(
     clean_raw = sanitize(raw) if isinstance(raw, dict) else {}
     if not isinstance(clean_raw, dict):
         clean_raw = {}
+    # Ignore Slack Redux isNonExistent stubs — they must not move workspace_key.
+    if clean_raw.get("isNonExistent") or clean_raw.get("is_non_existent"):
+        return
     ch = Channel(
         channel_id=str(payload["channel_id"]),
         workspace_key=str(payload["workspace_key"]),

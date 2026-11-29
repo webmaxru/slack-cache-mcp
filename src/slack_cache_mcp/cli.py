@@ -376,6 +376,8 @@ def rebuild_cmd(
         # Projection only after lock + demotion check succeeded.
         if do_all or projection:
             _fence_lock()
+            # Undo isNonExistent stub LWW damage before message workspace_key reproject.
+            result["channel_stub_repair"] = repo.repair_nonexistent_channel_stubs()
             rows = repo._conn.execute(  # noqa: SLF001
                 "SELECT DISTINCT channel_id, ts FROM message_versions"
             ).fetchall()
