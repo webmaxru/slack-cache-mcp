@@ -13,6 +13,7 @@ from slack_cache_mcp.store.sqlite.repo import (
     _ASSOC_REPAIR_HLC_KEY,
     _REPAIR_HLC_KEY,
     SqliteRepository,
+    _dump_field_hlcs,
     _hlc_dominates,
     _load_field_hlcs,
 )
@@ -374,7 +375,14 @@ def _apply_channel(
     )
     # Association membership is handled below (reset vs union). Avoid upsert's
     # INSERT OR IGNORE so rejected repairs cannot sneak a workspace link back in.
-    do_reset = bool(payload.get("workspace_keys_reset") and force_fields)
+    existing_field_hlcs = _load_field_hlcs(
+        existing["field_hlcs_json"] if existing else None
+    )
+    prev_assoc = existing_field_hlcs.get(_ASSOC_REPAIR_HLC_KEY)
+    # Association resets LWW on their own marker — independent of directory force_fields.
+    do_reset = bool(payload.get("workspace_keys_reset")) and not (
+        prev_assoc and _hlc_dominates(prev_assoc, hlc)
+    )
     if do_reset and existing is not None and existing["updated_hlc"]:
         try:
             existing_raw = json.loads(existing["raw_json"] or "{}")
@@ -385,10 +393,7 @@ def _apply_channel(
         )
         # Older repair must not wipe associations already established by a newer
         # non-stub channel row (delivery-order convergence).
-        if (
-            not existing_stub
-            and _hlc_dominates(str(existing["updated_hlc"]), hlc)
-        ):
+        if not existing_stub and _hlc_dominates(str(existing["updated_hlc"]), hlc):
             do_reset = False
     repo.upsert_channel(
         ch,
@@ -424,6 +429,18 @@ def _apply_channel(
                 VALUES (?, ?)
                 """,
                 (ch.channel_id, wk),
+            )
+        # Persist assoc marker on the peer so later legacy unions stay blocked.
+        stored = repo._conn.execute(  # noqa: SLF001
+            "SELECT field_hlcs_json FROM channels WHERE channel_id=?",
+            (ch.channel_id,),
+        ).fetchone()
+        if stored is not None:
+            fmap = _load_field_hlcs(stored["field_hlcs_json"])
+            fmap[_ASSOC_REPAIR_HLC_KEY] = hlc
+            repo._conn.execute(  # noqa: SLF001
+                "UPDATE channels SET field_hlcs_json=? WHERE channel_id=?",
+                (_dump_field_hlcs(fmap), ch.channel_id),
             )
     else:
         existing2 = repo._conn.execute(  # noqa: SLF001

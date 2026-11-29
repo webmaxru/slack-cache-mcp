@@ -3876,8 +3876,18 @@ class SqliteRepository:
             payloads = self._nonstub_channel_payloads(cid)
             good = payloads[0] if payloads else None
             stub_ws = self._stub_observed_workspaces(cid)
+            # Only ban workspaces that never appear as a real non-stub observation.
+            nonstub_observed: set[str] = set()
+            for payload in payloads:
+                for key in (
+                    payload.get("observed_workspace_key"),
+                    payload.get("workspace_key"),
+                ):
+                    if isinstance(key, str) and key:
+                        nonstub_observed.add(key)
+            stub_only = stub_ws - nonstub_observed
             allowed = self._workspace_keys_from_payloads(
-                payloads, stub_workspaces=stub_ws
+                payloads, stub_workspaces=stub_only
             )
             if not allowed and crow["workspace_key"] and not is_stub:
                 allowed = [str(crow["workspace_key"])]
