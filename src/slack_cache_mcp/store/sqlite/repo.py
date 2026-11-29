@@ -1826,7 +1826,12 @@ class SqliteRepository:
                         if incoming_field_hlcs is not None
                         else None
                     )
-                    field_hlcs[field] = forced if forced else incoming_clock
+                    if not forced:
+                        if current is not None:
+                            return current
+                        field_hlcs[field] = _UNKNOWN_FIELD_HLC
+                        return incoming
+                    field_hlcs[field] = forced
                     return incoming
                 if incoming_field_hlcs is not None:
                     clock_in: str | None = incoming_field_hlcs.get(field)
@@ -2028,7 +2033,14 @@ class SqliteRepository:
                             if incoming_field_hlcs is not None
                             else None
                         )
-                        field_hlcs[field] = forced if forced else incoming_clock
+                        if not forced:
+                            # Missing provenance: do not mint row-HLC authority over
+                            # an existing genuine field; only fill nulls.
+                            if current is not None:
+                                return current
+                            field_hlcs[field] = _UNKNOWN_FIELD_HLC
+                            return incoming
+                        field_hlcs[field] = forced
                         return incoming
                     if incoming_field_hlcs is not None:
                         clock_in: str | None = incoming_field_hlcs.get(field)
@@ -2368,7 +2380,14 @@ class SqliteRepository:
                             if incoming_field_hlcs is not None
                             else None
                         )
-                        field_hlcs[field] = forced if forced else incoming_clock
+                        if not forced:
+                            # Missing provenance: do not mint row-HLC authority over
+                            # an existing genuine field; only fill nulls.
+                            if current is not None:
+                                return current
+                            field_hlcs[field] = _UNKNOWN_FIELD_HLC
+                            return incoming
+                        field_hlcs[field] = forced
                         return incoming
                     if incoming_field_hlcs is not None:
                         clock_in: str | None = incoming_field_hlcs.get(field)

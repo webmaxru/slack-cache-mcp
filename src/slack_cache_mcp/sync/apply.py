@@ -425,9 +425,7 @@ def _apply_channel(
                 """,
                 (ch.channel_id, wk),
             )
-    elif not fill_nulls_only and isinstance(observed, str) and observed:
-        # After a newer association repair, older ordinary snapshots must not
-        # re-union removed links.
+    elif not fill_nulls_only:
         existing2 = repo._conn.execute(  # noqa: SLF001
             "SELECT field_hlcs_json FROM channels WHERE channel_id=?",
             (ch.channel_id,),
@@ -435,7 +433,11 @@ def _apply_channel(
         repair_clock = _load_field_hlcs(
             existing2["field_hlcs_json"] if existing2 else None
         ).get(_REPAIR_HLC_KEY)
-        if not (repair_clock and not _hlc_dominates(hlc, repair_clock)):
+        # After a newer association repair, older ordinary snapshots must not
+        # re-union removed links.
+        if repair_clock and not _hlc_dominates(hlc, repair_clock):
+            pass
+        elif isinstance(observed, str) and observed:
             repo._conn.execute(  # noqa: SLF001
                 """
                 INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
@@ -443,6 +445,17 @@ def _apply_channel(
                 """,
                 (ch.channel_id, observed),
             )
+        elif not repair_clock:
+            # Legacy/backfill payloads lack observed_workspace_key; until a local
+            # stub-repair runs, accept their workspace_keys union.
+            for wk in reset_keys:
+                repo._conn.execute(  # noqa: SLF001
+                    """
+                    INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
+                    VALUES (?, ?)
+                    """,
+                    (ch.channel_id, wk),
+                )
     alias_items: list[Any] = []
     if isinstance(payload.get("alias_records"), list):
         alias_items.extend(payload["alias_records"])
