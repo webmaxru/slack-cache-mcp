@@ -619,15 +619,8 @@ def _apply_sighting(
         last_seen=last_seen,
         commit=False,
     )
-    # Undated version-then-sighting: stamp a pending count from threads meta
-    # only when reply_count_observed_at is still NULL. Never read version
-    # raw_json (content hash excludes reply_count; ON CONFLICT keeps stale raw).
-    repo.backfill_pending_thread_observation_after_sighting(
-        channel_id=channel_id,
-        ts=ts,
-        content_sha256=content_sha256,
-        seen_at=last_seen,
-        source=source,
-        hlc=hlc,
-        commit=False,
-    )
+    # Do NOT stamp thread observations from sightings. Content hash excludes
+    # reply_count, so the same version row can accumulate different counts
+    # across observations; a sighting cannot know which count it observed.
+    # Dated counts come only from message_version payloads (obs.reply_count)
+    # applied with real times or reconciled against a prior matching sighting.

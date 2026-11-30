@@ -626,17 +626,16 @@ def test_sync_undated_version_uses_sighting_for_thread_observation(
     repo.close()
 
 
-def test_sync_version_then_sighting_backfills_thread_observation(
+def test_sync_version_then_sighting_does_not_invent_count_observation(
     tmp_path: Path,
 ) -> None:
-    """Normal ingest order: undated version first, then matching sighting."""
+    """Version-then-sighting must not invent a dated count (hash excludes counts)."""
     from slack_cache_mcp.sync.apply import apply_change_rows
 
     repo = SqliteRepository(tmp_path / "sync-version-then-sight.db")
     _setup(repo)
     root_ts = "1792263023.697519"
     sha = "sha-undated-root-vts"
-    # Undated version first — epoch seen_at skips thread_observations.
     apply_change_rows(
         repo,
         [
@@ -661,24 +660,14 @@ def test_sync_version_then_sighting_backfills_thread_observation(
                         "user": "U1",
                         "reply_count": 4,
                         "latest_reply": "1792263100.000001",
-                        "reply_users": ["U2"],
                     },
                     "source": "sync",
                     "reply_count": 4,
                     "latest_reply": "1792263100.000001",
-                    "reply_users": ["U2"],
                 },
             }
         ],
     )
-    thr0 = repo.get_thread("C09J9G50PSQ", root_ts)
-    # Epoch ingest may leave threads row without dated observations.
-    assert not any(
-        o.get("observed_at") not in (None, "1970-01-01T00:00:00Z")
-        for o in (thr0 or {}).get("observations") or []
-    )
-
-    # Matching sighting repairs version times and stamps THIS version's count.
     apply_change_rows(
         repo,
         [
@@ -705,52 +694,45 @@ def test_sync_version_then_sighting_backfills_thread_observation(
     thr = repo.get_thread("C09J9G50PSQ", root_ts)
     assert thr is not None
     assert thr["reply_count_reported"] == 4
-    assert thr["reply_count_observed_at"] == "2026-11-06T15:00:00Z"
-    assert thr["reply_count_last_seen"] == "2026-11-06T15:00:00Z"
-    assert any(o["observed_at"] == "2026-11-06T15:00:00Z" for o in thr["observations"])
-    assert any(o.get("reply_count") == 4 for o in thr["observations"])
+    # Sightings alone must not date counts (same-hash counts are ambiguous).
+    assert thr["reply_count_observed_at"] is None
+    assert thr["reply_count_last_seen"] is None
     repo.close()
 
 
-def test_root_sighting_without_version_count_does_not_stamp(
+def test_sync_sighting_then_version_stamps_payload_count(
     tmp_path: Path,
 ) -> None:
-    """Sighting of a root version that never carried reply_count must not stamp."""
+    """Sighting-first + undated version uses THIS payload's reply_count safely."""
     from slack_cache_mcp.sync.apply import apply_change_rows
 
-    repo = SqliteRepository(tmp_path / "sight-no-version-count.db")
+    repo = SqliteRepository(tmp_path / "sync-sight-then-version.db")
     _setup(repo)
     root_ts = "1792263023.697519"
-    sha_a = "sha-root-with-count"
-    sha_b = "sha-root-no-count"
-    # Undated version A with count=5.
+    sha = "sha-sight-first-root"
     apply_change_rows(
         repo,
         [
             {
                 "hlc": "2-0-dev1",
                 "device_id": "dev1",
-                "entity": "message_version",
-                "entity_key": f"C09J9G50PSQ|{root_ts}|{sha_a}",
+                "entity": "sighting",
+                "entity_key": f"C09J9G50PSQ|{root_ts}|{sha}|dev1|sync",
                 "op": "upsert",
                 "payload_json": {
                     "channel_id": "C09J9G50PSQ",
                     "ts": root_ts,
-                    "workspace_key": "E0AAXJ1125B",
-                    "content_sha256": sha_a,
-                    "source_rank": 100,
-                    "user_id": "U1",
-                    "text": "root-a",
-                    "search_text": "root-a",
-                    "raw": {"ts": root_ts, "text": "root-a", "user": "U1", "reply_count": 5},
+                    "content_sha256": sha,
+                    "device_id": "dev1",
                     "source": "sync",
-                    "reply_count": 5,
-                    "latest_reply": "1792263100.000001",
+                    "first_seen": "2026-11-06T15:00:00Z",
+                    "last_seen": "2026-11-06T15:00:00Z",
+                    "snapshot_id": "snap1",
+                    "state_sha256": "s",
                 },
             }
         ],
     )
-    # Version B (different sha) with no count, then its sighting at t3.
     apply_change_rows(
         repo,
         [
@@ -758,76 +740,37 @@ def test_root_sighting_without_version_count_does_not_stamp(
                 "hlc": "3-0-dev1",
                 "device_id": "dev1",
                 "entity": "message_version",
-                "entity_key": f"C09J9G50PSQ|{root_ts}|{sha_b}",
+                "entity_key": f"C09J9G50PSQ|{root_ts}|{sha}",
                 "op": "upsert",
                 "payload_json": {
                     "channel_id": "C09J9G50PSQ",
                     "ts": root_ts,
                     "workspace_key": "E0AAXJ1125B",
-                    "content_sha256": sha_b,
-                    "source_rank": 100,
-                    "user_id": "U1",
-                    "text": "root-b",
-                    "search_text": "root-b",
-                    "raw": {"ts": root_ts, "text": "root-b", "user": "U1"},
-                    "source": "sync",
-                },
-            },
-            {
-                "hlc": "3-1-dev1",
-                "device_id": "dev1",
-                "entity": "sighting",
-                "entity_key": f"C09J9G50PSQ|{root_ts}|{sha_b}|dev1|sync",
-                "op": "upsert",
-                "payload_json": {
-                    "channel_id": "C09J9G50PSQ",
-                    "ts": root_ts,
-                    "content_sha256": sha_b,
-                    "device_id": "dev1",
-                    "source": "sync",
-                    "first_seen": "2026-11-08T12:00:00Z",
-                    "last_seen": "2026-11-08T12:00:00Z",
-                    "snapshot_id": "snap1",
-                    "state_sha256": "s",
-                },
-            },
-        ],
-    )
-    thr = repo.get_thread("C09J9G50PSQ", root_ts)
-    assert thr["reply_count_observed_at"] is None
-    assert thr["reply_count_last_seen"] is None
-    # Dated count=7 at t2 must still apply.
-    apply_change_rows(
-        repo,
-        [
-            {
-                "hlc": "4-0-dev1",
-                "device_id": "dev1",
-                "entity": "message_version",
-                "entity_key": f"C09J9G50PSQ|{root_ts}|sha-root-count7",
-                "op": "upsert",
-                "payload_json": {
-                    "channel_id": "C09J9G50PSQ",
-                    "ts": root_ts,
-                    "workspace_key": "E0AAXJ1125B",
-                    "content_sha256": "sha-root-count7",
+                    "content_sha256": sha,
                     "source_rank": 100,
                     "user_id": "U1",
                     "text": "root",
                     "search_text": "root",
-                    "raw": {"ts": root_ts, "text": "root", "user": "U1", "reply_count": 7},
+                    "raw": {
+                        "ts": root_ts,
+                        "text": "root",
+                        "user": "U1",
+                        "reply_count": 4,
+                        "latest_reply": "1792263100.000001",
+                    },
                     "source": "sync",
-                    "reply_count": 7,
+                    "reply_count": 4,
                     "latest_reply": "1792263100.000001",
-                    "first_seen": "2026-11-07T12:00:00Z",
-                    "last_seen": "2026-11-07T12:00:00Z",
                 },
             }
         ],
     )
-    thr2 = repo.get_thread("C09J9G50PSQ", root_ts)
-    assert thr2["reply_count_reported"] == 7
-    assert thr2["reply_count_last_seen"] == "2026-11-07T12:00:00Z"
+    thr = repo.get_thread("C09J9G50PSQ", root_ts)
+    assert thr is not None
+    assert thr["reply_count_reported"] == 4
+    assert thr["reply_count_observed_at"] == "2026-11-06T15:00:00Z"
+    assert thr["reply_count_last_seen"] == "2026-11-06T15:00:00Z"
+    assert any(o.get("reply_count") == 4 for o in thr["observations"])
     repo.close()
 
 
