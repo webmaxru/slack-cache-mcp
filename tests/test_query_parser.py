@@ -3,6 +3,7 @@ from slack_cache_mcp.search.query import (
     parse_time_bound,
     unsupported_operators,
 )
+from slack_cache_mcp.timeparse import parse_time_param
 
 
 def test_parse_operators() -> None:
@@ -26,8 +27,35 @@ def test_parse_time_bound_dates() -> None:
     end = parse_time_bound("2026-01-01", end=True)
     assert end - start == 86400.0
     assert parse_time_bound("1700000000.0") == 1700000000.0
-    # Explicit Z must stay UTC (not reinterpreted as Europe/Paris).
+    # Explicit Z must stay UTC.
     assert parse_time_bound("2026-11-01T00:00:00Z") == 1793491200.0
+
+
+def test_naive_iso_defaults_to_utc() -> None:
+    """Issue #12 P0-2: naive ISO is UTC, never host-local."""
+    # 2026-11-01T00:00:00 naive → UTC midnight
+    assert parse_time_bound("2026-11-01T00:00:00") == 1793491200.0
+    assert parse_time_param("2026-11-01T00:00:00").epoch == 1793491200.0
+    # With tz=+01:00 → one hour earlier as UTC epoch
+    paris = parse_time_param("2026-11-01T00:00:00", tz="+01:00")
+    assert paris.epoch == 1793487600.0
+    # Date-only naive → UTC midnight
+    assert parse_time_bound("2026-11-01") == 1793491200.0
+
+
+def test_equivalent_inputs_match() -> None:
+    epoch = parse_time_bound("1793487600")
+    iso_offset = parse_time_bound("2026-11-01T00:00:00+01:00")
+    naive_tz = parse_time_param("2026-11-01T00:00:00", tz="+01:00").epoch
+    assert epoch == iso_offset == naive_tz
+
+
+def test_unparseable_raises() -> None:
+    try:
+        parse_time_bound("not-a-date")
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
 
 
 def test_unsupported_ops() -> None:
