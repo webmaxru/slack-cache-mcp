@@ -9,7 +9,12 @@ from typing import Any
 from slack_cache_mcp.desktop.sanitize import sanitize
 from slack_cache_mcp.desktop.slack.redux import is_message, walk_messages
 from slack_cache_mcp.domain.models import MessageObservation
-from slack_cache_mcp.ingest.hashing import content_sha256, normalize_ts, search_text_from_message
+from slack_cache_mcp.ingest.hashing import (
+    content_sha256,
+    normalize_ts,
+    search_text_from_message,
+    text_fallback_from_message,
+)
 
 
 def _load_sidecar(mirror: Path) -> list[dict[str, Any]]:
@@ -63,8 +68,7 @@ def scan_session_messages(
             ts = normalize_ts(clean.get("ts"))
             if not ts:
                 continue
-            text_val = clean.get("text")
-            text = text_val if isinstance(text_val, str) else ""
+            text = text_fallback_from_message(clean)
             out.append(
                 MessageObservation(
                     channel_id=str(cid),

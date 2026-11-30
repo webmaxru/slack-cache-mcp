@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import json
@@ -9,7 +10,10 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
@@ -32,10 +36,41 @@ from slack_cache_mcp.ingest.projection import (
     max_merge_thread_meta,
 )
 
-SCHEMA_VERSION = "5"
+SCHEMA_VERSION = "6"
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 _XOX_RE = re.compile(rb"xox[a-z]-", re.I)
+
+# Soft-exclude edit-artifact phantoms from reads/counts (issue #12 P0-1).
+_NOT_EDIT_ARTIFACT = "COALESCE(is_edit_artifact, 0)=0"
+_NOT_EDIT_ARTIFACT_M = "COALESCE(m.is_edit_artifact, 0)=0"
+
+# System subtypes optionally excluded from stats.
+_SYSTEM_SUBTYPES = frozenset(
+    {
+        "channel_join",
+        "channel_leave",
+        "channel_topic",
+        "channel_purpose",
+        "channel_name",
+        "channel_archive",
+        "channel_unarchive",
+        "group_join",
+        "group_leave",
+        "group_topic",
+        "group_purpose",
+        "group_name",
+        "group_archive",
+        "group_unarchive",
+        "bot_add",
+        "bot_remove",
+    }
+)
+
+_READ_CHANNEL_MAX_LIMIT = 200
+
+# Sentinel used when sync payloads lack observation timestamps.
+_EPOCH_SEEN_AT = "1970-01-01T00:00:00Z"
 
 
 def _utc_now() -> str:
@@ -47,6 +82,59 @@ def _ts_num(ts: str) -> float:
         return float(ts)
     except ValueError:
         return 0.0
+
+
+def _encode_ts_cursor(ts: str) -> str:
+    payload = json.dumps({"ts": ts}, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def _decode_ts_cursor(cursor: str) -> str:
+    pad = "=" * (-len(cursor) % 4)
+    try:
+        data = json.loads(base64.urlsafe_b64decode(cursor + pad).decode("utf-8"))
+    except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError(f"Invalid cursor: {cursor!r}") from exc
+    ts = data.get("ts") if isinstance(data, dict) else None
+    if not isinstance(ts, str) or not ts:
+        raise ValueError(f"Invalid cursor payload: {cursor!r}")
+    return ts
+
+
+def _raw_has_blocks_or_files(raw_json: str | None) -> bool:
+    if not raw_json:
+        return False
+    try:
+        obj = json.loads(raw_json)
+    except (TypeError, json.JSONDecodeError):
+        return False
+    if not isinstance(obj, dict):
+        return False
+    files = obj.get("files")
+    if isinstance(files, list) and any(isinstance(f, dict) and f.get("id") for f in files):
+        return True
+    blocks = obj.get("blocks")
+    if isinstance(blocks, list) and blocks:
+        return True
+    return False
+
+
+def _compute_coverage_state(
+    reply_count_reported: int | None,
+    replies_captured: int,
+) -> str:
+    reported = int(reply_count_reported or 0)
+    if reported <= 0 and replies_captured <= 0:
+        return "never_opened"
+    if reported > 0 and replies_captured <= 0:
+        return "never_opened"
+    if replies_captured > reported:
+        return "stale"
+    if replies_captured > 0 and replies_captured < reported:
+        return "partial"
+    if replies_captured == reported and reported > 0:
+        return "complete"
+    return "partial"
 
 
 # Sentinel field clock for migrated values with unknown provenance. Stable across
@@ -61,6 +149,7 @@ _REPAIR_HLC_KEY = "_repair_hlc"
 # Distinct marker for stub-association resets so directory clock_repair backfills
 # do not permanently block legacy workspace_keys unions.
 _ASSOC_REPAIR_HLC_KEY = "_assoc_repair_hlc"
+
 
 def _hlc_dominates(incoming: str, existing: str | None) -> bool:
     """True when ``incoming`` should win field-level LWW (tie → device_id lex)."""
@@ -141,12 +230,13 @@ def _filter_clause(filters: dict[str, Any], *, alias: str = "m") -> tuple[str, l
     """Shared WHERE fragments for FTS, trigram, and filter-only search."""
     sql = ""
     params: list[Any] = []
+    # Soft-exclude edit artifacts unless explicitly requested.
+    if not filters.get("include_edit_artifacts"):
+        sql += f" AND COALESCE({alias}.is_edit_artifact, 0)=0"
     channel_ids = filters.get("channel_ids") or (
         [filters["channel_id"]] if filters.get("channel_id") else None
     )
-    user_ids = filters.get("user_ids") or (
-        [filters["user_id"]] if filters.get("user_id") else None
-    )
+    user_ids = filters.get("user_ids") or ([filters["user_id"]] if filters.get("user_id") else None)
     if channel_ids:
         placeholders = ",".join("?" for _ in channel_ids)
         sql += f" AND {alias}.channel_id IN ({placeholders})"
@@ -175,10 +265,7 @@ def _filter_clause(filters: dict[str, Any], *, alias: str = "m") -> tuple[str, l
     if filters.get("has_links"):
         sql += f" AND {alias}.has_links=1"
     if filters.get("is_thread"):
-        sql += (
-            f" AND ({alias}.thread_ts IS NOT NULL OR "
-            f"COALESCE({alias}.reply_count, 0) > 0)"
-        )
+        sql += f" AND ({alias}.thread_ts IS NOT NULL OR COALESCE({alias}.reply_count, 0) > 0)"
     if filters.get("is_reply"):
         sql += f" AND {alias}.is_reply=1"
     if filters.get("is_edited"):
@@ -198,6 +285,7 @@ def _filter_clause(filters: dict[str, Any], *, alias: str = "m") -> tuple[str, l
             f" OR EXISTS ("
             f"   SELECT 1 FROM messages w"
             f"   WHERE w.channel_id={alias}.channel_id"
+            f"     AND COALESCE(w.is_edit_artifact, 0)=0"
             f"     AND w.user_id IN ({placeholders})"
             f"     AND ("
             f"       COALESCE({alias}.thread_ts, {alias}.ts) = COALESCE(w.thread_ts, w.ts)"
@@ -239,10 +327,15 @@ class SqliteRepository:
         self._vec_ready = try_load_sqlite_vec(self._conn)
         if not read_only:
             self.ensure_schema()
+            # schema.sql sets WAL via executescript; re-assert so it sticks.
+            self.ensure_wal()
         # Defer docs_vec creation until embedder dimension is known (worker).
         # Crash-released OS file locks for embedding rebuilds (see acquire_*).
         self._embed_lock_fhs: list[TextIO] = []
         self._embed_lock_owner: str | None = None
+        # Serialize overlapping read_txn callers on the shared connection.
+        self._read_txn_lock = threading.RLock()
+        self._read_txn_depth = 0
 
     def close(self) -> None:
         if self._embed_lock_fhs:
@@ -267,8 +360,7 @@ class SqliteRepository:
         """Bring older on-disk DBs up to SCHEMA_VERSION (additive only)."""
         # state_generations.vault_path existed in M1 schema.sql; still guard partial DBs.
         cols = {
-            row[1]
-            for row in self._conn.execute("PRAGMA table_info(state_generations)").fetchall()
+            row[1] for row in self._conn.execute("PRAGMA table_info(state_generations)").fetchall()
         }
         if cols and "vault_path" not in cols:
             self._conn.execute("ALTER TABLE state_generations ADD COLUMN vault_path TEXT")
@@ -402,14 +494,516 @@ class SqliteRepository:
         )
         # Per-field HLC maps for sparse directory LWW (additive).
         for table in ("workspaces", "channels", "users"):
-            cols = {
-                row[1] for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
-            }
+            cols = {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
             if cols and "field_hlcs_json" not in cols:
                 self._conn.execute(
                     f"ALTER TABLE {table} ADD COLUMN field_hlcs_json TEXT NOT NULL DEFAULT '{{}}'"
                 )
         self._pin_unknown_directory_field_hlcs()
+        self._migrate_issue12_schema()
+
+    def _migrate_issue12_schema(self) -> None:
+        """Schema v6: edit artifacts, thread observations, content/bot columns."""
+        msg_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(messages)").fetchall()}
+        if msg_cols:
+            for col, ddl in (
+                ("is_edit_artifact", "INTEGER NOT NULL DEFAULT 0"),
+                ("bot_id", "TEXT"),
+                ("username", "TEXT"),
+                ("content_kind", "TEXT"),
+                ("file_ids_json", "TEXT"),
+            ):
+                if col not in msg_cols:
+                    self._conn.execute(f"ALTER TABLE messages ADD COLUMN {col} {ddl}")
+        ver_cols = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(message_versions)").fetchall()
+        }
+        if ver_cols:
+            if "is_edit_artifact" not in ver_cols:
+                self._conn.execute(
+                    "ALTER TABLE message_versions ADD COLUMN is_edit_artifact INTEGER NOT NULL DEFAULT 0"
+                )
+            # Version-scoped count fields (updated on conflict; unlike raw_json).
+            if "reply_count" not in ver_cols:
+                self._conn.execute("ALTER TABLE message_versions ADD COLUMN reply_count INTEGER")
+            if "latest_reply" not in ver_cols:
+                self._conn.execute("ALTER TABLE message_versions ADD COLUMN latest_reply TEXT")
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS thread_observations (
+              channel_id TEXT NOT NULL,
+              thread_ts TEXT NOT NULL,
+              reply_count INTEGER,
+              latest_reply TEXT,
+              reply_users_json TEXT,
+              observed_at TEXT NOT NULL,
+              source TEXT NOT NULL,
+              PRIMARY KEY (channel_id, thread_ts, observed_at, source)
+            ) STRICT
+            """
+        )
+        thr_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(threads)").fetchall()}
+        if thr_cols:
+            if "coverage_state" not in thr_cols:
+                self._conn.execute(
+                    "ALTER TABLE threads ADD COLUMN coverage_state TEXT NOT NULL DEFAULT 'never_opened'"
+                )
+            if "reply_count_observed_at" not in thr_cols:
+                self._conn.execute("ALTER TABLE threads ADD COLUMN reply_count_observed_at TEXT")
+            if "reply_count_last_seen" not in thr_cols:
+                self._conn.execute("ALTER TABLE threads ADD COLUMN reply_count_last_seen TEXT")
+            # Seed / re-seed watermark as the greatest of reply_count_observed_at
+            # and MAX(count observation times). COALESCE prefers observed_at even
+            # when history has a later unchanged-count sighting; max() does not.
+            if self.get_meta("reply_count_last_seen_backfill_v8") != "1":
+                # SQLite scalar max(a,NULL) is NULL — use NULL-safe CASE.
+                self._conn.execute(
+                    """
+                    UPDATE threads SET reply_count_last_seen = (
+                      CASE
+                        WHEN reply_count_observed_at IS NULL THEN (
+                          SELECT MAX(o.observed_at) FROM thread_observations o
+                          WHERE o.channel_id=threads.channel_id
+                            AND o.thread_ts=threads.thread_ts
+                            AND o.reply_count IS NOT NULL
+                        )
+                        WHEN (
+                          SELECT MAX(o.observed_at) FROM thread_observations o
+                          WHERE o.channel_id=threads.channel_id
+                            AND o.thread_ts=threads.thread_ts
+                            AND o.reply_count IS NOT NULL
+                        ) IS NULL THEN reply_count_observed_at
+                        WHEN reply_count_observed_at >= (
+                          SELECT MAX(o.observed_at) FROM thread_observations o
+                          WHERE o.channel_id=threads.channel_id
+                            AND o.thread_ts=threads.thread_ts
+                            AND o.reply_count IS NOT NULL
+                        ) THEN reply_count_observed_at
+                        ELSE (
+                          SELECT MAX(o.observed_at) FROM thread_observations o
+                          WHERE o.channel_id=threads.channel_id
+                            AND o.thread_ts=threads.thread_ts
+                            AND o.reply_count IS NOT NULL
+                        )
+                      END
+                    )
+                    WHERE reply_count_last_seen IS NULL
+                       OR reply_count_last_seen < COALESCE(reply_count_observed_at, '')
+                       OR reply_count_last_seen < COALESCE((
+                          SELECT MAX(o.observed_at) FROM thread_observations o
+                          WHERE o.channel_id=threads.channel_id
+                            AND o.thread_ts=threads.thread_ts
+                            AND o.reply_count IS NOT NULL
+                       ), '')
+                    """
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO meta(key, value)
+                    VALUES ('reply_count_last_seen_backfill_v8', '1')
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                    """
+                )
+        self._migrate_edit_artifacts()
+        self._purge_already_marked_edit_artifact_search_docs()
+        self._drain_pending_thread_doc_rebuilds()
+        self._backfill_thread_coverage()
+
+    def _migrate_edit_artifacts(self) -> None:
+        """Mark phantom edit-stamp rows as is_edit_artifact=1 (idempotent).
+
+        Strict match (issue #12 P0-1): same channel; ``ts`` equals a peer's current
+        *or historical* ``edited_ts`` (any ``message_versions`` row); same user
+        (peer message author *or* ``edited.user`` on that version); empty text;
+        no files/blocks; subtype null.
+        """
+        candidates = self._conn.execute(
+            """
+            SELECT m.channel_id, m.ts, m.user_id, m.text, m.subtype, m.has_files,
+                   m.rowid AS m_rowid
+            FROM messages m
+            WHERE COALESCE(m.is_edit_artifact, 0)=0
+              AND (m.subtype IS NULL OR m.subtype='')
+              AND (m.text IS NULL OR m.text='')
+              AND COALESCE(m.has_files, 0)=0
+              AND (
+                EXISTS (
+                  SELECT 1 FROM messages o
+                  WHERE o.channel_id=m.channel_id
+                    AND o.edited_ts=m.ts
+                    AND o.ts!=m.ts
+                    AND (
+                      (o.user_id IS NULL AND m.user_id IS NULL)
+                      OR o.user_id=m.user_id
+                    )
+                    AND COALESCE(o.is_edit_artifact, 0)=0
+                )
+                OR EXISTS (
+                  SELECT 1 FROM message_versions v
+                  WHERE v.channel_id=m.channel_id
+                    AND v.edited_ts=m.ts
+                    AND v.ts!=m.ts
+                    AND COALESCE(v.is_edit_artifact, 0)=0
+                    AND (
+                      (v.user_id IS NULL AND m.user_id IS NULL)
+                      OR v.user_id=m.user_id
+                      OR (
+                        m.user_id IS NOT NULL
+                        AND json_extract(v.raw_json, '$.edited.user')=m.user_id
+                      )
+                    )
+                )
+              )
+            """
+        ).fetchall()
+        marked = 0
+        for row in candidates:
+            # Confirm no blocks/files in any version raw
+            vers = self._conn.execute(
+                """
+                SELECT raw_json FROM message_versions
+                WHERE channel_id=? AND ts=?
+                """,
+                (row["channel_id"], row["ts"]),
+            ).fetchall()
+            if any(_raw_has_blocks_or_files(v["raw_json"]) for v in vers):
+                continue
+            self._mark_edit_artifact(row["channel_id"], row["ts"])
+            marked += 1
+        # Always refresh meta so re-runs stay idempotent and report cumulative total.
+        total = self._conn.execute(
+            "SELECT COUNT(*) AS c FROM messages WHERE COALESCE(is_edit_artifact,0)=1"
+        ).fetchone()["c"]
+        self._conn.execute(
+            """
+            INSERT INTO meta(key, value) VALUES ('edit_artifact_migration_count', ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """,
+            (str(total),),
+        )
+        # Keep marked count available for tests that inspect the last pass.
+        self._conn.execute(
+            """
+            INSERT INTO meta(key, value) VALUES ('edit_artifact_migration_last_pass', ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """,
+            (str(marked),),
+        )
+
+    def _mark_edit_artifact(self, channel_id: str, ts: str) -> None:
+        """Sticky soft-exclude: mark message + all versions as edit artifacts."""
+        self._conn.execute(
+            "UPDATE messages SET is_edit_artifact=1 WHERE channel_id=? AND ts=?",
+            (channel_id, ts),
+        )
+        self._conn.execute(
+            """
+            UPDATE message_versions SET is_edit_artifact=1
+            WHERE channel_id=? AND ts=?
+            """,
+            (channel_id, ts),
+        )
+        self._purge_search_docs_after_edit_artifact(channel_id, ts)
+
+    def _purge_search_docs_after_edit_artifact(self, channel_id: str, ts: str) -> None:
+        """Drop retrieval docs that could still surface a newly marked phantom.
+
+        Narrow scope: message doc for this ts, thread doc anchored at this ts
+        *or* the message's parent ``thread_ts``, and window docs whose
+        [start_ts, end_ts] span this ts. Unrelated thread/window docs in the
+        channel are left intact; windows are marked dirty so the daemon
+        rebuilds them without the artifact.
+        """
+        row = self._conn.execute(
+            "SELECT rowid, thread_ts FROM messages WHERE channel_id=? AND ts=?",
+            (channel_id, ts),
+        ).fetchone()
+        message_rowid = int(row["rowid"]) if row else None
+        thread_ts = str(row["thread_ts"]) if row and row["thread_ts"] else None
+        # Parent thread anchor (reply phantoms) OR the artifact ts itself.
+        thread_anchors = [ts]
+        if thread_ts and thread_ts != ts:
+            thread_anchors.append(thread_ts)
+        thread_placeholders = ",".join("?" for _ in thread_anchors)
+        if message_rowid is not None:
+            docs = self._conn.execute(
+                f"""
+                SELECT doc_id FROM search_docs
+                WHERE channel_id=? AND (
+                  (kind='message' AND (anchor_ts=? OR message_rowid=?))
+                  OR (kind='thread' AND anchor_ts IN ({thread_placeholders}))
+                  OR (
+                    kind='window'
+                    AND start_ts IS NOT NULL AND end_ts IS NOT NULL
+                    AND CAST(start_ts AS REAL) <= CAST(? AS REAL)
+                    AND CAST(end_ts AS REAL) >= CAST(? AS REAL)
+                  )
+                )
+                """,
+                (channel_id, ts, message_rowid, *thread_anchors, ts, ts),
+            ).fetchall()
+        else:
+            docs = self._conn.execute(
+                f"""
+                SELECT doc_id FROM search_docs
+                WHERE channel_id=? AND (
+                  (kind='message' AND anchor_ts=?)
+                  OR (kind='thread' AND anchor_ts IN ({thread_placeholders}))
+                  OR (
+                    kind='window'
+                    AND start_ts IS NOT NULL AND end_ts IS NOT NULL
+                    AND CAST(start_ts AS REAL) <= CAST(? AS REAL)
+                    AND CAST(end_ts AS REAL) >= CAST(? AS REAL)
+                  )
+                )
+                """,
+                (channel_id, ts, *thread_anchors, ts, ts),
+            ).fetchall()
+        self._delete_search_doc_ids([int(d["doc_id"]) for d in docs])
+        # Rebuild legitimate parent thread docs (daemon only drains windows).
+        for anchor in thread_anchors:
+            if anchor == ts and thread_ts and thread_ts != ts:
+                # Skip rebuilding a thread doc anchored on the phantom itself.
+                continue
+            self._rebuild_thread_search_doc(channel_id, anchor)
+        with contextlib.suppress(Exception):
+            self.mark_windows_dirty(channel_id)
+
+    def _queue_thread_doc_rebuild(self, channel_id: str, thread_ts: str) -> None:
+        """Durably queue a thread search-doc rebuild (survives failed attempts)."""
+        key = f"{channel_id}|{thread_ts}"
+        raw = self.get_meta("pending_thread_doc_rebuilds") or "[]"
+        try:
+            pending = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            pending = []
+        if not isinstance(pending, list):
+            pending = []
+        if key not in pending:
+            pending.append(key)
+        self.set_meta("pending_thread_doc_rebuilds", json.dumps(pending), commit=False)
+
+    def _drain_pending_thread_doc_rebuilds(self) -> None:
+        """Rebuild queued thread docs; keep failures queued for the next open."""
+        raw = self.get_meta("pending_thread_doc_rebuilds") or "[]"
+        try:
+            pending = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            pending = []
+        if not isinstance(pending, list) or not pending:
+            return
+        remaining: list[str] = []
+        for key in pending:
+            if not isinstance(key, str) or "|" not in key:
+                continue
+            channel_id, thread_ts = key.split("|", 1)
+            try:
+                from slack_cache_mcp.search.docs import SearchDocsBuilder
+
+                SearchDocsBuilder(self)._upsert_thread_doc(channel_id, thread_ts)  # noqa: SLF001
+            except Exception:
+                remaining.append(key)
+        self.set_meta("pending_thread_doc_rebuilds", json.dumps(remaining), commit=False)
+
+    def _rebuild_thread_search_doc(self, channel_id: str, thread_ts: str) -> None:
+        """Recreate a thread retrieval doc after artifact purge invalidated it."""
+        self._queue_thread_doc_rebuild(channel_id, thread_ts)
+        self._drain_pending_thread_doc_rebuilds()
+
+    def _delete_search_doc_ids(self, ids: list[int]) -> None:
+        if not ids:
+            return
+        placeholders = ",".join("?" for _ in ids)
+        with contextlib.suppress(Exception):
+            self._conn.execute(f"DELETE FROM docs_vec WHERE doc_id IN ({placeholders})", ids)
+        with contextlib.suppress(Exception):
+            self._conn.execute(
+                f"DELETE FROM doc_embeddings WHERE doc_id IN ({placeholders})",
+                ids,
+            )
+        self._conn.execute(f"DELETE FROM search_docs WHERE doc_id IN ({placeholders})", ids)
+
+    def _purge_already_marked_edit_artifact_search_docs(self) -> None:
+        """One-shot: purge message/thread/window docs for already-marked artifacts.
+
+        v8: after dropping phantom message docs and parent thread docs, rebuild
+        each legitimate parent thread doc (daemon only drains dirty windows, not
+        deleted thread docs). Windows stay dirty for daemon rebuild.
+        """
+        if self.get_meta("edit_artifact_search_docs_purged_v8") == "1":
+            return
+        # Table may be absent on very old schemas mid-migrate.
+        has_docs = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_docs'"
+        ).fetchone()
+        if has_docs:
+            rows = self._conn.execute(
+                """
+                SELECT channel_id, ts, thread_ts, rowid AS m_rowid
+                FROM messages
+                WHERE COALESCE(is_edit_artifact, 0)=1
+                """
+            ).fetchall()
+            dirty_channels: set[str] = set()
+            rebuild_threads: set[tuple[str, str]] = set()
+            for row in rows:
+                channel_id = str(row["channel_id"])
+                ts = str(row["ts"])
+                m_rowid = int(row["m_rowid"])
+                # Parent thread anchor: COALESCE(thread_ts, ts).
+                thread_anchor = str(row["thread_ts"]) if row["thread_ts"] else ts
+                thread_anchors = [ts] if thread_anchor == ts else [ts, thread_anchor]
+                thread_ph = ",".join("?" for _ in thread_anchors)
+                docs = self._conn.execute(
+                    f"""
+                    SELECT doc_id FROM search_docs
+                    WHERE channel_id=? AND (
+                      (kind='message' AND (anchor_ts=? OR message_rowid=?))
+                      OR (kind='thread' AND anchor_ts IN ({thread_ph}))
+                      OR (
+                        kind='window'
+                        AND start_ts IS NOT NULL AND end_ts IS NOT NULL
+                        AND CAST(start_ts AS REAL) <= CAST(? AS REAL)
+                        AND CAST(end_ts AS REAL) >= CAST(? AS REAL)
+                      )
+                    )
+                    """,
+                    (channel_id, ts, m_rowid, *thread_anchors, ts, ts),
+                ).fetchall()
+                self._delete_search_doc_ids([int(d["doc_id"]) for d in docs])
+                dirty_channels.add(channel_id)
+                # Queue parent thread rebuild (not the phantom ts itself).
+                if thread_anchor != ts:
+                    rebuild_threads.add((channel_id, thread_anchor))
+                elif thread_anchor == ts:
+                    # Top-level phantom: only rebuild if a real root still exists.
+                    real = self._conn.execute(
+                        """
+                        SELECT 1 FROM messages
+                        WHERE channel_id=? AND ts=? AND COALESCE(is_edit_artifact,0)=0
+                        """,
+                        (channel_id, ts),
+                    ).fetchone()
+                    if real:
+                        rebuild_threads.add((channel_id, ts))
+            for channel_id, anchor in sorted(rebuild_threads):
+                self._rebuild_thread_search_doc(channel_id, anchor)
+            for channel_id in sorted(dirty_channels):
+                with contextlib.suppress(Exception):
+                    self.mark_windows_dirty(channel_id)
+        self._conn.execute(
+            """
+            INSERT INTO meta(key, value)
+            VALUES ('edit_artifact_search_docs_purged_v8', '1')
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """
+        )
+
+    def _refresh_thread_coverage(self, channel_id: str, thread_ts: str) -> None:
+        """Recompute replies_captured + coverage_state after projection."""
+        row = self._conn.execute(
+            """
+            SELECT reply_count_reported FROM threads
+            WHERE channel_id=? AND thread_ts=?
+            """,
+            (channel_id, thread_ts),
+        ).fetchone()
+        if not row:
+            return
+        captured = int(
+            self._conn.execute(
+                """
+                SELECT COUNT(*) AS c FROM messages
+                WHERE channel_id=? AND thread_ts=? AND ts!=?
+                  AND COALESCE(is_edit_artifact, 0)=0
+                """,
+                (channel_id, thread_ts, thread_ts),
+            ).fetchone()["c"]
+        )
+        reported = row["reply_count_reported"]
+        coverage = _compute_coverage_state(reported, captured)
+        self._conn.execute(
+            """
+            UPDATE threads
+            SET replies_captured=?, coverage_state=?
+            WHERE channel_id=? AND thread_ts=?
+            """,
+            (captured, coverage, channel_id, thread_ts),
+        )
+
+    def _backfill_thread_coverage(self) -> None:
+        """One-shot: recompute coverage_state for every thread after schema v6."""
+        done = self.get_meta("thread_coverage_backfill_v6")
+        if done == "1":
+            return
+        rows = self._conn.execute("SELECT channel_id, thread_ts FROM threads").fetchall()
+        for row in rows:
+            self._refresh_thread_coverage(row["channel_id"], row["thread_ts"])
+        self._conn.execute(
+            """
+            INSERT INTO meta(key, value) VALUES ('thread_coverage_backfill_v6', '1')
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """
+        )
+
+    def _mark_phantoms_for_edited_ts(
+        self, channel_id: str, edited_ts: str | None, user_id: str | None
+    ) -> None:
+        """When a peer with ``edited_ts`` is projected, soft-exclude any phantom at that ts."""
+        if not edited_ts:
+            return
+        cand = self._conn.execute(
+            """
+            SELECT ts, text, subtype, has_files, user_id, is_edit_artifact
+            FROM messages
+            WHERE channel_id=? AND ts=?
+            """,
+            (channel_id, edited_ts),
+        ).fetchone()
+        if cand is None or int(cand["is_edit_artifact"] or 0) == 1:
+            return
+        if cand["subtype"] or (cand["text"] or "") or int(cand["has_files"] or 0):
+            return
+        if user_id is not None and cand["user_id"] is not None and cand["user_id"] != user_id:
+            # Still allow match via edited.user on a peer version of the original.
+            if not self._peer_edited_ts_matches(channel_id, edited_ts, cand["user_id"]):
+                return
+        vers = self._conn.execute(
+            "SELECT raw_json FROM message_versions WHERE channel_id=? AND ts=?",
+            (channel_id, edited_ts),
+        ).fetchall()
+        if any(_raw_has_blocks_or_files(v["raw_json"]) for v in vers):
+            return
+        self._mark_edit_artifact(channel_id, edited_ts)
+
+    def _peer_edited_ts_matches(self, channel_id: str, ts: str, user_id: str | None) -> bool:
+        """True when a peer message/version has this ``ts`` as (historical) edited_ts."""
+        peer = self._conn.execute(
+            """
+            SELECT 1 FROM messages
+            WHERE channel_id=? AND edited_ts=? AND ts!=?
+              AND COALESCE(is_edit_artifact,0)=0
+              AND ((user_id IS NULL AND ? IS NULL) OR user_id=?)
+            LIMIT 1
+            """,
+            (channel_id, ts, ts, user_id, user_id),
+        ).fetchone()
+        if peer:
+            return True
+        peer_v = self._conn.execute(
+            """
+            SELECT 1 FROM message_versions
+            WHERE channel_id=? AND edited_ts=? AND ts!=?
+              AND COALESCE(is_edit_artifact,0)=0
+              AND (
+                (user_id IS NULL AND ? IS NULL) OR user_id=?
+                OR (? IS NOT NULL AND json_extract(raw_json, '$.edited.user')=?)
+              )
+            LIMIT 1
+            """,
+            (channel_id, ts, ts, user_id, user_id, user_id, user_id),
+        ).fetchone()
+        return peer_v is not None
 
     def directory_clock_epoch(self) -> int:
         raw = self.get_meta(_DIRECTORY_CLOCK_EPOCH_META)
@@ -444,9 +1038,7 @@ class SqliteRepository:
         ]
         for table, pk, fields in specs:
             for row in self._conn.execute(f"SELECT * FROM {table}").fetchall():
-                repaired = {
-                    field: _UNKNOWN_FIELD_HLC for field in fields if row[field] is not None
-                }
+                repaired = {field: _UNKNOWN_FIELD_HLC for field in fields if row[field] is not None}
                 self._conn.execute(
                     f"UPDATE {table} SET field_hlcs_json=? WHERE {pk}=?",
                     (_dump_field_hlcs(repaired), row[pk]),
@@ -552,9 +1144,7 @@ class SqliteRepository:
             self.set_directory_clock_epoch(_DIRECTORY_CLOCK_EPOCH_REPAIR, commit=False)
         self.set_meta("field_hlcs_policy", "v8-pending-outbox-purge", commit=False)
 
-    def upsert_device(
-        self, device_id: str, label: str, *, public_key: str | None = None
-    ) -> None:
+    def upsert_device(self, device_id: str, label: str, *, public_key: str | None = None) -> None:
         now = _utc_now()
         self._conn.execute(
             """
@@ -1036,9 +1626,7 @@ class SqliteRepository:
                 "domain": r["domain"],
                 "self_user_id": r["self_user_id"],
             }
-            if self._outbox_covers_fields(
-                device_id, "workspace", r["workspace_key"], required
-            ):
+            if self._outbox_covers_fields(device_id, "workspace", r["workspace_key"], required):
                 continue
             ws = Workspace(
                 workspace_key=r["workspace_key"],
@@ -1098,9 +1686,7 @@ class SqliteRepository:
                 "SELECT name, first_seen FROM channel_aliases WHERE channel_id=?",
                 (r["channel_id"],),
             ).fetchall()
-            aliases = [
-                {"name": row["name"], "first_seen": row["first_seen"]} for row in alias_rows
-            ]
+            aliases = [{"name": row["name"], "first_seen": row["first_seen"]} for row in alias_rows]
             # Union coverage: every workspace/alias (with earliest first_seen) must appear.
             covered_ws: set[str] = set()
             covered_alias_seen: dict[str, str] = {}
@@ -1229,9 +1815,7 @@ class SqliteRepository:
                 **required,
                 "workspace_keys": ws_keys or None,
             }
-            if self._outbox_covers_fields(
-                device_id, "user", r["user_id"], required_with_assoc
-            ):
+            if self._outbox_covers_fields(device_id, "user", r["user_id"], required_with_assoc):
                 # Association coverage: every workspace_key must appear in some payload.
                 covered_user_ws: set[str] = set()
                 for prow in self._conn.execute(
@@ -1351,8 +1935,7 @@ class SqliteRepository:
             (device_id,),
         ).fetchall():
             sighting_key = (
-                f"{r['channel_id']}|{r['ts']}|{r['content_sha256']}|"
-                f"{r['device_id']}|{r['source']}"
+                f"{r['channel_id']}|{r['ts']}|{r['content_sha256']}|{r['device_id']}|{r['source']}"
             )
             if self._has_entity_outbox(device_id, "sighting", sighting_key):
                 continue
@@ -1378,9 +1961,7 @@ class SqliteRepository:
             self.set_meta("field_hlcs_policy", "v8-epoch-repair", commit=True)
         return counts
 
-    def list_change_log_since(
-        self, *, device_id: str, since_seq: int
-    ) -> list[dict[str, Any]]:
+    def list_change_log_since(self, *, device_id: str, since_seq: int) -> list[dict[str, Any]]:
         rows = self._conn.execute(
             """
             SELECT seq, hlc, device_id, entity, entity_key, op, payload_json, payload_sha256
@@ -1401,6 +1982,7 @@ class SqliteRepository:
         entity_key: str,
         payload: dict[str, Any],
         op: str = "upsert",
+        commit: bool = True,
     ) -> bool:
         from slack_cache_mcp.desktop.sanitize import sanitize
 
@@ -1417,6 +1999,7 @@ class SqliteRepository:
             op=op,
             payload=clean,
             payload_sha256=sha,
+            commit=commit,
         )
 
     def upsert_source(
@@ -1732,9 +2315,7 @@ class SqliteRepository:
                         )
                         # Root deletion must clear parent previews on reply docs.
                         if thread_root == ts:
-                            builder.refresh_reply_docs_after_parent_change(
-                                channel_id, ts
-                            )
+                            builder.refresh_reply_docs_after_parent_change(channel_id, ts)
                     except Exception:
                         pass
         self._conn.commit()
@@ -1824,9 +2405,7 @@ class SqliteRepository:
                     ):
                         return current
                     forced = (
-                        incoming_field_hlcs.get(field)
-                        if incoming_field_hlcs is not None
-                        else None
+                        incoming_field_hlcs.get(field) if incoming_field_hlcs is not None else None
                     )
                     if not forced:
                         if current is not None:
@@ -1860,14 +2439,10 @@ class SqliteRepository:
                 return value
 
             team_id = _take("team_id", existing["team_id"], ws.team_id)
-            enterprise_id = _take(
-                "enterprise_id", existing["enterprise_id"], ws.enterprise_id
-            )
+            enterprise_id = _take("enterprise_id", existing["enterprise_id"], ws.enterprise_id)
             name = _take("name", existing["name"], ws.name)
             domain = _take("domain", existing["domain"], ws.domain)
-            self_user_id = _take(
-                "self_user_id", existing["self_user_id"], ws.self_user_id
-            )
+            self_user_id = _take("self_user_id", existing["self_user_id"], ws.self_user_id)
             if force_fields and incoming_field_hlcs:
                 repair_hlc = incoming_field_hlcs.get(_REPAIR_HLC_KEY)
                 if repair_hlc:
@@ -1924,14 +2499,14 @@ class SqliteRepository:
                         "raw": json.loads(stored["raw_json"] or "{}"),
                         "first_seen": stored["first_seen"],
                         "last_seen": stored["last_seen"],
-                            "field_hlcs": {
-                                k: v
-                                for k, v in _load_field_hlcs(stored["field_hlcs_json"]).items()
-                                if v and v != _UNKNOWN_FIELD_HLC and not k.startswith("_")
-                            },
-                            "clock_epoch": self.directory_clock_epoch(),
+                        "field_hlcs": {
+                            k: v
+                            for k, v in _load_field_hlcs(stored["field_hlcs_json"]).items()
+                            if v and v != _UNKNOWN_FIELD_HLC and not k.startswith("_")
                         },
-                    )
+                        "clock_epoch": self.directory_clock_epoch(),
+                    },
+                )
         if commit:
             self._conn.commit()
 
@@ -2075,9 +2650,7 @@ class SqliteRepository:
 
                 # workspace_key is required; still LWW by its own field clock so
                 # opposite delivery orders converge.
-                workspace_key = _take(
-                    "workspace_key", existing["workspace_key"], ch.workspace_key
-                )
+                workspace_key = _take("workspace_key", existing["workspace_key"], ch.workspace_key)
                 name = _take("name", existing["name"], ch.name)
                 topic = _take("topic", existing["topic"], ch.topic)
                 purpose = _take("purpose", existing["purpose"], ch.purpose)
@@ -2098,17 +2671,14 @@ class SqliteRepository:
                     except json.JSONDecodeError:
                         existing_raw = {}
                     if isinstance(existing_raw, dict) and (
-                        existing_raw.get("isNonExistent")
-                        or existing_raw.get("is_non_existent")
+                        existing_raw.get("isNonExistent") or existing_raw.get("is_non_existent")
                     ):
                         row_wins = True
                 kind = ch.kind if row_wins else existing["kind"]
                 is_ext_shared = (
                     (1 if ch.is_ext_shared else 0) if row_wins else existing["is_ext_shared"]
                 )
-                is_archived = (
-                    (1 if ch.is_archived else 0) if row_wins else existing["is_archived"]
-                )
+                is_archived = (1 if ch.is_archived else 0) if row_wins else existing["is_archived"]
                 is_member = (1 if ch.is_member else 0) if row_wins else existing["is_member"]
                 raw_json = raw if row_wins else existing["raw_json"]
                 updated_hlc = hlc if row_wins else existing["updated_hlc"]
@@ -2201,9 +2771,7 @@ class SqliteRepository:
                             "last_seen": stored["last_seen"],
                             "field_hlcs": {
                                 k: v
-                                for k, v in _load_field_hlcs(
-                                    stored["field_hlcs_json"]
-                                ).items()
+                                for k, v in _load_field_hlcs(stored["field_hlcs_json"]).items()
                                 if v and v != _UNKNOWN_FIELD_HLC and not k.startswith("_")
                             },
                             "clock_epoch": self.directory_clock_epoch(),
@@ -2292,6 +2860,7 @@ class SqliteRepository:
             )
         if commit:
             self._conn.commit()
+
     def upsert_user(
         self,
         user: User,
@@ -2427,9 +2996,7 @@ class SqliteRepository:
 
                 name = _take("name", existing["name"], user.name)
                 real_name = _take("real_name", existing["real_name"], user.real_name)
-                display_name = _take(
-                    "display_name", existing["display_name"], user.display_name
-                )
+                display_name = _take("display_name", existing["display_name"], user.display_name)
                 title = _take("title", existing["title"], user.title)
                 tz = _take("tz", existing["tz"], user.tz)
                 team_id = _take("team_id", existing["team_id"], user.team_id)
@@ -2444,9 +3011,7 @@ class SqliteRepository:
                         (1 if user.is_deleted else 0) if row_wins else existing["is_deleted"]
                     ),
                     "is_restricted": (
-                        (1 if user.is_restricted else 0)
-                        if row_wins
-                        else existing["is_restricted"]
+                        (1 if user.is_restricted else 0) if row_wins else existing["is_restricted"]
                     ),
                     "is_ultra_restricted": (
                         (1 if user.is_ultra_restricted else 0)
@@ -2534,9 +3099,7 @@ class SqliteRepository:
                             "last_seen": stored["last_seen"],
                             "field_hlcs": {
                                 k: v
-                                for k, v in _load_field_hlcs(
-                                    stored["field_hlcs_json"]
-                                ).items()
+                                for k, v in _load_field_hlcs(stored["field_hlcs_json"]).items()
                                 if v and v != _UNKNOWN_FIELD_HLC and not k.startswith("_")
                             },
                             "clock_epoch": self.directory_clock_epoch(),
@@ -2751,6 +3314,161 @@ class SqliteRepository:
             commit=commit,
         )
 
+    def max_sighting_last_seen(
+        self, channel_id: str, ts: str, *, content_sha256: str | None = None
+    ) -> str | None:
+        """Latest non-epoch sighting ``last_seen`` for a message identity."""
+        if content_sha256:
+            row = self._conn.execute(
+                """
+                SELECT MAX(last_seen) AS last_seen FROM message_sightings
+                WHERE channel_id=? AND ts=? AND content_sha256=?
+                  AND last_seen IS NOT NULL AND last_seen!=''
+                  AND last_seen!=?
+                """,
+                (channel_id, ts, content_sha256, _EPOCH_SEEN_AT),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                """
+                SELECT MAX(last_seen) AS last_seen FROM message_sightings
+                WHERE channel_id=? AND ts=?
+                  AND last_seen IS NOT NULL AND last_seen!=''
+                  AND last_seen!=?
+                """,
+                (channel_id, ts, _EPOCH_SEEN_AT),
+            ).fetchone()
+        if row is None or not row["last_seen"]:
+            return None
+        return str(row["last_seen"])
+
+    def _upsert_thread_reply_observation(
+        self,
+        *,
+        channel_id: str,
+        thread_ts: str,
+        seen_at: str,
+        reply_count: int | None,
+        latest_reply: str | None,
+        reply_users: list[str] | None,
+        source: str,
+        hlc: str,
+        subscribed: int | None = None,
+    ) -> None:
+        """Upsert threads meta + observation history with last-seen watermark gating."""
+        prev = self._conn.execute(
+            """
+            SELECT reply_count_reported, reply_count_observed_at, reply_count_last_seen,
+                   coverage_state
+            FROM threads WHERE channel_id=? AND thread_ts=?
+            """,
+            (channel_id, thread_ts),
+        ).fetchone()
+        prev_reported = int(prev["reply_count_reported"] or 0) if prev else 0
+        prev_observed_at = (
+            str(prev["reply_count_observed_at"])
+            if prev and prev["reply_count_observed_at"]
+            else None
+        )
+        prev_last_seen = (
+            str(prev["reply_count_last_seen"]) if prev and prev["reply_count_last_seen"] else None
+        )
+        # Arrival-order gate on last *observation* time (not last change time).
+        apply_count = reply_count is not None and (
+            prev_last_seen is None or seen_at >= prev_last_seen
+        )
+        stamp_observed_at = False
+        stamp_last_seen = False
+        observed_at: str | None = prev_observed_at
+        last_seen_val: str | None = prev_last_seen
+        reported_for_insert: int | None = None
+        if apply_count:
+            assert reply_count is not None
+            new_reported = int(reply_count)
+            count_changed = not prev or new_reported != prev_reported
+            reported_for_insert = new_reported
+            # Never stamp the epoch sentinel into watermark / change-time columns.
+            if seen_at != _EPOCH_SEEN_AT:
+                stamp_last_seen = True
+                last_seen_val = seen_at
+                if count_changed:
+                    observed_at = seen_at
+                    stamp_observed_at = True
+                else:
+                    observed_at = prev_observed_at or seen_at
+        # Placeholder coverage; refreshed in reproject_message.
+        self._conn.execute(
+            """
+            INSERT INTO threads(
+              channel_id, thread_ts, reply_count_reported, replies_captured,
+              subscribed, last_reply_ts, updated_hlc, coverage_state,
+              reply_count_observed_at, reply_count_last_seen
+            ) VALUES (?, ?, ?, 0, ?, ?, ?, 'never_opened', ?, ?)
+            ON CONFLICT(channel_id, thread_ts) DO UPDATE SET
+              reply_count_reported=COALESCE(
+                excluded.reply_count_reported, threads.reply_count_reported
+              ),
+              subscribed=COALESCE(excluded.subscribed, threads.subscribed),
+              last_reply_ts=CASE
+                WHEN excluded.last_reply_ts IS NULL OR excluded.last_reply_ts = ''
+                THEN threads.last_reply_ts
+                WHEN threads.last_reply_ts IS NULL OR threads.last_reply_ts = ''
+                THEN excluded.last_reply_ts
+                WHEN CAST(excluded.last_reply_ts AS REAL)
+                     > CAST(threads.last_reply_ts AS REAL)
+                THEN excluded.last_reply_ts
+                ELSE threads.last_reply_ts
+              END,
+              updated_hlc=excluded.updated_hlc,
+              reply_count_observed_at=CASE
+                WHEN ? THEN excluded.reply_count_observed_at
+                ELSE COALESCE(threads.reply_count_observed_at, excluded.reply_count_observed_at)
+              END,
+              reply_count_last_seen=CASE
+                WHEN ? THEN excluded.reply_count_last_seen
+                ELSE COALESCE(threads.reply_count_last_seen, excluded.reply_count_last_seen)
+              END
+            """,
+            (
+                channel_id,
+                thread_ts,
+                reported_for_insert,
+                subscribed,
+                latest_reply,
+                hlc,
+                observed_at,
+                last_seen_val,
+                1 if stamp_observed_at else 0,
+                1 if stamp_last_seen else 0,
+            ),
+        )
+        # Skip undated (epoch-sentinel) observations from sync without times —
+        # they would collide on PK and corrupt reply_count_observed_at.
+        if (reply_count is not None or latest_reply is not None) and seen_at != _EPOCH_SEEN_AT:
+            self._conn.execute(
+                """
+                INSERT INTO thread_observations(
+                  channel_id, thread_ts, reply_count, latest_reply,
+                  reply_users_json, observed_at, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(channel_id, thread_ts, observed_at, source) DO UPDATE SET
+                  reply_count=COALESCE(excluded.reply_count, thread_observations.reply_count),
+                  latest_reply=COALESCE(excluded.latest_reply, thread_observations.latest_reply),
+                  reply_users_json=COALESCE(
+                    excluded.reply_users_json, thread_observations.reply_users_json
+                  )
+                """,
+                (
+                    channel_id,
+                    thread_ts,
+                    reply_count,
+                    latest_reply,
+                    json.dumps(reply_users) if reply_users else None,
+                    seen_at,
+                    source,
+                ),
+            )
+
     def ingest_observation(
         self,
         obs: MessageObservation,
@@ -2779,13 +3497,15 @@ class SqliteRepository:
             INSERT INTO message_versions(
               channel_id, ts, content_sha256, edited_ts, is_deletion, is_partial,
               source_rank, user_id, thread_ts, subtype, text, search_text, raw_json,
-              first_seen, last_seen
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              reply_count, latest_reply, first_seen, last_seen
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(channel_id, ts, content_sha256) DO UPDATE SET
               last_seen=MAX(message_versions.last_seen, excluded.last_seen),
               source_rank=MAX(message_versions.source_rank, excluded.source_rank),
               is_partial=MIN(message_versions.is_partial, excluded.is_partial),
-              is_deletion=MAX(message_versions.is_deletion, excluded.is_deletion)
+              is_deletion=MAX(message_versions.is_deletion, excluded.is_deletion),
+              reply_count=COALESCE(excluded.reply_count, message_versions.reply_count),
+              latest_reply=COALESCE(excluded.latest_reply, message_versions.latest_reply)
             """,
             (
                 obs.channel_id,
@@ -2801,6 +3521,8 @@ class SqliteRepository:
                 obs.text,
                 obs.search_text,
                 raw,
+                obs.reply_count,
+                obs.latest_reply,
                 seen_at,
                 seen_at,
             ),
@@ -2834,6 +3556,7 @@ class SqliteRepository:
             )
         if write_change_log:
             # Version content only (stable). Sightings are a separate outbox entity.
+            # Include first_seen/last_seen so sync peers get real observation times.
             version_payload = {
                 "channel_id": obs.channel_id,
                 "ts": obs.ts,
@@ -2853,6 +3576,8 @@ class SqliteRepository:
                 "reply_count": obs.reply_count,
                 "latest_reply": obs.latest_reply,
                 "reply_users": obs.reply_users,
+                "first_seen": seen_at,
+                "last_seen": seen_at,
             }
             entity_key = f"{obs.channel_id}|{obs.ts}|{obs.content_sha256}"
             self.append_entity_change(
@@ -2861,6 +3586,7 @@ class SqliteRepository:
                 entity="message_version",
                 entity_key=entity_key,
                 payload=version_payload,
+                commit=False,
             )
             if write_sighting:
                 sighting_payload = {
@@ -2883,41 +3609,36 @@ class SqliteRepository:
                     entity="sighting",
                     entity_key=sighting_key,
                     payload=sighting_payload,
+                    commit=False,
                 )
-        # thread meta
-        if obs.thread_ts or (obs.reply_count and obs.reply_count > 0):
-            root = obs.thread_ts or obs.ts
-            self._conn.execute(
-                """
-                INSERT INTO threads(
-                  channel_id, thread_ts, reply_count_reported, replies_captured,
-                  subscribed, last_reply_ts, updated_hlc
-                ) VALUES (?, ?, ?, 0, ?, ?, ?)
-                ON CONFLICT(channel_id, thread_ts) DO UPDATE SET
-                  reply_count_reported=MAX(
-                    COALESCE(threads.reply_count_reported, 0),
-                    COALESCE(excluded.reply_count_reported, 0)
-                  ),
-                  subscribed=COALESCE(excluded.subscribed, threads.subscribed),
-                  last_reply_ts=MAX(
-                    COALESCE(threads.last_reply_ts, ''),
-                    COALESCE(excluded.last_reply_ts, '')
-                  ),
-                  updated_hlc=excluded.updated_hlc
-                """,
-                (
-                    obs.channel_id,
-                    root,
-                    obs.reply_count,
-                    1 if bool(obs.raw.get("_subscribed") or obs.raw.get("subscribed")) else None,
-                    obs.latest_reply or obs.ts,
-                    hlc,
+        # thread meta + observations (issue #12 P1-4/5)
+        # Include explicit reply_count=0 so history records count decreases.
+        if obs.thread_ts or obs.reply_count is not None or obs.latest_reply is not None:
+            self._upsert_thread_reply_observation(
+                channel_id=obs.channel_id,
+                thread_ts=obs.thread_ts or obs.ts,
+                seen_at=seen_at,
+                reply_count=obs.reply_count,
+                latest_reply=obs.latest_reply or (obs.ts if obs.thread_ts else None),
+                reply_users=obs.reply_users,
+                source=obs.source,
+                hlc=hlc,
+                subscribed=(
+                    1 if bool(obs.raw.get("_subscribed") or obs.raw.get("subscribed")) else None
                 ),
             )
+        reproject_meta: dict[str, Any] | None = None
+        if reproject:
+            reproject_meta = self.reproject_message(obs.channel_id, obs.ts, commit=False)
         if commit:
             self._conn.commit()
-        if reproject:
-            self.reproject_message(obs.channel_id, obs.ts)
+            if reproject and reproject_meta is not None:
+                self.refresh_message_search_docs(
+                    obs.channel_id,
+                    obs.ts,
+                    previous_thread_ts=reproject_meta.get("previous_thread_ts"),
+                    is_new_msg=bool(reproject_meta.get("is_new_msg")),
+                )
         return existed is None
 
     def reproject_message(
@@ -2965,18 +3686,58 @@ class SqliteRepository:
         is_reply = 1 if chosen.thread_ts and chosen.thread_ts != ts else 0
         has_links = 1 if "http://" in chosen.text or "https://" in chosen.text else 0
         has_files = 0
+        file_ids: list[str] = []
+        bot_id: str | None = None
+        username: str | None = None
+        content_kind: str | None = None
+        raw_obj: dict[str, Any] = {}
         try:
-            raw_obj = json.loads(
-                self._conn.execute(
-                    "SELECT raw_json FROM message_versions WHERE channel_id=? AND ts=? AND content_sha256=?",
-                    (channel_id, ts, chosen.content_sha256),
-                ).fetchone()["raw_json"]
-            )
-            files = raw_obj.get("files") if isinstance(raw_obj, dict) else None
+            raw_row = self._conn.execute(
+                "SELECT raw_json FROM message_versions WHERE channel_id=? AND ts=? AND content_sha256=?",
+                (channel_id, ts, chosen.content_sha256),
+            ).fetchone()
+            parsed = json.loads(raw_row["raw_json"]) if raw_row else {}
+            if isinstance(parsed, dict):
+                raw_obj = parsed
+            files = raw_obj.get("files")
             if isinstance(files, list) and files:
                 has_files = 1
+                file_ids = [str(f["id"]) for f in files if isinstance(f, dict) and f.get("id")]
+            if raw_obj.get("bot_id"):
+                bot_id = str(raw_obj["bot_id"])
+            if isinstance(raw_obj.get("username"), str) and raw_obj["username"]:
+                username = str(raw_obj["username"])
+            elif isinstance(raw_obj.get("bot_profile"), dict):
+                bp = raw_obj["bot_profile"]
+                if isinstance(bp.get("name"), str) and bp["name"]:
+                    username = str(bp["name"])
+            from slack_cache_mcp.ingest.hashing import content_kind_from_message
+
+            content_kind = content_kind_from_message(raw_obj)
         except (TypeError, KeyError, json.JSONDecodeError):
             has_files = 0
+        # Sticky soft-exclude: once marked, stay marked even if the peer's current
+        # edited_ts moved to a later edit (historical edited_ts still matches).
+        prior_flag = self._conn.execute(
+            """
+            SELECT 1 FROM messages WHERE channel_id=? AND ts=? AND COALESCE(is_edit_artifact,0)=1
+            UNION ALL
+            SELECT 1 FROM message_versions
+            WHERE channel_id=? AND ts=? AND COALESCE(is_edit_artifact,0)=1
+            LIMIT 1
+            """,
+            (channel_id, ts, channel_id, ts),
+        ).fetchone()
+        is_edit_artifact = 1 if prior_flag else 0
+        if not is_edit_artifact and (
+            (not chosen.text)
+            and not chosen.subtype
+            and not has_files
+            and not _raw_has_blocks_or_files(json.dumps(raw_obj) if raw_obj else None)
+        ):
+            if self._peer_edited_ts_matches(channel_id, ts, chosen.user_id):
+                is_edit_artifact = 1
+                self._mark_edit_artifact(channel_id, ts)
         # Upsert messages
         previous_thread_ts: str | None = None
         existing = self._conn.execute(
@@ -2991,16 +3752,20 @@ class SqliteRepository:
             self._conn.execute(
                 """
                 UPDATE messages SET
-                  ts_num=?, workspace_key=?, user_id=?, thread_ts=?, is_reply=?,
+                  ts_num=?, workspace_key=?, user_id=?, bot_id=?, username=?,
+                  thread_ts=?, is_reply=?,
                   subtype=?, text=?, search_text=?, current_sha256=?, version_count=?,
                   edited_ts=?, deleted_state=?, reply_count=?, latest_reply=?,
-                  reply_users_json=?, has_files=?, has_links=?, first_seen=?, last_seen=?
+                  reply_users_json=?, has_files=?, has_links=?, content_kind=?,
+                  file_ids_json=?, is_edit_artifact=?, first_seen=?, last_seen=?
                 WHERE rowid=?
                 """,
                 (
                     _ts_num(ts),
                     workspace_key,
                     chosen.user_id,
+                    bot_id,
+                    username,
                     chosen.thread_ts,
                     is_reply,
                     chosen.subtype,
@@ -3015,6 +3780,9 @@ class SqliteRepository:
                     json.dumps(reply_users),
                     has_files,
                     has_links,
+                    content_kind,
+                    json.dumps(file_ids) if file_ids else None,
+                    is_edit_artifact,
                     first_seen,
                     last_seen,
                     rowid,
@@ -3024,11 +3792,13 @@ class SqliteRepository:
             cur = self._conn.execute(
                 """
                 INSERT INTO messages(
-                  channel_id, ts, ts_num, workspace_key, user_id, thread_ts, is_reply,
+                  channel_id, ts, ts_num, workspace_key, user_id, bot_id, username,
+                  thread_ts, is_reply,
                   subtype, text, search_text, current_sha256, version_count, edited_ts,
                   deleted_state, reply_count, latest_reply, reply_users_json,
-                  has_files, has_links, first_seen, last_seen
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  has_files, has_links, content_kind, file_ids_json, is_edit_artifact,
+                  first_seen, last_seen
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     channel_id,
@@ -3036,6 +3806,8 @@ class SqliteRepository:
                     _ts_num(ts),
                     workspace_key,
                     chosen.user_id,
+                    bot_id,
+                    username,
                     chosen.thread_ts,
                     is_reply,
                     chosen.subtype,
@@ -3050,31 +3822,70 @@ class SqliteRepository:
                     json.dumps(reply_users),
                     has_files,
                     has_links,
+                    content_kind,
+                    json.dumps(file_ids) if file_ids else None,
+                    is_edit_artifact,
                     first_seen,
                     last_seen,
                 ),
             )
             rowid = cur.lastrowid
-        author = chosen.user_id or ""
+        # Link message_files join rows
+        if file_ids:
+            for fid in file_ids:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO message_files(channel_id, ts, file_id)
+                    VALUES (?, ?, ?)
+                    """,
+                    (channel_id, ts, fid),
+                )
+        author = chosen.user_id or bot_id or username or ""
         chan_name = channel_id
         crow = self._conn.execute(
             "SELECT name FROM channels WHERE channel_id=?", (channel_id,)
         ).fetchone()
         if crow and crow["name"]:
             chan_name = crow["name"]
-        self._conn.execute(
-            "INSERT INTO messages_fts(rowid, search_text, author, channel) VALUES (?, ?, ?, ?)",
-            (rowid, chosen.search_text, author, chan_name),
-        )
-        self._conn.execute(
-            "INSERT INTO messages_trigram(rowid, search_text) VALUES (?, ?)",
-            (rowid, chosen.search_text),
-        )
+        # Soft-exclude edit artifacts from FTS indexes
+        if not is_edit_artifact:
+            self._conn.execute(
+                "INSERT INTO messages_fts(rowid, search_text, author, channel) VALUES (?, ?, ?, ?)",
+                (rowid, chosen.search_text, author, chan_name),
+            )
+            self._conn.execute(
+                "INSERT INTO messages_trigram(rowid, search_text) VALUES (?, ?)",
+                (rowid, chosen.search_text),
+            )
+        # When projecting an edited original, soft-exclude any phantom at edited_ts
+        # (covers sync order where the phantom landed before its peer).
+        edited_values = {chosen.edited_ts} if chosen.edited_ts else set()
+        for r in rows:
+            if r["edited_ts"]:
+                edited_values.add(r["edited_ts"])
+        for ets in edited_values:
+            self._mark_phantoms_for_edited_ts(channel_id, ets, chosen.user_id)
+
+        # Coverage refresh belongs here so sync (reproject=False on ingest) still updates.
+        roots: set[str] = set()
+        if chosen.thread_ts:
+            roots.add(chosen.thread_ts)
+        if previous_thread_ts:
+            roots.add(previous_thread_ts)
+        if reply_count and reply_count > 0:
+            roots.add(ts)
+        # Always refresh the message's own root identity when it is a thread root.
+        roots.add(chosen.thread_ts or ts)
+        for root in roots:
+            if root:
+                self._refresh_thread_coverage(channel_id, root)
+
         meta = {
             "previous_thread_ts": previous_thread_ts,
             "is_new_msg": existing is None,
             "thread_ts": chosen.thread_ts,
             "deleted_state": deleted,
+            "is_edit_artifact": bool(is_edit_artifact),
         }
         if commit:
             self._conn.commit()
@@ -3136,12 +3947,31 @@ class SqliteRepository:
                 raise
             pass
 
+    def resolve_workspace_key(self, workspace: str) -> str:
+        """Resolve workspace key/name/domain case-insensitively; raise LookupError if unknown."""
+        q = workspace.strip()
+        if not q:
+            raise LookupError("workspace is empty")
+        row = self._conn.execute(
+            """
+            SELECT workspace_key FROM workspaces
+            WHERE workspace_key=? COLLATE NOCASE
+               OR name=? COLLATE NOCASE
+               OR domain=? COLLATE NOCASE
+            LIMIT 1
+            """,
+            (q, q, q),
+        ).fetchone()
+        if not row:
+            raise LookupError(f"unknown workspace: {workspace!r}")
+        return str(row["workspace_key"])
+
     def list_workspaces(self) -> list[dict[str, Any]]:
         rows = self._conn.execute("SELECT * FROM workspaces ORDER BY name").fetchall()
         out = []
         for r in rows:
             msg_count = self._conn.execute(
-                "SELECT COUNT(*) AS c FROM messages WHERE workspace_key=?",
+                f"SELECT COUNT(*) AS c FROM messages WHERE workspace_key=? AND {_NOT_EDIT_ARTIFACT}",
                 (r["workspace_key"],),
             ).fetchone()["c"]
             ch_count = self._conn.execute(
@@ -3172,13 +4002,14 @@ class SqliteRepository:
         sql = "SELECT c.* FROM channels c WHERE 1=1"
         params: list[Any] = []
         if workspace:
+            wk = self.resolve_workspace_key(workspace)
             # Primary row or any channel_workspaces association (Slack Connect).
             sql += (
                 " AND (c.workspace_key=? OR EXISTS ("
                 "SELECT 1 FROM channel_workspaces cw "
                 "WHERE cw.channel_id=c.channel_id AND cw.workspace_key=?))"
             )
-            params.extend([workspace, workspace])
+            params.extend([wk, wk])
         if kinds:
             sql += f" AND c.kind IN ({','.join('?' for _ in kinds)})"
             params.extend(kinds)
@@ -3186,7 +4017,10 @@ class SqliteRepository:
             sql += " AND (c.name LIKE ? OR c.channel_id=?)"
             params.extend([f"%{query}%", query])
         if only_with_messages:
-            sql += " AND EXISTS (SELECT 1 FROM messages m WHERE m.channel_id=c.channel_id)"
+            sql += (
+                " AND EXISTS (SELECT 1 FROM messages m WHERE m.channel_id=c.channel_id"
+                f" AND {_NOT_EDIT_ARTIFACT_M})"
+            )
         sql += " ORDER BY c.name LIMIT ?"
         params.append(limit)
         rows = self._conn.execute(sql, params).fetchall()
@@ -3202,7 +4036,8 @@ class SqliteRepository:
         ]
 
     def _msg_dict(self, r: sqlite3.Row) -> dict[str, Any]:
-        return {
+        keys = set(r.keys())
+        out: dict[str, Any] = {
             "channel_id": r["channel_id"],
             "ts": r["ts"],
             "workspace_key": r["workspace_key"],
@@ -3215,6 +4050,19 @@ class SqliteRepository:
             "version_count": r["version_count"],
             "ref": f"slk://{r['workspace_key']}/{r['channel_id']}/{r['ts']}",
         }
+        if "bot_id" in keys and r["bot_id"]:
+            out["bot_id"] = r["bot_id"]
+        if "username" in keys and r["username"]:
+            out["username"] = r["username"]
+        if "content_kind" in keys and r["content_kind"]:
+            out["content_kind"] = r["content_kind"]
+        if "file_ids_json" in keys and r["file_ids_json"]:
+            with contextlib.suppress(json.JSONDecodeError, TypeError):
+                out["file_ids"] = json.loads(r["file_ids_json"])
+        if "search_text" in keys and r["search_text"] and not r["text"]:
+            # Surface blocks/attachments text when bare text was empty.
+            out["text"] = r["search_text"]
+        return out
 
     def get_message(
         self,
@@ -3222,12 +4070,15 @@ class SqliteRepository:
         channel: str,
         ts: str,
         versions: bool = False,
+        include_edit_artifacts: bool = False,
     ) -> dict[str, Any] | None:
         row = self._conn.execute(
             "SELECT * FROM messages WHERE channel_id=? AND ts=?",
             (channel, ts),
         ).fetchone()
         if not row:
+            return None
+        if not include_edit_artifacts and int(row["is_edit_artifact"] or 0) == 1:
             return None
         out = self._msg_dict(row)
         if versions:
@@ -3254,26 +4105,64 @@ class SqliteRepository:
         self,
         channel: str,
         *,
-        after: str | None = None,
-        before: str | None = None,
+        after: str | float | None = None,
+        before: str | float | None = None,
+        since: str | float | None = None,
+        until: str | float | None = None,
+        cursor: str | None = None,
         limit: int = 50,
         order: str = "newest",
         include_replies: bool = False,
-    ) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM messages WHERE channel_id=?"
+        tz: str | None = None,
+    ) -> dict[str, Any]:
+        """Paginated channel read with keyset cursor (issue #12 P0-2/P0-3).
+
+        Bounds: since/after inclusive, until/before exclusive.
+        Max ``limit`` is 200.
+        """
+        from slack_cache_mcp.timeparse import parse_time_param, resolved_bounds_dict
+
+        lim = max(1, min(int(limit), _READ_CHANNEL_MAX_LIMIT))
+        # Prefer since/until; after/before are deprecated aliases with same semantics.
+        lower_raw = since if since is not None else after
+        upper_raw = until if until is not None else before
+        since_b = parse_time_param(lower_raw, tz=tz, end=False) if lower_raw is not None else None
+        until_b = parse_time_param(upper_raw, tz=tz, end=False) if upper_raw is not None else None
+
+        sql = f"SELECT * FROM messages WHERE channel_id=? AND {_NOT_EDIT_ARTIFACT}"
         params: list[Any] = [channel]
         if not include_replies:
             sql += " AND (thread_ts IS NULL OR thread_ts=ts)"
-        if after:
+        if since_b is not None:
             sql += " AND ts_num >= ?"
-            params.append(_ts_num(after))
-        if before:
+            params.append(since_b.epoch)
+        if until_b is not None:
             sql += " AND ts_num < ?"
-            params.append(_ts_num(before))
+            params.append(until_b.epoch)
+        if cursor:
+            cur_ts = _decode_ts_cursor(cursor)
+            cur_num = _ts_num(cur_ts)
+            if order == "newest":
+                sql += " AND ts_num < ?"
+            else:
+                sql += " AND ts_num > ?"
+            params.append(cur_num)
         sql += " ORDER BY ts_num " + ("DESC" if order == "newest" else "ASC")
         sql += " LIMIT ?"
-        params.append(limit)
-        return [self._msg_dict(r) for r in self._conn.execute(sql, params).fetchall()]
+        params.append(lim + 1)
+        rows = list(self._conn.execute(sql, params).fetchall())
+        has_more = len(rows) > lim
+        page = rows[:lim]
+        next_cursor = _encode_ts_cursor(page[-1]["ts"]) if has_more and page else None
+        truncated = has_more or lim >= _READ_CHANNEL_MAX_LIMIT
+        return {
+            "messages": [self._msg_dict(r) for r in page],
+            "next_cursor": next_cursor,
+            "has_more": has_more,
+            "truncated": truncated and has_more,
+            "limit": lim,
+            "resolved": resolved_bounds_dict(since=since_b, until=until_b, tz=tz),
+        }
 
     def get_thread(
         self,
@@ -3283,24 +4172,73 @@ class SqliteRepository:
         limit: int = 200,
     ) -> dict[str, Any]:
         root = self.get_message(channel=channel, ts=thread_ts)
-        replies = self._conn.execute(
-            """
-            SELECT * FROM messages
-            WHERE channel_id=? AND thread_ts=? AND ts!=?
-            ORDER BY ts_num ASC LIMIT ?
-            """,
-            (channel, thread_ts, thread_ts, limit),
-        ).fetchall()
+        lim = max(0, int(limit))
+        # lim=0: metadata-only (empty page). lim>0: fetch lim+1 for has_more.
+        fetch_n = 0 if lim == 0 else lim + 1
+        reply_rows = list(
+            self._conn.execute(
+                f"""
+                SELECT * FROM messages
+                WHERE channel_id=? AND thread_ts=? AND ts!=?
+                  AND {_NOT_EDIT_ARTIFACT}
+                ORDER BY ts_num ASC LIMIT ?
+                """,
+                (channel, thread_ts, thread_ts, fetch_n),
+            ).fetchall()
+        )
+        if lim == 0:
+            replies = []
+            # has_more decided after COUNT below.
+            replies_has_more = False
+        else:
+            replies_has_more = len(reply_rows) > lim
+            replies = reply_rows[:lim]
+        captured_total = int(
+            self._conn.execute(
+                f"""
+                SELECT COUNT(*) AS c FROM messages
+                WHERE channel_id=? AND thread_ts=? AND ts!=?
+                  AND {_NOT_EDIT_ARTIFACT}
+                """,
+                (channel, thread_ts, thread_ts),
+            ).fetchone()["c"]
+        )
+        if lim == 0:
+            replies_has_more = captured_total > 0
         meta = self._conn.execute(
             "SELECT * FROM threads WHERE channel_id=? AND thread_ts=?",
             (channel, thread_ts),
         ).fetchone()
+        observations = [
+            dict(r)
+            for r in self._conn.execute(
+                """
+                SELECT reply_count, latest_reply, reply_users_json, observed_at, source
+                FROM thread_observations
+                WHERE channel_id=? AND thread_ts=?
+                ORDER BY observed_at ASC
+                """,
+                (channel, thread_ts),
+            ).fetchall()
+        ]
+        reported = meta["reply_count_reported"] if meta else None
+        coverage = (
+            meta["coverage_state"]
+            if meta and meta["coverage_state"]
+            else _compute_coverage_state(reported, captured_total)
+        )
         return {
             "root": root,
             "replies": [self._msg_dict(r) for r in replies],
             "missing_parent": root is None,
-            "replies_captured": len(replies),
-            "reply_count_reported": meta["reply_count_reported"] if meta else None,
+            "replies_captured": captured_total,
+            "replies_returned": len(replies),
+            "replies_has_more": replies_has_more,
+            "reply_count_reported": reported,
+            "coverage_state": coverage,
+            "reply_count_observed_at": meta["reply_count_observed_at"] if meta else None,
+            "reply_count_last_seen": meta["reply_count_last_seen"] if meta else None,
+            "observations": observations,
         }
 
     def get_context(
@@ -3313,15 +4251,17 @@ class SqliteRepository:
     ) -> dict[str, Any]:
         anchor = self.get_message(channel=channel, ts=ts)
         earlier = self._conn.execute(
-            """
+            f"""
             SELECT * FROM messages WHERE channel_id=? AND ts_num < ?
+              AND {_NOT_EDIT_ARTIFACT}
             ORDER BY ts_num DESC LIMIT ?
             """,
             (channel, _ts_num(ts), before),
         ).fetchall()
         later = self._conn.execute(
-            """
+            f"""
             SELECT * FROM messages WHERE channel_id=? AND ts_num > ?
+              AND {_NOT_EDIT_ARTIFACT}
             ORDER BY ts_num ASC LIMIT ?
             """,
             (channel, _ts_num(ts), after),
@@ -3453,18 +4393,29 @@ class SqliteRepository:
         snap = self._conn.execute(
             "SELECT * FROM snapshots ORDER BY started_at DESC LIMIT 1"
         ).fetchone()
-        msg_sql = "SELECT COUNT(*) AS c FROM messages"
+        msg_sql = f"SELECT COUNT(*) AS c FROM messages WHERE {_NOT_EDIT_ARTIFACT}"
         params: list[Any] = []
+        wk: str | None = None
         if workspace:
-            msg_sql += " WHERE workspace_key=?"
-            params.append(workspace)
+            try:
+                wk = self.resolve_workspace_key(workspace)
+            except LookupError:
+                wk = workspace
+            msg_sql += " AND workspace_key=?"
+            params.append(wk)
         count = self._conn.execute(msg_sql, params).fetchone()["c"]
+        ea_sql = "SELECT COUNT(*) AS c FROM messages WHERE COALESCE(is_edit_artifact,0)=1"
+        ea_params: list[Any] = []
+        if wk is not None:
+            ea_sql += " AND workspace_key=?"
+            ea_params.append(wk)
+        edit_artifacts = self._conn.execute(ea_sql, ea_params).fetchone()["c"]
         gens = self._conn.execute("SELECT COUNT(*) AS c FROM state_generations").fetchone()["c"]
         suspected = self._conn.execute(
-            "SELECT COUNT(*) AS c FROM messages WHERE deleted_state='suspected'"
+            f"SELECT COUNT(*) AS c FROM messages WHERE deleted_state='suspected' AND {_NOT_EDIT_ARTIFACT}"
         ).fetchone()["c"]
         deleted = self._conn.execute(
-            "SELECT COUNT(*) AS c FROM messages WHERE deleted_state='deleted'"
+            f"SELECT COUNT(*) AS c FROM messages WHERE deleted_state='deleted' AND {_NOT_EDIT_ARTIFACT}"
         ).fetchone()["c"]
         coverage_n = self._conn.execute("SELECT COUNT(*) AS c FROM coverage_ranges").fetchone()["c"]
         # Change metrics: recent snapshot stats
@@ -3539,8 +4490,10 @@ class SqliteRepository:
                 """
             ).fetchall()
         ]
+        hist_errors = self._historical_error_classes()
         return {
             "messages": count,
+            "edit_artifacts": edit_artifacts,
             "workspaces": len(self.list_workspaces()),
             "state_generations": gens,
             "deleted": deleted,
@@ -3556,7 +4509,27 @@ class SqliteRepository:
             "sources": sources,
             "state_hash": state_hash,
             "schema_version": SCHEMA_VERSION,
+            "historical_error_classes": hist_errors,
         }
+
+    def _historical_error_classes(self, *, limit: int = 10) -> list[dict[str, Any]]:
+        """Top decode-error classes from source_yield extras (issue #12 P2-4)."""
+        totals: dict[str, int] = {}
+        for row in self._conn.execute(
+            """
+            SELECT extras_json FROM source_yield
+            WHERE source_name LIKE '%historical%' OR source_name LIKE 'idb.%'
+            """
+        ).fetchall():
+            with contextlib.suppress(TypeError, json.JSONDecodeError):
+                extras = json.loads(row["extras_json"] or "{}")
+                classes = extras.get("error_classes") if isinstance(extras, dict) else None
+                if isinstance(classes, dict):
+                    for k, v in classes.items():
+                        with contextlib.suppress(TypeError, ValueError):
+                            totals[str(k)] = totals.get(str(k), 0) + int(v)
+        ranked = sorted(totals.items(), key=lambda kv: -kv[1])[:limit]
+        return [{"class": k, "count": v} for k, v in ranked]
 
     def search_fts(
         self,
@@ -3635,9 +4608,7 @@ class SqliteRepository:
         rows = self._conn.execute(sql, [*fparams, limit]).fetchall()
         return [self._msg_dict(r) for r in rows]
 
-    def _nonstub_channel_payloads(
-        self, channel_id: str
-    ) -> list[dict[str, Any]]:
+    def _nonstub_channel_payloads(self, channel_id: str) -> list[dict[str, Any]]:
         """Return non-stub channel change_log payloads ordered by row HLC (desc).
 
         ``seq`` is local arrival order and is not used — sync can insert an older
@@ -3668,9 +4639,7 @@ class SqliteRepository:
             if payload.get("workspace_keys_reset"):
                 continue
             raw_candidate = payload.get("raw")
-            praw: dict[str, Any] = (
-                raw_candidate if isinstance(raw_candidate, dict) else {}
-            )
+            praw: dict[str, Any] = raw_candidate if isinstance(raw_candidate, dict) else {}
             if praw.get("isNonExistent") or praw.get("is_non_existent"):
                 continue
             if not payload.get("name") and str(payload.get("kind") or "unknown") == "unknown":
@@ -3718,9 +4687,7 @@ class SqliteRepository:
             if not isinstance(payload, dict):
                 continue
             raw_candidate = payload.get("raw")
-            praw: dict[str, Any] = (
-                raw_candidate if isinstance(raw_candidate, dict) else {}
-            )
+            praw: dict[str, Any] = raw_candidate if isinstance(raw_candidate, dict) else {}
             if not (praw.get("isNonExistent") or praw.get("is_non_existent")):
                 continue
             key = self._payload_observed_workspace(payload)
@@ -3753,12 +4720,8 @@ class SqliteRepository:
                 _add(item)
         return keys
 
-    def _replace_channel_workspaces(
-        self, channel_id: str, workspace_keys: list[str]
-    ) -> None:
-        self._conn.execute(
-            "DELETE FROM channel_workspaces WHERE channel_id=?", (channel_id,)
-        )
+    def _replace_channel_workspaces(self, channel_id: str, workspace_keys: list[str]) -> None:
+        self._conn.execute("DELETE FROM channel_workspaces WHERE channel_id=?", (channel_id,))
         for wk in workspace_keys:
             self._conn.execute(
                 """
@@ -3780,14 +4743,10 @@ class SqliteRepository:
         """Overwrite directory fields from ``good`` and reset associations."""
         seen_at = str(good.get("last_seen") or good.get("first_seen") or _utc_now())
         raw_candidate = good.get("raw")
-        raw_obj: dict[str, Any] = (
-            raw_candidate if isinstance(raw_candidate, dict) else {}
-        )
+        raw_obj: dict[str, Any] = raw_candidate if isinstance(raw_candidate, dict) else {}
         # Prefer observation provenance: merged workspace_key may still be stub-
         # poisoned after a real upsert that lost field-LWW on that column.
-        restore_wk = self._payload_observed_workspace(good) or str(
-            good.get("workspace_key") or ""
-        )
+        restore_wk = self._payload_observed_workspace(good) or str(good.get("workspace_key") or "")
         ch = Channel(
             channel_id=channel_id,
             workspace_key=restore_wk,
@@ -3938,9 +4897,7 @@ class SqliteRepository:
             )
         clock = HLC(device_id)
         # Dominate recent log HLCs and every channel row clock (sync can reorder seq).
-        for row in self._conn.execute(
-            "SELECT hlc FROM change_log ORDER BY seq DESC LIMIT 256"
-        ):
+        for row in self._conn.execute("SELECT hlc FROM change_log ORDER BY seq DESC LIMIT 256"):
             if row["hlc"]:
                 clock.observe(str(row["hlc"]))
         for row in self._conn.execute("SELECT updated_hlc FROM channels"):
@@ -3955,9 +4912,7 @@ class SqliteRepository:
                 raw_obj = {}
             if not isinstance(raw_obj, dict):
                 raw_obj = {}
-            is_stub = bool(
-                raw_obj.get("isNonExistent") or raw_obj.get("is_non_existent")
-            )
+            is_stub = bool(raw_obj.get("isNonExistent") or raw_obj.get("is_non_existent"))
             payloads = self._nonstub_channel_payloads(cid)
             good = payloads[0] if payloads else None
             stub_ws = self._stub_observed_workspaces(cid)
@@ -3970,9 +4925,7 @@ class SqliteRepository:
                 if key:
                     nonstub_observed.add(key)
             stub_only = stub_ws - nonstub_observed
-            allowed = self._workspace_keys_from_payloads(
-                payloads, stub_workspaces=stub_only
-            )
+            allowed = self._workspace_keys_from_payloads(payloads, stub_workspaces=stub_only)
             if not allowed and crow["workspace_key"] and not is_stub:
                 allowed = [str(crow["workspace_key"])]
 
@@ -3986,15 +4939,9 @@ class SqliteRepository:
                         self._conn.execute(
                             "DELETE FROM channel_workspaces WHERE channel_id=?", (cid,)
                         )
-                        self._conn.execute(
-                            "DELETE FROM channel_aliases WHERE channel_id=?", (cid,)
-                        )
-                        self._conn.execute(
-                            "DELETE FROM channel_status WHERE channel_id=?", (cid,)
-                        )
-                        self._conn.execute(
-                            "DELETE FROM channels WHERE channel_id=?", (cid,)
-                        )
+                        self._conn.execute("DELETE FROM channel_aliases WHERE channel_id=?", (cid,))
+                        self._conn.execute("DELETE FROM channel_status WHERE channel_id=?", (cid,))
+                        self._conn.execute("DELETE FROM channels WHERE channel_id=?", (cid,))
                         deleted += 1
                     else:
                         skipped += 1
@@ -4018,9 +4965,7 @@ class SqliteRepository:
             if not payloads:
                 continue
             primary = str(crow["workspace_key"] or "")
-            primary_bad = bool(primary) and (
-                primary not in allowed or primary in stub_only
-            )
+            primary_bad = bool(primary) and (primary not in allowed or primary in stub_only)
             if primary_bad and good is not None:
                 if crow["updated_hlc"]:
                     clock.observe(str(crow["updated_hlc"]))
@@ -4413,7 +5358,7 @@ class SqliteRepository:
         workspace: str | None = None,
         include_deleted: bool = False,
     ) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM messages WHERE 1=1"
+        sql = "SELECT * FROM messages WHERE COALESCE(is_edit_artifact,0)=0"
         params: list[Any] = []
         if workspace:
             sql += " AND workspace_key=?"
@@ -4561,9 +5506,7 @@ class SqliteRepository:
         blob_n = 0
         with contextlib.suppress(sqlite3.OperationalError):
             blob_n = int(
-                self._conn.execute(
-                    "SELECT COUNT(*) AS c FROM doc_embeddings"
-                ).fetchone()["c"]
+                self._conn.execute("SELECT COUNT(*) AS c FROM doc_embeddings").fetchone()["c"]
             )
 
         def _consume(
@@ -4586,9 +5529,7 @@ class SqliteRepository:
 
                         emb = np.frombuffer(brow["embedding"], dtype=np.float32)
                         distance = 1.0 - float(
-                            cosine_similarity(
-                                np.asarray(query_vec, dtype=np.float32), emb
-                            )
+                            cosine_similarity(np.asarray(query_vec, dtype=np.float32), emb)
                         )
                 doc = self._conn.execute(
                     "SELECT * FROM search_docs WHERE doc_id=?", (doc_id,)
@@ -4600,9 +5541,7 @@ class SqliteRepository:
                 hit = self._doc_to_search_hit(dict(doc), distance=distance)
                 if hit is None:
                     continue
-                if not self._hit_passes_filters(
-                    hit, filt, kinds=kinds, doc_kind=doc["kind"]
-                ):
+                if not self._hit_passes_filters(hit, filt, kinds=kinds, doc_kind=doc["kind"]):
                     continue
                 out.append(hit)
                 if len(out) >= limit:
@@ -4621,9 +5560,7 @@ class SqliteRepository:
                 hit = self._doc_to_search_hit(dict(doc), distance=distance)
                 if hit is None:
                     continue
-                if not self._hit_passes_filters(
-                    hit, filt, kinds=kinds, doc_kind=doc["kind"]
-                ):
+                if not self._hit_passes_filters(hit, filt, kinds=kinds, doc_kind=doc["kind"]):
                     continue
                 n += 1
                 if n >= need:
@@ -4688,11 +5625,7 @@ class SqliteRepository:
                         ).fetchone()["c"]
                     )
                 divergent = docs_vec_needs_reconcile(self._conn)
-                if (
-                    blob_only > 0
-                    or divergent
-                    or _eligible_count(best, need=limit) < limit
-                ):
+                if blob_only > 0 or divergent or _eligible_count(best, need=limit) < limit:
                     need_blob_scan = True
         if need_blob_scan:
             # Any predicate not pushed into knn SQL can hide nearer blobs.
@@ -4705,8 +5638,7 @@ class SqliteRepository:
                 "include_deleted",
             }
             post_filter = any(
-                k not in sql_keys and v not in (None, False, [], "")
-                for k, v in filt.items()
+                k not in sql_keys and v not in (None, False, [], "") for k, v in filt.items()
             )
             # Unrestricted when no vec, post-filters, or known divergence;
             # otherwise expand a bounded pool until eligible hits fill.
@@ -4751,9 +5683,7 @@ class SqliteRepository:
         _consume(ranked, out=out, seen=seen)
         return out
 
-    def _doc_to_search_hit(
-        self, doc: dict[str, Any], *, distance: float
-    ) -> dict[str, Any] | None:
+    def _doc_to_search_hit(self, doc: dict[str, Any], *, distance: float) -> dict[str, Any] | None:
         score = 1.0 / (1.0 + max(0.0, float(distance)))
         if doc["kind"] == "message" and doc.get("channel_id") and doc.get("anchor_ts"):
             msg = self.get_message(channel=doc["channel_id"], ts=doc["anchor_ts"])
@@ -4761,10 +5691,15 @@ class SqliteRepository:
                 return None
             return {**msg, "score": score, "doc_kind": "message", "doc_id": doc["doc_id"]}
         # Non-message docs: surface as synthetic hits anchored when possible.
-        if doc.get("channel_id") and doc.get("anchor_ts") and doc["kind"] in {
-            "thread",
-            "window",
-        }:
+        if (
+            doc.get("channel_id")
+            and doc.get("anchor_ts")
+            and doc["kind"]
+            in {
+                "thread",
+                "window",
+            }
+        ):
             msg = self.get_message(channel=doc["channel_id"], ts=doc["anchor_ts"])
             if msg:
                 return {
@@ -4799,8 +5734,10 @@ class SqliteRepository:
         subscribed_only: bool = False,
         active_after: str | None = None,
         limit: int = 50,
+        tz: str | None = None,
+        include_observations: bool = False,
     ) -> list[dict[str, Any]]:
-        from slack_cache_mcp.search.query import parse_time_bound
+        from slack_cache_mcp.timeparse import parse_time_param
 
         sql = """
             SELECT t.*,
@@ -4812,16 +5749,19 @@ class SqliteRepository:
                      WHERE r.channel_id=t.channel_id
                        AND r.thread_ts=t.thread_ts
                        AND r.ts!=t.thread_ts
+                       AND COALESCE(r.is_edit_artifact, 0)=0
                    ) AS replies_captured_live
             FROM threads t
             LEFT JOIN messages m ON m.channel_id=t.channel_id AND m.ts=t.thread_ts
+              AND COALESCE(m.is_edit_artifact, 0)=0
             LEFT JOIN channels c ON c.channel_id=t.channel_id
             WHERE 1=1
         """
         params: list[Any] = []
         if workspace:
+            wk = self.resolve_workspace_key(workspace)
             sql += " AND COALESCE(m.workspace_key, c.workspace_key)=?"
-            params.append(workspace)
+            params.append(wk)
         if channel:
             sql += " AND t.channel_id=?"
             params.append(channel)
@@ -4829,16 +5769,30 @@ class SqliteRepository:
             sql += " AND t.subscribed=1"
         if active_after:
             sql += " AND CAST(COALESCE(t.last_reply_ts, t.thread_ts) AS REAL) >= ?"
-            try:
-                params.append(float(active_after))
-            except ValueError:
-                params.append(parse_time_bound(active_after, end=False))
+            params.append(parse_time_param(active_after, tz=tz, end=False).epoch)
         sql += " ORDER BY CAST(COALESCE(t.last_reply_ts, t.thread_ts) AS REAL) DESC LIMIT ?"
         params.append(limit)
         out: list[dict[str, Any]] = []
         for r in self._conn.execute(sql, params).fetchall():
             d = dict(r)
-            d["replies_captured"] = int(d.pop("replies_captured_live") or 0)
+            captured = int(d.pop("replies_captured_live") or 0)
+            d["replies_captured"] = captured
+            reported = d.get("reply_count_reported")
+            if not d.get("coverage_state"):
+                d["coverage_state"] = _compute_coverage_state(reported, captured)
+            if include_observations:
+                d["observations"] = [
+                    dict(o)
+                    for o in self._conn.execute(
+                        """
+                        SELECT reply_count, latest_reply, reply_users_json, observed_at, source
+                        FROM thread_observations
+                        WHERE channel_id=? AND thread_ts=?
+                        ORDER BY observed_at ASC
+                        """,
+                        (d["channel_id"], d["thread_ts"]),
+                    ).fetchall()
+                ]
             out.append(d)
         return out
 
@@ -4864,9 +5818,10 @@ class SqliteRepository:
                     after_rowid = int(since.split(":", 1)[1])
             else:
                 after_rowid = int(since)
-            sql = """
+            sql = f"""
                 SELECT * FROM messages
                 WHERE deleted_state='none' AND rowid > ?
+                  AND {_NOT_EDIT_ARTIFACT}
             """
             params: list[Any] = [after_rowid]
             order = " ORDER BY rowid ASC LIMIT ?"
@@ -4887,9 +5842,10 @@ class SqliteRepository:
             # Restrict legacy pages to the insertion boundary so concurrent
             # inserts (rowid > bound) are not returned twice after the switch.
             if len(chunks) >= 3:
-                sql = """
+                sql = f"""
                     SELECT * FROM messages
                     WHERE deleted_state='none'
+                      AND {_NOT_EDIT_ARTIFACT}
                       AND rowid <= ?
                       AND (
                         first_seen > ?
@@ -4907,15 +5863,20 @@ class SqliteRepository:
                     chunks[2],
                 ]
             else:
-                sql = """
+                sql = f"""
                     SELECT * FROM messages
                     WHERE first_seen >= ? AND deleted_state='none' AND rowid <= ?
+                      AND {_NOT_EDIT_ARTIFACT}
                 """
                 params = [cur_fs, insert_bound]
             order = " ORDER BY first_seen ASC, channel_id ASC, ts ASC LIMIT ?"
         if workspace:
+            try:
+                wk = self.resolve_workspace_key(workspace)
+            except LookupError:
+                wk = workspace
             sql += " AND workspace_key=?"
-            params.append(workspace)
+            params.append(wk)
         sql += order
         params.append(lim + 1)
         raw = list(self._conn.execute(sql, params).fetchall())
@@ -4940,12 +5901,17 @@ class SqliteRepository:
                 new_mark = f"rowid:{int(insert_bound or 0)}"
                 # Clients that stop on has_more=false must be told more rows wait.
                 post_sql = (
-                    "SELECT 1 FROM messages WHERE deleted_state='none' AND rowid > ?"
+                    f"SELECT 1 FROM messages WHERE deleted_state='none' "
+                    f"AND {_NOT_EDIT_ARTIFACT} AND rowid > ?"
                 )
                 post_params: list[Any] = [insert_bound]
                 if workspace:
+                    try:
+                        post_wk = self.resolve_workspace_key(workspace)
+                    except LookupError:
+                        post_wk = workspace
                     post_sql += " AND workspace_key=?"
-                    post_params.append(workspace)
+                    post_params.append(post_wk)
                 post_sql += " LIMIT 1"
                 if self._conn.execute(post_sql, post_params).fetchone():
                     has_more = True
@@ -4953,12 +5919,17 @@ class SqliteRepository:
             new_mark = since if use_rowid else f"rowid:{int(insert_bound or 0)}"
             if not use_rowid and insert_bound is not None:
                 post_sql = (
-                    "SELECT 1 FROM messages WHERE deleted_state='none' AND rowid > ?"
+                    f"SELECT 1 FROM messages WHERE deleted_state='none' "
+                    f"AND {_NOT_EDIT_ARTIFACT} AND rowid > ?"
                 )
                 post_params = [insert_bound]
                 if workspace:
+                    try:
+                        post_wk = self.resolve_workspace_key(workspace)
+                    except LookupError:
+                        post_wk = workspace
                     post_sql += " AND workspace_key=?"
-                    post_params.append(workspace)
+                    post_params.append(post_wk)
                 post_sql += " LIMIT 1"
                 if self._conn.execute(post_sql, post_params).fetchone():
                     has_more = True
@@ -4979,9 +5950,7 @@ class SqliteRepository:
     def _dirty_window_map(self) -> dict[str, int]:
         """channel_id -> dirty generation (list form treated as generation 1)."""
         key = "window_dirty_channels"
-        row = self._conn.execute(
-            "SELECT value FROM meta WHERE key=?", (key,)
-        ).fetchone()
+        row = self._conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         if not row:
             return {}
         with contextlib.suppress(json.JSONDecodeError, TypeError):
@@ -5005,6 +5974,351 @@ class SqliteRepository:
             """,
             (key, json.dumps(data)),
         )
+
+    @contextmanager
+    def read_txn(self) -> Iterator[None]:
+        """Snapshot-isolated read transaction for MCP tools (issue #12 P1-6).
+
+        Uses BEGIN DEFERRED so concurrent writers (WAL) cannot tear multi-statement
+        reads. Overlapping readers on the shared connection are serialized with an
+        RLock held for the entire outer transaction lifetime; nested same-thread
+        calls share the lock and one outer TX (refcount) so an inner exit cannot
+        COMMIT while an outer reader is still active.
+        """
+        self._read_txn_lock.acquire()
+        started = False
+        try:
+            depth = self._read_txn_depth
+            if depth == 0:
+                try:
+                    self._conn.execute("BEGIN DEFERRED")
+                    started = True
+                except sqlite3.OperationalError as exc:
+                    if "within a transaction" not in str(exc).lower():
+                        raise
+                    # Already in a writer TX — share it without committing on exit.
+                    started = False
+            self._read_txn_depth = depth + 1
+            try:
+                yield
+            finally:
+                self._read_txn_depth = max(0, self._read_txn_depth - 1)
+                if started and self._read_txn_depth == 0:
+                    with contextlib.suppress(sqlite3.Error):
+                        self._conn.execute("COMMIT")
+        finally:
+            self._read_txn_lock.release()
+
+    def ensure_wal(self) -> str:
+        """Confirm WAL journal mode is active; return the mode string."""
+        row = self._conn.execute("PRAGMA journal_mode").fetchone()
+        mode = str(row[0] if row else "")
+        if mode.lower() != "wal" and not self.read_only:
+            row2 = self._conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            mode = str(row2[0] if row2 else mode)
+        return mode
+
+    def stats(
+        self,
+        workspace: str,
+        *,
+        channel: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        tz: str | None = None,
+        exclude_system_subtypes: bool = False,
+    ) -> dict[str, Any]:
+        """Period statistics for a workspace (issue #12 P1-7)."""
+        from slack_cache_mcp.timeparse import parse_time_param, resolved_bounds_dict
+
+        wk = self.resolve_workspace_key(workspace)
+        since_b = parse_time_param(since, tz=tz, end=False) if since is not None else None
+        until_b = parse_time_param(until, tz=tz, end=False) if until is not None else None
+
+        where = f"workspace_key=? AND {_NOT_EDIT_ARTIFACT}"
+        params: list[Any] = [wk]
+        if channel:
+            where += " AND channel_id=?"
+            params.append(channel)
+        if since_b is not None:
+            where += " AND ts_num >= ?"
+            params.append(since_b.epoch)
+        if until_b is not None:
+            where += " AND ts_num < ?"
+            params.append(until_b.epoch)
+
+        system_where = where
+        system_params = list(params)
+        if exclude_system_subtypes:
+            placeholders = ",".join("?" for _ in _SYSTEM_SUBTYPES)
+            where += f" AND (subtype IS NULL OR subtype NOT IN ({placeholders}))"
+            params.extend(sorted(_SYSTEM_SUBTYPES))
+
+        def _count(extra: str = "", extra_params: list[Any] | None = None) -> int:
+            sql = f"SELECT COUNT(*) AS c FROM messages WHERE {where}{extra}"
+            return int(self._conn.execute(sql, params + (extra_params or [])).fetchone()["c"])
+
+        messages = _count()
+        top_level = _count(" AND (thread_ts IS NULL OR thread_ts=ts)")
+        replies = _count(" AND thread_ts IS NOT NULL AND thread_ts!=ts")
+
+        system_count = 0
+        if exclude_system_subtypes:
+            placeholders = ",".join("?" for _ in _SYSTEM_SUBTYPES)
+            system_count = int(
+                self._conn.execute(
+                    f"SELECT COUNT(*) AS c FROM messages WHERE {system_where}"
+                    f" AND subtype IN ({placeholders})",
+                    system_params + sorted(_SYSTEM_SUBTYPES),
+                ).fetchone()["c"]
+            )
+
+        ea_where = "workspace_key=? AND COALESCE(is_edit_artifact,0)=1"
+        ea_params: list[Any] = [wk]
+        if channel:
+            ea_where += " AND channel_id=?"
+            ea_params.append(channel)
+        if since_b is not None:
+            ea_where += " AND ts_num >= ?"
+            ea_params.append(since_b.epoch)
+        if until_b is not None:
+            ea_where += " AND ts_num < ?"
+            ea_params.append(until_b.epoch)
+        excluded_edit_artifacts = int(
+            self._conn.execute(
+                f"SELECT COUNT(*) AS c FROM messages WHERE {ea_where}", ea_params
+            ).fetchone()["c"]
+        )
+
+        # Threads started in period (root ts in bounds)
+        thr_where = "1=1"
+        thr_params: list[Any] = []
+        if channel:
+            thr_where += " AND t.channel_id=?"
+            thr_params.append(channel)
+        thr_where += " AND COALESCE(m.workspace_key, c.workspace_key)=?"
+        thr_params.append(wk)
+        if since_b is not None:
+            thr_where += " AND CAST(t.thread_ts AS REAL) >= ?"
+            thr_params.append(since_b.epoch)
+        if until_b is not None:
+            thr_where += " AND CAST(t.thread_ts AS REAL) < ?"
+            thr_params.append(until_b.epoch)
+
+        started_rows = self._conn.execute(
+            f"""
+            SELECT t.coverage_state,
+                   COALESCE(t.reply_count_reported, 0) AS reported,
+                   (
+                     SELECT COUNT(*) FROM messages r
+                     WHERE r.channel_id=t.channel_id AND r.thread_ts=t.thread_ts
+                       AND r.ts!=t.thread_ts AND COALESCE(r.is_edit_artifact,0)=0
+                   ) AS captured
+            FROM threads t
+            LEFT JOIN messages m ON m.channel_id=t.channel_id AND m.ts=t.thread_ts
+            LEFT JOIN channels c ON c.channel_id=t.channel_id
+            WHERE {thr_where}
+            """,
+            thr_params,
+        ).fetchall()
+
+        threads_started = {"complete": 0, "partial": 0, "never_opened": 0, "stale": 0, "total": 0}
+        reported_sum = 0
+        captured_sum = 0
+        missing_min = 0
+        missing_max = 0
+        for r in started_rows:
+            state = r["coverage_state"] or _compute_coverage_state(r["reported"], r["captured"])
+            if state not in threads_started:
+                state = "partial"
+            threads_started[state] = threads_started.get(state, 0) + 1
+            threads_started["total"] += 1
+            reported_sum += int(r["reported"] or 0)
+            captured_sum += int(r["captured"] or 0)
+            miss = max(0, int(r["reported"] or 0) - int(r["captured"] or 0))
+            missing_min += 0  # unknown timing → lower bound 0 for period
+            missing_max += miss
+
+        # Older threads active in period: only meaningful when ``since`` is set
+        # (otherwise every thread would look "older" and double-count missing).
+        older_active = 0
+        if since_b is not None:
+            # Root before since, with evidence of activity inside [since, until):
+            # captured replies, in-window observations, or in-window last_reply_ts
+            # (lifetime marker for pre-v6 threads that lack observation rows).
+            older_where = "COALESCE(m.workspace_key, c.workspace_key)=?"
+            older_params: list[Any] = [wk]
+            if channel:
+                older_where += " AND t.channel_id=?"
+                older_params.append(channel)
+            older_where += " AND CAST(t.thread_ts AS REAL) < ?"
+            older_params.append(since_b.epoch)
+            # ISO UTC for julianday(observed_at) window compares (not Slack-ts REAL).
+            since_iso = (
+                datetime.fromtimestamp(since_b.epoch, UTC)
+                .replace(microsecond=0)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+            until_iso = (
+                datetime.fromtimestamp(until_b.epoch, UTC)
+                .replace(microsecond=0)
+                .isoformat()
+                .replace("+00:00", "Z")
+                if until_b is not None
+                else None
+            )
+            activity_parts: list[str] = []
+            if until_b is not None:
+                activity_parts.append(
+                    """EXISTS (
+                         SELECT 1 FROM messages r
+                         WHERE r.channel_id=t.channel_id AND r.thread_ts=t.thread_ts
+                           AND r.ts!=t.thread_ts AND COALESCE(r.is_edit_artifact,0)=0
+                           AND r.ts_num >= ? AND r.ts_num < ?
+                       )"""
+                )
+                older_params.extend([since_b.epoch, until_b.epoch])
+                # Observation activity via Slack-ts latest_reply in window.
+                # Do not CAST ISO observed_at to REAL (yields year, not epoch).
+                activity_parts.append(
+                    """EXISTS (
+                         SELECT 1 FROM thread_observations o
+                         WHERE o.channel_id=t.channel_id AND o.thread_ts=t.thread_ts
+                           AND o.latest_reply IS NOT NULL AND o.latest_reply != ''
+                           AND o.latest_reply GLOB '[0-9]*'
+                           AND CAST(o.latest_reply AS REAL) >= ?
+                           AND CAST(o.latest_reply AS REAL) < ?
+                       )"""
+                )
+                older_params.extend([since_b.epoch, until_b.epoch])
+                # Count-only activity: a dated count observation in the window
+                # that differs from the immediately prior observation's count
+                # (unchanged repeated counts are not reply activity).
+                activity_parts.append(
+                    """EXISTS (
+                         SELECT 1 FROM thread_observations o
+                         WHERE o.channel_id=t.channel_id AND o.thread_ts=t.thread_ts
+                           AND o.reply_count IS NOT NULL
+                           AND julianday(o.observed_at) >= julianday(?)
+                           AND julianday(o.observed_at) < julianday(?)
+                           AND EXISTS (
+                             SELECT 1 FROM thread_observations p
+                             WHERE p.channel_id=o.channel_id AND p.thread_ts=o.thread_ts
+                               AND p.reply_count IS NOT NULL
+                               AND julianday(p.observed_at) < julianday(o.observed_at)
+                               AND p.reply_count != o.reply_count
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM thread_observations mid
+                                 WHERE mid.channel_id=o.channel_id
+                                   AND mid.thread_ts=o.thread_ts
+                                   AND mid.reply_count IS NOT NULL
+                                   AND julianday(mid.observed_at) > julianday(p.observed_at)
+                                   AND julianday(mid.observed_at) < julianday(o.observed_at)
+                               )
+                           )
+                       )"""
+                )
+                older_params.extend([since_iso, until_iso])
+                activity_parts.append(
+                    """(
+                         t.last_reply_ts IS NOT NULL AND t.last_reply_ts != ''
+                         AND CAST(t.last_reply_ts AS REAL) >= ?
+                         AND CAST(t.last_reply_ts AS REAL) < ?
+                       )"""
+                )
+                older_params.extend([since_b.epoch, until_b.epoch])
+            else:
+                activity_parts.append(
+                    """EXISTS (
+                         SELECT 1 FROM messages r
+                         WHERE r.channel_id=t.channel_id AND r.thread_ts=t.thread_ts
+                           AND r.ts!=t.thread_ts AND COALESCE(r.is_edit_artifact,0)=0
+                           AND r.ts_num >= ?
+                       )"""
+                )
+                older_params.append(since_b.epoch)
+                activity_parts.append(
+                    """EXISTS (
+                         SELECT 1 FROM thread_observations o
+                         WHERE o.channel_id=t.channel_id AND o.thread_ts=t.thread_ts
+                           AND o.latest_reply IS NOT NULL AND o.latest_reply != ''
+                           AND o.latest_reply GLOB '[0-9]*'
+                           AND CAST(o.latest_reply AS REAL) >= ?
+                       )"""
+                )
+                older_params.append(since_b.epoch)
+                # Open-ended window: require a count *change* vs prior obs.
+                activity_parts.append(
+                    """EXISTS (
+                         SELECT 1 FROM thread_observations o
+                         WHERE o.channel_id=t.channel_id AND o.thread_ts=t.thread_ts
+                           AND o.reply_count IS NOT NULL
+                           AND julianday(o.observed_at) >= julianday(?)
+                           AND EXISTS (
+                             SELECT 1 FROM thread_observations p
+                             WHERE p.channel_id=o.channel_id AND p.thread_ts=o.thread_ts
+                               AND p.reply_count IS NOT NULL
+                               AND julianday(p.observed_at) < julianday(o.observed_at)
+                               AND p.reply_count != o.reply_count
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM thread_observations mid
+                                 WHERE mid.channel_id=o.channel_id
+                                   AND mid.thread_ts=o.thread_ts
+                                   AND mid.reply_count IS NOT NULL
+                                   AND julianday(mid.observed_at) > julianday(p.observed_at)
+                                   AND julianday(mid.observed_at) < julianday(o.observed_at)
+                               )
+                           )
+                       )"""
+                )
+                older_params.append(since_iso)
+                activity_parts.append(
+                    """(
+                         t.last_reply_ts IS NOT NULL AND t.last_reply_ts != ''
+                         AND CAST(t.last_reply_ts AS REAL) >= ?
+                       )"""
+                )
+                older_params.append(since_b.epoch)
+            older_where += " AND (" + " OR ".join(activity_parts) + ")"
+            older_rows = self._conn.execute(
+                f"""
+                SELECT t.channel_id, t.thread_ts,
+                       COALESCE(t.reply_count_reported, 0) AS reported,
+                       (
+                         SELECT COUNT(*) FROM messages r
+                         WHERE r.channel_id=t.channel_id AND r.thread_ts=t.thread_ts
+                           AND r.ts!=t.thread_ts AND COALESCE(r.is_edit_artifact,0)=0
+                       ) AS captured
+                FROM threads t
+                LEFT JOIN messages m ON m.channel_id=t.channel_id AND m.ts=t.thread_ts
+                LEFT JOIN channels c ON c.channel_id=t.channel_id
+                WHERE {older_where}
+                """,
+                older_params,
+            ).fetchall()
+            older_active = len(older_rows)
+            # Missing replies from older overlapping threads also bound the period.
+            for r in older_rows:
+                miss = max(0, int(r["reported"] or 0) - int(r["captured"] or 0))
+                missing_max += miss
+
+        return {
+            "workspace": wk,
+            "channel": channel,
+            "messages": messages,
+            "top_level": top_level,
+            "replies": replies,
+            "excluded_edit_artifacts": excluded_edit_artifacts,
+            "system_subtype_messages": system_count,
+            "threads_started": threads_started,
+            "reported_replies": reported_sum,
+            "captured_replies": captured_sum,
+            "missing_replies": {"min": missing_min, "max": missing_max},
+            "older_threads_active": older_active,
+            "resolved": resolved_bounds_dict(since=since_b, until=until_b, tz=tz),
+            "exclude_system_subtypes": exclude_system_subtypes,
+        }
 
     def _begin_immediate(self) -> bool:
         """Start BEGIN IMMEDIATE. True if we opened it (caller may commit).
@@ -5062,9 +6376,7 @@ class SqliteRepository:
         candidates: list[Path] = []
         with contextlib.suppress(OSError):
             st = resolved_db.stat()
-            candidates.append(
-                parent / f".embedding_op.{st.st_dev}-{st.st_ino}.lock"
-            )
+            candidates.append(parent / f".embedding_op.{st.st_dev}-{st.st_ino}.lock")
         candidates.append(Path(str(resolved_db) + ".embedding_op.lock"))
         candidates.append(Path(str(self.path) + ".embedding_op.lock"))
         # Only this archive's basename sidecars — never other DBs in the dir.
@@ -5154,9 +6466,7 @@ class SqliteRepository:
                     m = self._LEGACY_EMBED_OP_OWNER_RE.match(str(data["owner"]))
                     if m:
                         pid = int(m.group(1))
-                protocol = (
-                    str(data["protocol"]) if data.get("protocol") else None
-                )
+                protocol = str(data["protocol"]) if data.get("protocol") else None
                 return str(data["owner"]), pid, protocol
         m = self._LEGACY_EMBED_OP_OWNER_RE.match(raw)
         if m:
@@ -5175,9 +6485,7 @@ class SqliteRepository:
         row = self._conn.execute(
             "SELECT value FROM meta WHERE key=?", (self._EMBED_OP_LOCK_META_KEY,)
         ).fetchone()
-        parsed = self._parse_legacy_embed_meta(
-            str(row["value"]) if row else None
-        )
+        parsed = self._parse_legacy_embed_meta(str(row["value"]) if row else None)
         if not parsed:
             return False
         other, pid, protocol = parsed
@@ -5236,9 +6544,7 @@ class SqliteRepository:
                 "SELECT value FROM meta WHERE key=?",
                 (self._EMBED_OP_LOCK_META_KEY,),
             ).fetchone()
-            parsed = self._parse_legacy_embed_meta(
-                str(row["value"]) if row else None
-            )
+            parsed = self._parse_legacy_embed_meta(str(row["value"]) if row else None)
             if parsed and parsed[0] == owner:
                 self._conn.execute(
                     "DELETE FROM meta WHERE key=?",
@@ -5279,9 +6585,7 @@ class SqliteRepository:
         """True if this repository instance holds the lock for ``owner``."""
         return bool(self._embed_lock_fhs) and self._embed_lock_owner == owner
 
-    def acquire_embedding_op_lock(
-        self, owner: str, *, lease_s: float | None = None
-    ) -> bool:
+    def acquire_embedding_op_lock(self, owner: str, *, lease_s: float | None = None) -> bool:
         """Acquire crash-released OS file locks, then dual-protocol meta claim.
 
         File locks are taken first so claim/steal races cannot leave an active
@@ -5315,9 +6619,7 @@ class SqliteRepository:
                     self._clear_legacy_meta(owner)
             return False
 
-    def renew_embedding_op_lock(
-        self, owner: str, *, lease_s: float | None = None
-    ) -> bool:
+    def renew_embedding_op_lock(self, owner: str, *, lease_s: float | None = None) -> bool:
         """Fence + refresh short meta lease while the OS lock is held.
 
         Ownership check and lease write happen under one IMMEDIATE transaction
@@ -5332,9 +6634,7 @@ class SqliteRepository:
                 "SELECT value FROM meta WHERE key=?",
                 (self._EMBED_OP_LOCK_META_KEY,),
             ).fetchone()
-            parsed = self._parse_legacy_embed_meta(
-                str(row["value"]) if row else None
-            )
+            parsed = self._parse_legacy_embed_meta(str(row["value"]) if row else None)
             # Missing or foreign row = lost ownership (do not recreate).
             if not parsed or parsed[0] != owner:
                 if started:
@@ -5384,9 +6684,7 @@ class SqliteRepository:
     def _ensure_dirty_seq_initialized(self) -> None:
         """Seed ``window_dirty_seq`` above legacy map gens; never overwrite."""
         key = "window_dirty_seq"
-        row = self._conn.execute(
-            "SELECT value FROM meta WHERE key=?", (key,)
-        ).fetchone()
+        row = self._conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         if row:
             return
         existing_max = max(self._dirty_window_map().values(), default=0)
@@ -5401,9 +6699,7 @@ class SqliteRepository:
         """Monotonic generation that never restarts after acknowledgements."""
         self._ensure_dirty_seq_initialized()
         key = "window_dirty_seq"
-        row = self._conn.execute(
-            "SELECT value FROM meta WHERE key=?", (key,)
-        ).fetchone()
+        row = self._conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         current = int(row["value"]) if row else 0
         existing_max = max(self._dirty_window_map().values(), default=0)
         n = max(current, existing_max) + 1
@@ -5475,16 +6771,12 @@ class SqliteRepository:
             except (OSError, json.JSONDecodeError):
                 pass
         if not self.read_only:
-            row = self._conn.execute(
-                "SELECT value FROM meta WHERE key=?", (meta_key,)
-            ).fetchone()
+            row = self._conn.execute("SELECT value FROM meta WHERE key=?", (meta_key,)).fetchone()
             if row:
                 return str(row["value"])
         return default
 
-    def _write_whats_new_cursor(
-        self, meta_key: str, value: str, store: Path | None
-    ) -> None:
+    def _write_whats_new_cursor(self, meta_key: str, value: str, store: Path | None) -> None:
         if store is not None:
             data: dict[str, Any] = {}
             with contextlib.suppress(OSError, json.JSONDecodeError):

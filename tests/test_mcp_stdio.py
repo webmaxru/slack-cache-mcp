@@ -24,8 +24,21 @@ def test_mcp_server_builds_and_archive_tools_work(tmp_path: Path) -> None:
     repo = SqliteRepository(settings.archive_db, read_only=True)
     assert repo.list_workspaces()
     assert repo.list_channels()
-    assert repo.cache_status()
+    status = repo.cache_status()
+    assert status
+    assert status.get("schema_version")
     hits = SearchService(repo).search_messages(query="synthetic", mode="lexical")
     assert "results" in hits
+    assert "resolved" in hits
     assert repo.resolve("general", kind="channel")
     assert repo.get_user("selfuser")
+    channels = repo.list_channels()
+    if channels:
+        page = repo.read_channel(channels[0]["id"], limit=5)
+        assert isinstance(page, dict)
+        assert "messages" in page
+        assert "has_more" in page
+        assert "resolved" in page
+    with repo.read_txn():
+        assert repo.list_workspaces()
+    repo.close()

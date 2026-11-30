@@ -136,3 +136,6 @@ class MessageObservation:
     latest_reply: str | None = None
     reply_users: list[str] = field(default_factory=list)
     file_ids: list[str] = field(default_factory=list)
+    bot_id: str | None = None
+    username: str | None = None
+    content_kind: str | None = None

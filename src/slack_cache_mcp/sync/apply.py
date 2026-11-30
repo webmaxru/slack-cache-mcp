@@ -98,7 +98,7 @@ def apply_change_row(
         elif entity == "user":
             _apply_user(repo, payload, hlc=hlc)
         elif entity == "sighting":
-            _apply_sighting(repo, payload, authenticated_device_id=device_id)
+            _apply_sighting(repo, payload, authenticated_device_id=device_id, hlc=hlc)
             ch = str(payload.get("channel_id") or "")
             ts = str(payload.get("ts") or "")
             if ch and ts:
@@ -207,6 +207,7 @@ def _apply_message_version(
     last_seen = str(payload.get("last_seen") or first_seen or "")
     # Prefer real bounds when present; avoid inventing 1970 when both missing —
     # sightings later repair version timestamps via merge_version_sighting_times.
+    # ingest_observation skips thread_observations when seen_at is the epoch sentinel.
     seen_at = last_seen or first_seen or "1970-01-01T00:00:00Z"
     repo.ingest_observation(
         obs,
@@ -229,13 +230,18 @@ def _apply_message_version(
             last_seen=last_seen or seen_at,
             commit=False,
         )
-    # Sightings may have arrived earlier; pull their bounds onto this version.
+    # Sightings may have arrived earlier; pull their bounds onto this version
+    # (projection / first_seen / last_seen only — never reply_count history).
     repo.reconcile_version_times_from_sightings(
         channel_id=obs.channel_id,
         ts=obs.ts,
         content_sha256=obs.content_sha256,
         commit=False,
     )
+    # Never stamp thread observations from a prior sighting time: content hash
+    # excludes reply_count, so a matching sighting may belong to a different
+    # count observation. Dated counts require first_seen/last_seen on the
+    # version payload itself (ingest_observation skips epoch sentinels).
 
 
 def _directory_clock_mode(
@@ -267,11 +273,7 @@ def _directory_clock_mode(
         if prev_repair and _hlc_dominates(prev_repair, row_hlc):
             # A newer repair already won this entity — do not regress.
             return {}, False, True
-        clocks = {
-            k: v
-            for k, v in incoming_field_hlcs.items()
-            if not k.startswith("_")
-        }
+        clocks = {k: v for k, v in incoming_field_hlcs.items() if not k.startswith("_")}
         clocks[_REPAIR_HLC_KEY] = row_hlc
         return clocks, True, False
     return incoming_field_hlcs, False, False
@@ -375,9 +377,7 @@ def _apply_channel(
     )
     # Association membership is handled below (reset vs union). Avoid upsert's
     # INSERT OR IGNORE so rejected repairs cannot sneak a workspace link back in.
-    existing_field_hlcs = _load_field_hlcs(
-        existing["field_hlcs_json"] if existing else None
-    )
+    existing_field_hlcs = _load_field_hlcs(existing["field_hlcs_json"] if existing else None)
     prev_assoc = existing_field_hlcs.get(_ASSOC_REPAIR_HLC_KEY)
     # Association resets LWW on their own marker — independent of directory force_fields.
     do_reset = bool(payload.get("workspace_keys_reset")) and not (
@@ -408,11 +408,7 @@ def _apply_channel(
         associate_workspace=False,
     )
     # Authoritative reset set from repair; ordinary facts prefer observed_workspace_key.
-    assoc_keys = [
-        wk
-        for wk in (payload.get("workspace_keys") or [])
-        if isinstance(wk, str) and wk
-    ]
+    assoc_keys = [wk for wk in (payload.get("workspace_keys") or []) if isinstance(wk, str) and wk]
     primary = payload.get("workspace_key")
     primary_wk = primary if isinstance(primary, str) and primary else None
     observed_raw = payload.get("observed_workspace_key")
@@ -447,9 +443,7 @@ def _apply_channel(
             "SELECT field_hlcs_json FROM channels WHERE channel_id=?",
             (ch.channel_id,),
         ).fetchone()
-        field_map = _load_field_hlcs(
-            existing2["field_hlcs_json"] if existing2 else None
-        )
+        field_map = _load_field_hlcs(existing2["field_hlcs_json"] if existing2 else None)
         assoc_repair_clock = field_map.get(_ASSOC_REPAIR_HLC_KEY)
         # After a newer stub-association repair, older ordinary snapshots must not
         # re-union removed links. Directory-only clock_repair must not block this.
@@ -470,9 +464,7 @@ def _apply_channel(
             # Legacy/backfill: no observed_workspace_key. Prefer workspace_keys;
             # fall back to primary. Also allow lower-epoch (fill_nulls_only) rows
             # to contribute associations as a G-set until a stub-assoc repair runs.
-            legacy_keys = assoc_keys if assoc_keys else (
-                [primary_wk] if primary_wk else []
-            )
+            legacy_keys = assoc_keys if assoc_keys else ([primary_wk] if primary_wk else [])
             for wk in legacy_keys:
                 repo._conn.execute(  # noqa: SLF001
                     """
@@ -539,11 +531,7 @@ def _apply_user(
     )
     seen_at = str(payload.get("last_seen") or payload.get("first_seen") or "1970-01-01T00:00:00Z")
     workspace_keys = payload.get("workspace_keys")
-    keys = (
-        [str(k) for k in workspace_keys]
-        if isinstance(workspace_keys, list)
-        else None
-    )
+    keys = [str(k) for k in workspace_keys] if isinstance(workspace_keys, list) else None
     field_hlcs = payload.get("field_hlcs")
     incoming_field_hlcs = (
         {str(k): str(v) for k, v in field_hlcs.items() if isinstance(k, str) and isinstance(v, str)}
@@ -580,22 +568,25 @@ def _apply_sighting(
     payload: dict[str, Any],
     *,
     authenticated_device_id: str,
+    hlc: str,
 ) -> None:
     payload_device = str(payload.get("device_id") or "")
     if payload_device != authenticated_device_id:
-        raise ValueError(
-            "sighting payload device_id does not match authenticated sender"
-        )
+        raise ValueError("sighting payload device_id does not match authenticated sender")
     first_seen = str(payload.get("first_seen") or payload.get("last_seen") or "")
     last_seen = str(payload.get("last_seen") or payload.get("first_seen") or "")
     if not last_seen:
         raise ValueError("sighting payload missing last_seen/first_seen")
+    channel_id = str(payload["channel_id"])
+    ts = str(payload["ts"])
+    content_sha256 = str(payload["content_sha256"])
+    source = str(payload.get("source") or "sync")
     repo.upsert_sighting_only(
-        channel_id=str(payload["channel_id"]),
-        ts=str(payload["ts"]),
-        content_sha256=str(payload["content_sha256"]),
+        channel_id=channel_id,
+        ts=ts,
+        content_sha256=content_sha256,
         device_id=authenticated_device_id,
-        source=str(payload.get("source") or "sync"),
+        source=source,
         seen_at=last_seen,
         first_seen=first_seen or last_seen,
         snapshot_id=str(payload.get("snapshot_id") or "sync"),
@@ -605,10 +596,15 @@ def _apply_sighting(
     )
     # Merge sighting times into the version row used by projection.
     repo.merge_version_sighting_times(
-        channel_id=str(payload["channel_id"]),
-        ts=str(payload["ts"]),
-        content_sha256=str(payload["content_sha256"]),
+        channel_id=channel_id,
+        ts=ts,
+        content_sha256=content_sha256,
         first_seen=first_seen or last_seen,
         last_seen=last_seen,
         commit=False,
     )
+    # Do NOT stamp thread observations from sightings. Content hash excludes
+    # reply_count, so the same version row can accumulate different counts
+    # across observations; a sighting cannot know which count it observed.
+    # Dated counts come only from message_version payloads (obs.reply_count)
+    # applied with real times or reconciled against a prior matching sighting.

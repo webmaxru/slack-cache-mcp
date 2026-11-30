@@ -54,16 +54,21 @@ def test_device_identity_persists(tmp_path: Path) -> None:
     assert meta["age_recipient"].startswith("age1")
 
 
-def test_schema_version_5_has_sync_cursors(tmp_path: Path) -> None:
+def test_schema_version_has_sync_cursors(tmp_path: Path) -> None:
     repo = SqliteRepository(tmp_path / "a.db")
-    assert SCHEMA_VERSION == "5"
+    assert SCHEMA_VERSION >= "5"
     row = repo._conn.execute(  # noqa: SLF001
         "SELECT name FROM sqlite_master WHERE type='table' AND name='sync_cursors'"
     ).fetchone()
     assert row is not None
     status = repo.cache_status()
     assert "devices" in status
-    assert status["schema_version"] == "5"
+    assert status["schema_version"] == SCHEMA_VERSION
+    # Issue #12 v6 tables
+    thr_obs = repo._conn.execute(  # noqa: SLF001
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='thread_observations'"
+    ).fetchone()
+    assert thr_obs is not None
     repo.close()
 
 

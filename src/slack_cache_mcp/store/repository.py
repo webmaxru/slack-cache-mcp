@@ -104,10 +104,14 @@ class ArchiveRepository(Protocol):
         *,
         after: str | None = None,
         before: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        cursor: str | None = None,
         limit: int = 50,
         order: str = "newest",
         include_replies: bool = False,
-    ) -> list[dict[str, Any]]: ...
+        tz: str | None = None,
+    ) -> dict[str, Any]: ...
 
     def get_thread(
         self,
