@@ -209,6 +209,37 @@ def test_coverage_updates_on_reply_ingest_without_root_resight(tmp_path: Path) -
     repo.close()
 
 
+def test_get_thread_limit_does_not_undercount_captured(tmp_path: Path) -> None:
+    """replies_captured is the archive total, not the page length."""
+    repo = SqliteRepository(tmp_path / "thr-limit.db")
+    _setup(repo)
+    root_ts = "1792263023.697519"
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", root_ts, "root", reply_count=2, latest_reply="1792263200.000002"),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s",
+        seen_at="2026-11-06T12:00:00Z",
+        hlc="2-0-dev1",
+    )
+    for i, rts in enumerate(["1792263100.000001", "1792263200.000002"]):
+        repo.ingest_observation(
+            _msg("C09J9G50PSQ", rts, f"r{i}", thread_ts=root_ts),
+            device_id="dev1",
+            snapshot_id="snap1",
+            state_sha256=f"s{i}",
+            seen_at="2026-11-06T13:00:00Z",
+            hlc=f"3-{i}-dev1",
+        )
+    thr = repo.get_thread("C09J9G50PSQ", root_ts, limit=1)
+    assert len(thr["replies"]) == 1
+    assert thr["replies_returned"] == 1
+    assert thr["replies_captured"] == 2
+    assert thr["replies_has_more"] is True
+    assert thr["coverage_state"] == "complete"
+    repo.close()
+
+
 def test_workspace_resolve_case_insensitive(tmp_path: Path) -> None:
     repo = SqliteRepository(tmp_path / "t.db")
     _setup(repo)

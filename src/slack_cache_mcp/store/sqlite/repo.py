@@ -4172,15 +4172,31 @@ class SqliteRepository:
         limit: int = 200,
     ) -> dict[str, Any]:
         root = self.get_message(channel=channel, ts=thread_ts)
-        replies = self._conn.execute(
-            f"""
-            SELECT * FROM messages
-            WHERE channel_id=? AND thread_ts=? AND ts!=?
-              AND {_NOT_EDIT_ARTIFACT}
-            ORDER BY ts_num ASC LIMIT ?
-            """,
-            (channel, thread_ts, thread_ts, limit),
-        ).fetchall()
+        lim = max(1, int(limit))
+        # Fetch lim+1 so we can report truncation without undercounting total.
+        reply_rows = list(
+            self._conn.execute(
+                f"""
+                SELECT * FROM messages
+                WHERE channel_id=? AND thread_ts=? AND ts!=?
+                  AND {_NOT_EDIT_ARTIFACT}
+                ORDER BY ts_num ASC LIMIT ?
+                """,
+                (channel, thread_ts, thread_ts, lim + 1),
+            ).fetchall()
+        )
+        replies_has_more = len(reply_rows) > lim
+        replies = reply_rows[:lim]
+        captured_total = int(
+            self._conn.execute(
+                f"""
+                SELECT COUNT(*) AS c FROM messages
+                WHERE channel_id=? AND thread_ts=? AND ts!=?
+                  AND {_NOT_EDIT_ARTIFACT}
+                """,
+                (channel, thread_ts, thread_ts),
+            ).fetchone()["c"]
+        )
         meta = self._conn.execute(
             "SELECT * FROM threads WHERE channel_id=? AND thread_ts=?",
             (channel, thread_ts),
@@ -4197,18 +4213,19 @@ class SqliteRepository:
                 (channel, thread_ts),
             ).fetchall()
         ]
-        captured = len(replies)
         reported = meta["reply_count_reported"] if meta else None
         coverage = (
             meta["coverage_state"]
             if meta and meta["coverage_state"]
-            else _compute_coverage_state(reported, captured)
+            else _compute_coverage_state(reported, captured_total)
         )
         return {
             "root": root,
             "replies": [self._msg_dict(r) for r in replies],
             "missing_parent": root is None,
-            "replies_captured": captured,
+            "replies_captured": captured_total,
+            "replies_returned": len(replies),
+            "replies_has_more": replies_has_more,
             "reply_count_reported": reported,
             "coverage_state": coverage,
             "reply_count_observed_at": meta["reply_count_observed_at"] if meta else None,
