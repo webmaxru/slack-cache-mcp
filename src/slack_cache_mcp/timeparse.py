@@ -53,6 +53,8 @@ def resolve_tz(tz: str | tzinfo | None) -> tzinfo:
         sign = 1 if m.group(1) == "+" else -1
         hours = int(m.group(2))
         mins = int(m.group(3))
+        if hours > 23 or mins > 59:
+            raise ValueError(f"Unrecognized timezone: {tz!r}")
         return timezone(sign * timedelta(hours=hours, minutes=mins))
     try:
         return ZoneInfo(s)

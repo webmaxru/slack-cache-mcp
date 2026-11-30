@@ -124,13 +124,12 @@ def _compute_coverage_state(
         return "never_opened"
     if reported > 0 and replies_captured <= 0:
         return "never_opened"
-    if replies_captured >= reported and reported > 0:
-        return "complete"
-    if replies_captured > 0 and replies_captured < reported:
-        return "partial"
-    # Captured more than reported (stale reported count) or odd states
     if replies_captured > reported:
         return "stale"
+    if replies_captured > 0 and replies_captured < reported:
+        return "partial"
+    if replies_captured == reported and reported > 0:
+        return "complete"
     return "partial"
 
 
@@ -3238,7 +3237,8 @@ class SqliteRepository:
                     commit=False,
                 )
         # thread meta + observations (issue #12 P1-4/5)
-        if obs.thread_ts or (obs.reply_count and obs.reply_count > 0):
+        # Include explicit reply_count=0 so history records count decreases.
+        if obs.thread_ts or obs.reply_count is not None or obs.latest_reply is not None:
             root = obs.thread_ts or obs.ts
             prev = self._conn.execute(
                 """
@@ -3248,13 +3248,19 @@ class SqliteRepository:
                 (obs.channel_id, root),
             ).fetchone()
             prev_reported = int(prev["reply_count_reported"] or 0) if prev else 0
-            new_reported = max(prev_reported, int(obs.reply_count or 0))
+            # Prefer the latest observed source count (not lifetime MAX) so decreases update.
+            new_reported = (
+                int(obs.reply_count) if obs.reply_count is not None else prev_reported
+            )
             observed_at: str | None = seen_at
-            if prev and new_reported == prev_reported:
+            if prev and obs.reply_count is not None and new_reported == prev_reported:
                 observed_at = prev["reply_count_observed_at"] or seen_at
-            elif not prev and obs.reply_count is None:
-                observed_at = None
-            # Placeholder coverage; refreshed after reproject so the current reply counts.
+            elif obs.reply_count is None:
+                observed_at = (prev["reply_count_observed_at"] if prev else None) or None
+            count_changed = obs.reply_count is not None and (
+                not prev or new_reported != prev_reported
+            )
+            # Placeholder coverage; refreshed in reproject_message.
             self._conn.execute(
                 """
                 INSERT INTO threads(
@@ -3263,20 +3269,19 @@ class SqliteRepository:
                   reply_count_observed_at
                 ) VALUES (?, ?, ?, 0, ?, ?, ?, 'never_opened', ?)
                 ON CONFLICT(channel_id, thread_ts) DO UPDATE SET
-                  reply_count_reported=MAX(
-                    COALESCE(threads.reply_count_reported, 0),
-                    COALESCE(excluded.reply_count_reported, 0)
+                  reply_count_reported=COALESCE(
+                    excluded.reply_count_reported, threads.reply_count_reported
                   ),
                   subscribed=COALESCE(excluded.subscribed, threads.subscribed),
-                  last_reply_ts=MAX(
-                    COALESCE(threads.last_reply_ts, ''),
-                    COALESCE(excluded.last_reply_ts, '')
-                  ),
+                  last_reply_ts=CASE
+                    WHEN excluded.last_reply_ts IS NOT NULL
+                         AND excluded.last_reply_ts != ''
+                    THEN excluded.last_reply_ts
+                    ELSE threads.last_reply_ts
+                  END,
                   updated_hlc=excluded.updated_hlc,
                   reply_count_observed_at=CASE
-                    WHEN COALESCE(excluded.reply_count_reported, 0) >
-                         COALESCE(threads.reply_count_reported, 0)
-                    THEN excluded.reply_count_observed_at
+                    WHEN ? THEN excluded.reply_count_observed_at
                     ELSE COALESCE(threads.reply_count_observed_at, excluded.reply_count_observed_at)
                   END
                 """,
@@ -3285,11 +3290,10 @@ class SqliteRepository:
                     root,
                     obs.reply_count,
                     1 if bool(obs.raw.get("_subscribed") or obs.raw.get("subscribed")) else None,
-                    obs.latest_reply or obs.ts,
+                    obs.latest_reply or (obs.ts if obs.thread_ts else None),
                     hlc,
-                    seen_at
-                    if (obs.reply_count is not None and int(obs.reply_count) > prev_reported)
-                    else observed_at,
+                    seen_at if count_changed else observed_at,
+                    1 if count_changed else 0,
                 ),
             )
             if obs.reply_count is not None or obs.latest_reply is not None:
@@ -5685,19 +5689,26 @@ class SqliteRepository:
         """Snapshot-isolated read transaction for MCP tools (issue #12 P1-6).
 
         Uses BEGIN DEFERRED so concurrent writers (WAL) cannot tear multi-statement
-        reads. Nested calls are no-ops when already inside a transaction.
+        reads. Nested calls share one outer transaction (refcount) so an inner
+        exit cannot COMMIT while an outer reader is still active.
         """
+        depth = getattr(self, "_read_txn_depth", 0)
         started = False
-        try:
-            self._conn.execute("BEGIN DEFERRED")
-            started = True
-        except sqlite3.OperationalError as exc:
-            if "within a transaction" not in str(exc).lower():
-                raise
+        if depth == 0:
+            try:
+                self._conn.execute("BEGIN DEFERRED")
+                started = True
+            except sqlite3.OperationalError as exc:
+                if "within a transaction" not in str(exc).lower():
+                    raise
+                # Already in a writer TX — share it without committing on exit.
+                started = False
+        self._read_txn_depth = depth + 1
         try:
             yield
         finally:
-            if started:
+            self._read_txn_depth = max(0, getattr(self, "_read_txn_depth", 1) - 1)
+            if started and self._read_txn_depth == 0:
                 with contextlib.suppress(sqlite3.Error):
                     self._conn.execute("COMMIT")
 
@@ -5835,7 +5846,9 @@ class SqliteRepository:
             missing_min += 0  # unknown timing → lower bound 0 for period
             missing_max += miss
 
-        # Older threads active in period (root before since, last_reply in window)
+        # Older threads active in period: root before since, and either a captured
+        # reply in the window or an observation latest_reply overlapping the window
+        # (lifetime last_reply_ts may have moved past ``until``).
         older_where = "COALESCE(m.workspace_key, c.workspace_key)=?"
         older_params: list[Any] = [wk]
         if channel:
@@ -5844,22 +5857,59 @@ class SqliteRepository:
         if since_b is not None:
             older_where += " AND CAST(t.thread_ts AS REAL) < ?"
             older_params.append(since_b.epoch)
-            older_where += " AND CAST(COALESCE(t.last_reply_ts, t.thread_ts) AS REAL) >= ?"
+        activity_parts: list[str] = []
+        if since_b is not None and until_b is not None:
+            activity_parts.append(
+                """EXISTS (
+                     SELECT 1 FROM messages r
+                     WHERE r.channel_id=t.channel_id AND r.thread_ts=t.thread_ts
+                       AND r.ts!=t.thread_ts AND COALESCE(r.is_edit_artifact,0)=0
+                       AND r.ts_num >= ? AND r.ts_num < ?
+                   )"""
+            )
+            older_params.extend([since_b.epoch, until_b.epoch])
+            activity_parts.append(
+                """EXISTS (
+                     SELECT 1 FROM thread_observations o
+                     WHERE o.channel_id=t.channel_id AND o.thread_ts=t.thread_ts
+                       AND CAST(COALESCE(o.latest_reply, o.observed_at) AS REAL) >= ?
+                       AND CAST(COALESCE(o.latest_reply, '0') AS REAL) < ?
+                   )"""
+            )
+            older_params.extend([since_b.epoch, until_b.epoch])
+            # Also treat last_reply overlapping the lower bound (even if later moved past until)
+            activity_parts.append(
+                "CAST(COALESCE(t.last_reply_ts, t.thread_ts) AS REAL) >= ?"
+            )
             older_params.append(since_b.epoch)
-        if until_b is not None:
-            older_where += " AND CAST(COALESCE(t.last_reply_ts, t.thread_ts) AS REAL) < ?"
-            older_params.append(until_b.epoch)
-        older_active = int(
-            self._conn.execute(
-                f"""
-                SELECT COUNT(*) AS c FROM threads t
-                LEFT JOIN messages m ON m.channel_id=t.channel_id AND m.ts=t.thread_ts
-                LEFT JOIN channels c ON c.channel_id=t.channel_id
-                WHERE {older_where}
-                """,
-                older_params,
-            ).fetchone()["c"]
-        )
+        elif since_b is not None:
+            activity_parts.append(
+                "CAST(COALESCE(t.last_reply_ts, t.thread_ts) AS REAL) >= ?"
+            )
+            older_params.append(since_b.epoch)
+        if activity_parts:
+            older_where += " AND (" + " OR ".join(activity_parts) + ")"
+        older_rows = self._conn.execute(
+            f"""
+            SELECT t.channel_id, t.thread_ts,
+                   COALESCE(t.reply_count_reported, 0) AS reported,
+                   (
+                     SELECT COUNT(*) FROM messages r
+                     WHERE r.channel_id=t.channel_id AND r.thread_ts=t.thread_ts
+                       AND r.ts!=t.thread_ts AND COALESCE(r.is_edit_artifact,0)=0
+                   ) AS captured
+            FROM threads t
+            LEFT JOIN messages m ON m.channel_id=t.channel_id AND m.ts=t.thread_ts
+            LEFT JOIN channels c ON c.channel_id=t.channel_id
+            WHERE {older_where}
+            """,
+            older_params,
+        ).fetchall()
+        older_active = len(older_rows)
+        # Missing replies from older overlapping threads also bound the period range.
+        for r in older_rows:
+            miss = max(0, int(r["reported"] or 0) - int(r["captured"] or 0))
+            missing_max += miss
 
         return {
             "workspace": wk,

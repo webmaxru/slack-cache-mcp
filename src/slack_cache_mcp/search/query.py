@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any
 
 from slack_cache_mcp.timeparse import parse_time_param
@@ -81,17 +80,12 @@ def parse_during_bounds(value: str, *, tz: str | None = None) -> tuple[float, fl
             parse_time_bound(left.strip(), end=False, tz=tz),
             parse_time_bound(right.strip(), end=True, tz=tz),
         )
-    # YYYY (offsets like +01:00 go through resolve_tz, not ZoneInfo alone)
+    # YYYY — route through parse_time_bound so offsets like +01:00 work
     if re.fullmatch(r"\d{4}", value):
-        from datetime import UTC
-
-        from slack_cache_mcp.timeparse import resolve_tz
-
-        year = int(value)
-        z = resolve_tz(tz) if tz else UTC
-        start = datetime(year, 1, 1, tzinfo=z)
-        end = datetime(year + 1, 1, 1, tzinfo=z)
-        return start.timestamp(), end.timestamp()
+        return (
+            parse_time_bound(f"{value}-01-01", end=False, tz=tz),
+            parse_time_bound(f"{int(value) + 1}-01-01", end=False, tz=tz),
+        )
     # YYYY-MM
     if re.fullmatch(r"\d{4}-\d{2}", value):
         return (

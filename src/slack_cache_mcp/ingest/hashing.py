@@ -68,16 +68,33 @@ def _strip_noise(obj: Any) -> Any:
 
 
 def _blocks_visible_text(blocks: Any) -> str:
-    """Flatten Block Kit into user-visible text for hashing/search."""
+    """Flatten Block Kit into user-visible text for hashing/search.
+
+    Only leaf string ``text`` / ``url`` values are collected (avoids duplicating
+    section ``text`` objects that also nest a ``text`` string).
+    """
     parts: list[str] = []
 
     def walk(node: Any) -> None:
         if isinstance(node, dict):
             t = node.get("text")
+            # Leaf mrkdwn/plain_text object: take its string, do not also walk children.
+            if isinstance(t, dict) and isinstance(t.get("text"), str) and t["text"]:
+                parts.append(t["text"])
+                url = t.get("url")
+                if isinstance(url, str) and url:
+                    parts.append(url)
+                # Still walk sibling keys other than the nested text object.
+                for k, v in node.items():
+                    if k == "text":
+                        continue
+                    walk(v)
+                return
             if isinstance(t, str) and t:
                 parts.append(t)
-            elif isinstance(t, dict) and isinstance(t.get("text"), str):
-                parts.append(t["text"])
+            url = node.get("url")
+            if isinstance(url, str) and url:
+                parts.append(url)
             for v in node.values():
                 walk(v)
         elif isinstance(node, list):

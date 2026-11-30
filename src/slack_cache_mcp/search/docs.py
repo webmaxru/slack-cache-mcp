@@ -331,6 +331,7 @@ class SearchDocsBuilder:
             """
             SELECT ts, ts_num, user_id, search_text, text FROM messages
             WHERE channel_id=? AND deleted_state='none'
+              AND COALESCE(is_edit_artifact, 0)=0
               AND (thread_ts IS NULL OR thread_ts=ts)
             ORDER BY ts_num ASC
             """,
