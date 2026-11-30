@@ -546,40 +546,16 @@ def test_stats_without_since_does_not_double_count_missing(tmp_path: Path) -> No
     repo.close()
 
 
-def test_sync_undated_version_uses_sighting_for_thread_observation(
+def test_sync_dated_version_stamps_thread_observation(
     tmp_path: Path,
 ) -> None:
+    """Version payloads with first_seen/last_seen date reply_count observations."""
     from slack_cache_mcp.sync.apply import apply_change_rows
 
-    repo = SqliteRepository(tmp_path / "sync-epoch.db")
+    repo = SqliteRepository(tmp_path / "sync-dated.db")
     _setup(repo)
     root_ts = "1792263023.697519"
-    sha = "sha-undated-root"
-    # Sighting arrives first with a real timestamp.
-    apply_change_rows(
-        repo,
-        [
-            {
-                "hlc": "2-0-dev1",
-                "device_id": "dev1",
-                "entity": "sighting",
-                "entity_key": f"C09J9G50PSQ|{root_ts}|{sha}|dev1|sync",
-                "op": "upsert",
-                "payload_json": {
-                    "channel_id": "C09J9G50PSQ",
-                    "ts": root_ts,
-                    "content_sha256": sha,
-                    "device_id": "dev1",
-                    "source": "sync",
-                    "first_seen": "2026-11-06T12:00:00Z",
-                    "last_seen": "2026-11-06T12:00:00Z",
-                    "snapshot_id": "snap1",
-                    "state_sha256": "s",
-                },
-            }
-        ],
-    )
-    # Undated message_version (no first_seen/last_seen) with reply_count.
+    sha = "sha-dated-root"
     apply_change_rows(
         repo,
         [
@@ -594,13 +570,8 @@ def test_sync_undated_version_uses_sighting_for_thread_observation(
                     "ts": root_ts,
                     "workspace_key": "E0AAXJ1125B",
                     "content_sha256": sha,
-                    "edited_ts": None,
-                    "is_deletion": False,
-                    "is_partial": False,
                     "source_rank": 100,
                     "user_id": "U1",
-                    "thread_ts": None,
-                    "subtype": None,
                     "text": "root",
                     "search_text": "root",
                     "raw": {
@@ -614,6 +585,8 @@ def test_sync_undated_version_uses_sighting_for_thread_observation(
                     "reply_count": 3,
                     "latest_reply": "1792263100.000001",
                     "reply_users": ["U2"],
+                    "first_seen": "2026-11-06T12:00:00Z",
+                    "last_seen": "2026-11-06T12:00:00Z",
                 },
             }
         ],
@@ -700,10 +673,10 @@ def test_sync_version_then_sighting_does_not_invent_count_observation(
     repo.close()
 
 
-def test_sync_sighting_then_version_stamps_payload_count(
+def test_sync_sighting_then_undated_version_does_not_borrow_sighting_time(
     tmp_path: Path,
 ) -> None:
-    """Sighting-first + undated version uses THIS payload's reply_count safely."""
+    """Undated version must not date its count from a prior matching sighting."""
     from slack_cache_mcp.sync.apply import apply_change_rows
 
     repo = SqliteRepository(tmp_path / "sync-sight-then-version.db")
@@ -725,8 +698,8 @@ def test_sync_sighting_then_version_stamps_payload_count(
                     "content_sha256": sha,
                     "device_id": "dev1",
                     "source": "sync",
-                    "first_seen": "2026-11-06T15:00:00Z",
-                    "last_seen": "2026-11-06T15:00:00Z",
+                    "first_seen": "2026-11-08T12:00:00Z",
+                    "last_seen": "2026-11-08T12:00:00Z",
                     "snapshot_id": "snap1",
                     "state_sha256": "s",
                 },
@@ -755,11 +728,11 @@ def test_sync_sighting_then_version_stamps_payload_count(
                         "ts": root_ts,
                         "text": "root",
                         "user": "U1",
-                        "reply_count": 4,
+                        "reply_count": 5,
                         "latest_reply": "1792263100.000001",
                     },
                     "source": "sync",
-                    "reply_count": 4,
+                    "reply_count": 5,
                     "latest_reply": "1792263100.000001",
                 },
             }
@@ -767,10 +740,41 @@ def test_sync_sighting_then_version_stamps_payload_count(
     )
     thr = repo.get_thread("C09J9G50PSQ", root_ts)
     assert thr is not None
-    assert thr["reply_count_reported"] == 4
-    assert thr["reply_count_observed_at"] == "2026-11-06T15:00:00Z"
-    assert thr["reply_count_last_seen"] == "2026-11-06T15:00:00Z"
-    assert any(o.get("reply_count") == 4 for o in thr["observations"])
+    assert thr["reply_count_reported"] == 5
+    assert thr["reply_count_observed_at"] is None
+    assert thr["reply_count_last_seen"] is None
+    # Dated count=6 at t2 must still apply (watermark not advanced by sighting).
+    apply_change_rows(
+        repo,
+        [
+            {
+                "hlc": "4-0-dev1",
+                "device_id": "dev1",
+                "entity": "message_version",
+                "entity_key": f"C09J9G50PSQ|{root_ts}|sha-dated-6",
+                "op": "upsert",
+                "payload_json": {
+                    "channel_id": "C09J9G50PSQ",
+                    "ts": root_ts,
+                    "workspace_key": "E0AAXJ1125B",
+                    "content_sha256": "sha-dated-6",
+                    "source_rank": 100,
+                    "user_id": "U1",
+                    "text": "root",
+                    "search_text": "root",
+                    "raw": {"ts": root_ts, "text": "root", "user": "U1", "reply_count": 6},
+                    "source": "sync",
+                    "reply_count": 6,
+                    "latest_reply": "1792263100.000001",
+                    "first_seen": "2026-11-07T12:00:00Z",
+                    "last_seen": "2026-11-07T12:00:00Z",
+                },
+            }
+        ],
+    )
+    thr2 = repo.get_thread("C09J9G50PSQ", root_ts)
+    assert thr2["reply_count_reported"] == 6
+    assert thr2["reply_count_last_seen"] == "2026-11-07T12:00:00Z"
     repo.close()
 
 

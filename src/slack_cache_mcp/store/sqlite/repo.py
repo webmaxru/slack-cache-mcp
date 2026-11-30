@@ -3469,62 +3469,6 @@ class SqliteRepository:
                 ),
             )
 
-    def backfill_thread_observation_from_sighting(
-        self,
-        *,
-        channel_id: str,
-        ts: str,
-        seen_at: str,
-        source: str = "sync",
-        hlc: str,
-        reply_count: int | None = None,
-        latest_reply: str | None = None,
-        reply_users: list[str] | None = None,
-        thread_ts: str | None = None,
-        commit: bool = True,
-    ) -> None:
-        """Stamp thread observations using a real sighting timestamp.
-
-        Only call when a ``message_version`` actually carries ``reply_count`` /
-        ``latest_reply`` but used the epoch sentinel for ``seen_at``. Never
-        invent observations by substituting the thread's current count from a
-        bare sighting.
-        """
-        if not seen_at or seen_at == _EPOCH_SEEN_AT:
-            return
-        if reply_count is None and latest_reply is None:
-            return
-        root = thread_ts
-        if root is None:
-            ver = self._conn.execute(
-                """
-                SELECT thread_ts FROM message_versions
-                WHERE channel_id=? AND ts=?
-                ORDER BY last_seen DESC LIMIT 1
-                """,
-                (channel_id, ts),
-            ).fetchone()
-            if ver and ver["thread_ts"]:
-                root = str(ver["thread_ts"])
-            else:
-                msg = self._conn.execute(
-                    "SELECT thread_ts FROM messages WHERE channel_id=? AND ts=?",
-                    (channel_id, ts),
-                ).fetchone()
-                root = str(msg["thread_ts"]) if msg and msg["thread_ts"] else ts
-        self._upsert_thread_reply_observation(
-            channel_id=channel_id,
-            thread_ts=root,
-            seen_at=seen_at,
-            reply_count=reply_count,
-            latest_reply=latest_reply,
-            reply_users=reply_users,
-            source=source,
-            hlc=hlc,
-        )
-        if commit:
-            self._conn.commit()
-
     def ingest_observation(
         self,
         obs: MessageObservation,

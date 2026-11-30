@@ -11,7 +11,6 @@ from slack_cache_mcp.domain.models import Channel, MessageObservation, User, Wor
 from slack_cache_mcp.ingest.hlc import HLC
 from slack_cache_mcp.store.sqlite.repo import (
     _ASSOC_REPAIR_HLC_KEY,
-    _EPOCH_SEEN_AT,
     _REPAIR_HLC_KEY,
     SqliteRepository,
     _dump_field_hlcs,
@@ -231,33 +230,18 @@ def _apply_message_version(
             last_seen=last_seen or seen_at,
             commit=False,
         )
-    # Sightings may have arrived earlier; pull their bounds onto this version.
+    # Sightings may have arrived earlier; pull their bounds onto this version
+    # (projection / first_seen / last_seen only — never reply_count history).
     repo.reconcile_version_times_from_sightings(
         channel_id=obs.channel_id,
         ts=obs.ts,
         content_sha256=obs.content_sha256,
         commit=False,
     )
-    # Legacy undated versions: only when this version actually carries
-    # reply_count/latest_reply, stamp observations using a sighting that
-    # matches THIS version's content_sha256 (no invented counts).
-    if seen_at == _EPOCH_SEEN_AT and (obs.reply_count is not None or obs.latest_reply is not None):
-        sight_seen = repo.max_sighting_last_seen(
-            obs.channel_id, obs.ts, content_sha256=obs.content_sha256
-        )
-        if sight_seen:
-            repo.backfill_thread_observation_from_sighting(
-                channel_id=obs.channel_id,
-                ts=obs.ts,
-                seen_at=sight_seen,
-                source=obs.source,
-                hlc=hlc,
-                reply_count=obs.reply_count,
-                latest_reply=obs.latest_reply,
-                reply_users=list(obs.reply_users or []),
-                thread_ts=obs.thread_ts,
-                commit=False,
-            )
+    # Never stamp thread observations from a prior sighting time: content hash
+    # excludes reply_count, so a matching sighting may belong to a different
+    # count observation. Dated counts require first_seen/last_seen on the
+    # version payload itself (ingest_observation skips epoch sentinels).
 
 
 def _directory_clock_mode(
