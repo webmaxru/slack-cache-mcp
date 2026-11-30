@@ -3110,7 +3110,7 @@ class SqliteRepository:
             ).fetchone()
             prev_reported = int(prev["reply_count_reported"] or 0) if prev else 0
             new_reported = max(prev_reported, int(obs.reply_count or 0))
-            observed_at = seen_at
+            observed_at: str | None = seen_at
             if prev and new_reported == prev_reported:
                 observed_at = prev["reply_count_observed_at"] or seen_at
             elif not prev and obs.reply_count is None:
