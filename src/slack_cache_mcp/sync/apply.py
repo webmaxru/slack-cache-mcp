@@ -619,10 +619,10 @@ def _apply_sighting(
         last_seen=last_seen,
         commit=False,
     )
-    # Version-then-sighting: undated versions skip thread_observations at
-    # ingest; once a matching sighting arrives, recover reply_count /
-    # latest_reply from that version's raw_json (never invent counts).
-    repo.backfill_thread_observation_from_version(
+    # Undated version-then-sighting: stamp a pending count from threads meta
+    # only when reply_count_observed_at is still NULL. Never read version
+    # raw_json (content hash excludes reply_count; ON CONFLICT keeps stale raw).
+    repo.backfill_pending_thread_observation_after_sighting(
         channel_id=channel_id,
         ts=ts,
         content_sha256=content_sha256,

@@ -149,6 +149,52 @@ def test_rich_text_mentions_hash_and_fallback() -> None:
     assert "@U01AAA" in obs.text
 
 
+def test_rich_text_url_only_hash_and_fallback() -> None:
+    """URL-only rich_text links must hash and fall back without empty text."""
+    link_a = {
+        "ts": "1794251597.583869",
+        "user": "U1",
+        "text": "",
+        "blocks": [
+            {
+                "type": "rich_text",
+                "elements": [
+                    {
+                        "type": "rich_text_section",
+                        "elements": [{"type": "link", "url": "https://example.com/a"}],
+                    }
+                ],
+            }
+        ],
+    }
+    link_b = {
+        "ts": "1794251597.583869",
+        "user": "U1",
+        "text": "",
+        "blocks": [
+            {
+                "type": "rich_text",
+                "elements": [
+                    {
+                        "type": "rich_text_section",
+                        "elements": [{"type": "link", "url": "https://example.com/b"}],
+                    }
+                ],
+            }
+        ],
+    }
+    assert content_sha256(link_a) != content_sha256(link_b)
+    assert "https://example.com/a" in search_text_from_message(link_a)
+    obs = observation_from_message(
+        link_a,
+        channel_id="C09J9G50PSQ",
+        workspace_key="E0AAXJ1125B",
+        source="redux.messages",
+    )
+    assert obs is not None
+    assert "https://example.com/a" in obs.text
+
+
 def test_bot_message_fields() -> None:
     msg = {
         "ts": "1793005213.420059",

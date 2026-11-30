@@ -852,7 +852,8 @@ def test_reply_count_last_seen_backfill_on_upgrade(tmp_path: Path) -> None:
     )
     repo._conn.execute(  # noqa: SLF001
         "DELETE FROM meta WHERE key IN ("
-        "'reply_count_last_seen_backfill_v6', 'reply_count_last_seen_backfill_v7')"
+        "'reply_count_last_seen_backfill_v6', 'reply_count_last_seen_backfill_v7',"
+        "'reply_count_last_seen_backfill_v8')"
     )
     repo._conn.commit()  # noqa: SLF001
     repo.close()
@@ -864,14 +865,14 @@ def test_reply_count_last_seen_backfill_on_upgrade(tmp_path: Path) -> None:
     assert row is not None
     # Must prefer later count observation over older reply_count_observed_at.
     assert row["reply_count_last_seen"] == "2026-11-07T12:00:00Z"
-    assert repo2.get_meta("reply_count_last_seen_backfill_v7") == "1"
+    assert repo2.get_meta("reply_count_last_seen_backfill_v8") == "1"
     repo2.close()
 
 
 def test_older_threads_active_via_count_observation_in_window(
     tmp_path: Path,
 ) -> None:
-    """Count-only observations (no latest_reply) dated in window mark activity."""
+    """Count *change* observations (no latest_reply) dated in window mark activity."""
     repo = SqliteRepository(tmp_path / "older-count.db")
     _setup(repo)
     root_ts = "1760000000.000001"  # ~2025-10-09
@@ -906,6 +907,43 @@ def test_older_threads_active_via_count_observation_in_window(
     )
     assert st["older_threads_active"] == 1
     assert st["missing_replies"]["max"] >= 3
+    repo.close()
+
+
+def test_unchanged_count_observation_not_period_activity(tmp_path: Path) -> None:
+    """Repeated same reply_count in-window is not older-thread activity."""
+    repo = SqliteRepository(tmp_path / "older-unchanged.db")
+    _setup(repo)
+    root_ts = "1760000000.000002"
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO threads(
+          channel_id, thread_ts, reply_count_reported, replies_captured,
+          subscribed, last_reply_ts, updated_hlc, coverage_state,
+          reply_count_observed_at, reply_count_last_seen
+        ) VALUES (?, ?, 3, 0, NULL, NULL, '1-0-dev1', 'never_opened',
+                  '2025-10-15T12:00:00Z', '2025-11-15T12:00:00Z')
+        """,
+        ("C09J9G50PSQ", root_ts),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO thread_observations(
+          channel_id, thread_ts, reply_count, latest_reply,
+          reply_users_json, observed_at, source
+        ) VALUES
+          (?, ?, 3, NULL, NULL, '2025-10-15T12:00:00Z', 'desktop'),
+          (?, ?, 3, NULL, NULL, '2025-11-15T12:00:00Z', 'desktop')
+        """,
+        ("C09J9G50PSQ", root_ts, "C09J9G50PSQ", root_ts),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    st = repo.stats(
+        "legora",
+        since="2025-11-01T00:00:00Z",
+        until="2025-12-01T00:00:00Z",
+    )
+    assert st["older_threads_active"] == 0
     repo.close()
 
 

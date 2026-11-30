@@ -549,25 +549,52 @@ class SqliteRepository:
             # Seed / re-seed watermark as the greatest of reply_count_observed_at
             # and MAX(count observation times). COALESCE prefers observed_at even
             # when history has a later unchanged-count sighting; max() does not.
-            if self.get_meta("reply_count_last_seen_backfill_v7") != "1":
-                # Scalar max() ignores NULL args; ISO Z strings compare lexicographically.
+            if self.get_meta("reply_count_last_seen_backfill_v8") != "1":
+                # SQLite scalar max(a,NULL) is NULL — use NULL-safe CASE.
                 self._conn.execute(
                     """
-                    UPDATE threads SET reply_count_last_seen = max(
-                      reply_count_observed_at,
-                      (
-                        SELECT MAX(o.observed_at) FROM thread_observations o
-                        WHERE o.channel_id=threads.channel_id
-                          AND o.thread_ts=threads.thread_ts
-                          AND o.reply_count IS NOT NULL
-                      )
+                    UPDATE threads SET reply_count_last_seen = (
+                      CASE
+                        WHEN reply_count_observed_at IS NULL THEN (
+                          SELECT MAX(o.observed_at) FROM thread_observations o
+                          WHERE o.channel_id=threads.channel_id
+                            AND o.thread_ts=threads.thread_ts
+                            AND o.reply_count IS NOT NULL
+                        )
+                        WHEN (
+                          SELECT MAX(o.observed_at) FROM thread_observations o
+                          WHERE o.channel_id=threads.channel_id
+                            AND o.thread_ts=threads.thread_ts
+                            AND o.reply_count IS NOT NULL
+                        ) IS NULL THEN reply_count_observed_at
+                        WHEN reply_count_observed_at >= (
+                          SELECT MAX(o.observed_at) FROM thread_observations o
+                          WHERE o.channel_id=threads.channel_id
+                            AND o.thread_ts=threads.thread_ts
+                            AND o.reply_count IS NOT NULL
+                        ) THEN reply_count_observed_at
+                        ELSE (
+                          SELECT MAX(o.observed_at) FROM thread_observations o
+                          WHERE o.channel_id=threads.channel_id
+                            AND o.thread_ts=threads.thread_ts
+                            AND o.reply_count IS NOT NULL
+                        )
+                      END
                     )
+                    WHERE reply_count_last_seen IS NULL
+                       OR reply_count_last_seen < COALESCE(reply_count_observed_at, '')
+                       OR reply_count_last_seen < COALESCE((
+                          SELECT MAX(o.observed_at) FROM thread_observations o
+                          WHERE o.channel_id=threads.channel_id
+                            AND o.thread_ts=threads.thread_ts
+                            AND o.reply_count IS NOT NULL
+                       ), '')
                     """
                 )
                 self._conn.execute(
                     """
                     INSERT INTO meta(key, value)
-                    VALUES ('reply_count_last_seen_backfill_v7', '1')
+                    VALUES ('reply_count_last_seen_backfill_v8', '1')
                     ON CONFLICT(key) DO UPDATE SET value=excluded.value
                     """
                 )
@@ -3427,7 +3454,7 @@ class SqliteRepository:
         if commit:
             self._conn.commit()
 
-    def backfill_thread_observation_from_version(
+    def backfill_pending_thread_observation_after_sighting(
         self,
         *,
         channel_id: str,
@@ -3438,54 +3465,49 @@ class SqliteRepository:
         hlc: str,
         commit: bool = True,
     ) -> None:
-        """After a sighting repairs version times, stamp count history from raw_json.
+        """Stamp a deferred count after a sighting repairs undated version times.
 
-        Reads ``reply_count`` / ``latest_reply`` from the matching
-        ``message_versions`` row only — never invents a count from the thread's
-        current meta. No-op when the version lacks those fields or ``seen_at``
-        is the epoch sentinel. PK upsert is idempotent for the same
-        ``(observed_at, source)``.
+        Only when the matching version exists and the thread still has
+        ``reply_count_observed_at IS NULL`` (undated applies update reported
+        without dating). Uses ``threads.reply_count_reported`` / ``last_reply_ts``
+        — never ``message_versions.raw_json`` (hash excludes ``reply_count``, so
+        ON CONFLICT keeps a stale raw that would regress counts). No-op when a
+        dated observation already exists (avoids overwriting newer counts).
         """
         if not seen_at or seen_at == _EPOCH_SEEN_AT:
             return
         ver = self._conn.execute(
             """
-            SELECT thread_ts, raw_json FROM message_versions
+            SELECT thread_ts FROM message_versions
             WHERE channel_id=? AND ts=? AND content_sha256=?
             """,
             (channel_id, ts, content_sha256),
         ).fetchone()
         if ver is None:
             return
-        try:
-            raw = json.loads(ver["raw_json"] or "{}")
-        except (TypeError, json.JSONDecodeError):
-            return
-        if not isinstance(raw, dict):
-            return
-        reply_count: int | None = None
-        if "reply_count" in raw and raw["reply_count"] is not None:
-            try:
-                reply_count = int(raw["reply_count"])
-            except (TypeError, ValueError):
-                reply_count = None
-        latest_reply = raw.get("latest_reply")
-        if latest_reply is not None:
-            latest_reply = str(latest_reply) or None
-        if reply_count is None and latest_reply is None:
-            return
-        reply_users: list[str] | None = None
-        ru = raw.get("reply_users")
-        if isinstance(ru, list):
-            reply_users = [str(u) for u in ru if u is not None]
         root = str(ver["thread_ts"]) if ver["thread_ts"] else ts
+        thr = self._conn.execute(
+            """
+            SELECT reply_count_reported, reply_count_observed_at, last_reply_ts
+            FROM threads WHERE channel_id=? AND thread_ts=?
+            """,
+            (channel_id, root),
+        ).fetchone()
+        if thr is None or thr["reply_count_observed_at"] is not None:
+            return
+        if thr["reply_count_reported"] is None and not thr["last_reply_ts"]:
+            return
+        reply_count = (
+            int(thr["reply_count_reported"]) if thr["reply_count_reported"] is not None else None
+        )
+        latest_reply = str(thr["last_reply_ts"]) if thr["last_reply_ts"] else None
         self._upsert_thread_reply_observation(
             channel_id=channel_id,
             thread_ts=root,
             seen_at=seen_at,
             reply_count=reply_count,
             latest_reply=latest_reply,
-            reply_users=reply_users,
+            reply_users=None,
             source=source,
             hlc=hlc,
         )
@@ -6186,8 +6208,9 @@ class SqliteRepository:
                        )"""
                 )
                 older_params.extend([since_b.epoch, until_b.epoch])
-                # Count-only: a reply_count observation dated in the window is
-                # enough evidence of source activity (julianday for ISO Z).
+                # Count-only activity: a dated count observation in the window
+                # that differs from the immediately prior observation's count
+                # (unchanged repeated counts are not reply activity).
                 activity_parts.append(
                     """EXISTS (
                          SELECT 1 FROM thread_observations o
@@ -6195,6 +6218,21 @@ class SqliteRepository:
                            AND o.reply_count IS NOT NULL
                            AND julianday(o.observed_at) >= julianday(?)
                            AND julianday(o.observed_at) < julianday(?)
+                           AND EXISTS (
+                             SELECT 1 FROM thread_observations p
+                             WHERE p.channel_id=o.channel_id AND p.thread_ts=o.thread_ts
+                               AND p.reply_count IS NOT NULL
+                               AND julianday(p.observed_at) < julianday(o.observed_at)
+                               AND p.reply_count != o.reply_count
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM thread_observations mid
+                                 WHERE mid.channel_id=o.channel_id
+                                   AND mid.thread_ts=o.thread_ts
+                                   AND mid.reply_count IS NOT NULL
+                                   AND julianday(mid.observed_at) > julianday(p.observed_at)
+                                   AND julianday(mid.observed_at) < julianday(o.observed_at)
+                               )
+                           )
                        )"""
                 )
                 older_params.extend([since_iso, until_iso])
@@ -6226,12 +6264,28 @@ class SqliteRepository:
                        )"""
                 )
                 older_params.append(since_b.epoch)
+                # Open-ended window: require a count *change* vs prior obs.
                 activity_parts.append(
                     """EXISTS (
                          SELECT 1 FROM thread_observations o
                          WHERE o.channel_id=t.channel_id AND o.thread_ts=t.thread_ts
                            AND o.reply_count IS NOT NULL
                            AND julianday(o.observed_at) >= julianday(?)
+                           AND EXISTS (
+                             SELECT 1 FROM thread_observations p
+                             WHERE p.channel_id=o.channel_id AND p.thread_ts=o.thread_ts
+                               AND p.reply_count IS NOT NULL
+                               AND julianday(p.observed_at) < julianday(o.observed_at)
+                               AND p.reply_count != o.reply_count
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM thread_observations mid
+                                 WHERE mid.channel_id=o.channel_id
+                                   AND mid.thread_ts=o.thread_ts
+                                   AND mid.reply_count IS NOT NULL
+                                   AND julianday(mid.observed_at) > julianday(p.observed_at)
+                                   AND julianday(mid.observed_at) < julianday(o.observed_at)
+                               )
+                           )
                        )"""
                 )
                 older_params.append(since_iso)
