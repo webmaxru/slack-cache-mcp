@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS message_versions (
   edited_ts TEXT,
   is_deletion INTEGER NOT NULL DEFAULT 0,
   is_partial INTEGER NOT NULL DEFAULT 0,
+  is_edit_artifact INTEGER NOT NULL DEFAULT 0,
   source_rank INTEGER NOT NULL,
   user_id TEXT,
   thread_ts TEXT,
@@ -159,6 +160,8 @@ CREATE TABLE IF NOT EXISTS messages (
   ts_num REAL NOT NULL,
   workspace_key TEXT NOT NULL,
   user_id TEXT,
+  bot_id TEXT,
+  username TEXT,
   thread_ts TEXT,
   is_reply INTEGER NOT NULL,
   subtype TEXT,
@@ -173,6 +176,9 @@ CREATE TABLE IF NOT EXISTS messages (
   reply_users_json TEXT,
   has_files INTEGER NOT NULL DEFAULT 0,
   has_links INTEGER NOT NULL DEFAULT 0,
+  content_kind TEXT,
+  file_ids_json TEXT,
+  is_edit_artifact INTEGER NOT NULL DEFAULT 0,
   first_seen TEXT NOT NULL,
   last_seen TEXT NOT NULL,
   UNIQUE (channel_id, ts)
@@ -191,7 +197,20 @@ CREATE TABLE IF NOT EXISTS threads (
   subscribed INTEGER,
   last_reply_ts TEXT,
   updated_hlc TEXT NOT NULL,
+  coverage_state TEXT NOT NULL DEFAULT 'never_opened',
+  reply_count_observed_at TEXT,
   PRIMARY KEY (channel_id, thread_ts)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS thread_observations (
+  channel_id TEXT NOT NULL,
+  thread_ts TEXT NOT NULL,
+  reply_count INTEGER,
+  latest_reply TEXT,
+  reply_users_json TEXT,
+  observed_at TEXT NOT NULL,
+  source TEXT NOT NULL,
+  PRIMARY KEY (channel_id, thread_ts, observed_at, source)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS reactions (
