@@ -603,7 +603,13 @@ def test_sync_undated_version_uses_sighting_for_thread_observation(
                     "subtype": None,
                     "text": "root",
                     "search_text": "root",
-                    "raw": {"ts": root_ts, "text": "root", "user": "U1", "reply_count": 3},
+                    "raw": {
+                        "ts": root_ts,
+                        "text": "root",
+                        "user": "U1",
+                        "reply_count": 3,
+                        "latest_reply": "1792263100.000001",
+                    },
                     "source": "sync",
                     "reply_count": 3,
                     "latest_reply": "1792263100.000001",
@@ -617,6 +623,92 @@ def test_sync_undated_version_uses_sighting_for_thread_observation(
     assert thr["reply_count_observed_at"] == "2026-11-06T12:00:00Z"
     assert thr["reply_count_last_seen"] == "2026-11-06T12:00:00Z"
     assert any(o["observed_at"] == "2026-11-06T12:00:00Z" for o in thr["observations"])
+    repo.close()
+
+
+def test_sync_version_then_sighting_backfills_thread_observation(
+    tmp_path: Path,
+) -> None:
+    """Normal ingest order: undated version first, then matching sighting."""
+    from slack_cache_mcp.sync.apply import apply_change_rows
+
+    repo = SqliteRepository(tmp_path / "sync-version-then-sight.db")
+    _setup(repo)
+    root_ts = "1792263023.697519"
+    sha = "sha-undated-root-vts"
+    # Undated version first — epoch seen_at skips thread_observations.
+    apply_change_rows(
+        repo,
+        [
+            {
+                "hlc": "2-0-dev1",
+                "device_id": "dev1",
+                "entity": "message_version",
+                "entity_key": f"C09J9G50PSQ|{root_ts}|{sha}",
+                "op": "upsert",
+                "payload_json": {
+                    "channel_id": "C09J9G50PSQ",
+                    "ts": root_ts,
+                    "workspace_key": "E0AAXJ1125B",
+                    "content_sha256": sha,
+                    "source_rank": 100,
+                    "user_id": "U1",
+                    "text": "root",
+                    "search_text": "root",
+                    "raw": {
+                        "ts": root_ts,
+                        "text": "root",
+                        "user": "U1",
+                        "reply_count": 4,
+                        "latest_reply": "1792263100.000001",
+                        "reply_users": ["U2"],
+                    },
+                    "source": "sync",
+                    "reply_count": 4,
+                    "latest_reply": "1792263100.000001",
+                    "reply_users": ["U2"],
+                },
+            }
+        ],
+    )
+    thr0 = repo.get_thread("C09J9G50PSQ", root_ts)
+    # Epoch ingest may leave threads row without dated observations.
+    assert not any(
+        o.get("observed_at") not in (None, "1970-01-01T00:00:00Z")
+        for o in (thr0 or {}).get("observations") or []
+    )
+
+    # Matching sighting repairs version times and stamps count from raw_json.
+    apply_change_rows(
+        repo,
+        [
+            {
+                "hlc": "3-0-dev1",
+                "device_id": "dev1",
+                "entity": "sighting",
+                "entity_key": f"C09J9G50PSQ|{root_ts}|{sha}|dev1|sync",
+                "op": "upsert",
+                "payload_json": {
+                    "channel_id": "C09J9G50PSQ",
+                    "ts": root_ts,
+                    "content_sha256": sha,
+                    "device_id": "dev1",
+                    "source": "sync",
+                    "first_seen": "2026-11-06T15:00:00Z",
+                    "last_seen": "2026-11-06T15:00:00Z",
+                    "snapshot_id": "snap1",
+                    "state_sha256": "s",
+                },
+            }
+        ],
+    )
+    thr = repo.get_thread("C09J9G50PSQ", root_ts)
+    assert thr is not None
+    assert thr["reply_count_reported"] == 4
+    assert thr["reply_count_observed_at"] == "2026-11-06T15:00:00Z"
+    assert thr["reply_count_last_seen"] == "2026-11-06T15:00:00Z"
+    assert any(o["observed_at"] == "2026-11-06T15:00:00Z" for o in thr["observations"])
+    assert any(o.get("reply_count") == 4 for o in thr["observations"])
     repo.close()
 
 
@@ -731,23 +823,36 @@ def test_sighting_alone_does_not_fabricate_reply_count_observation(
 
 
 def test_reply_count_last_seen_backfill_on_upgrade(tmp_path: Path) -> None:
-    """Existing threads get reply_count_last_seen seeded from observed_at / history."""
+    """Seed watermark as max(observed_at, max count-observation observed_at)."""
     db = tmp_path / "wm-backfill.db"
     repo = SqliteRepository(db)
     _setup(repo)
     root_ts = "1792263023.697519"
+    # Change timestamp older than a later unchanged-count observation.
     repo._conn.execute(  # noqa: SLF001
         """
         INSERT INTO threads(
           channel_id, thread_ts, reply_count_reported, replies_captured,
           subscribed, last_reply_ts, updated_hlc, coverage_state,
           reply_count_observed_at, reply_count_last_seen
-        ) VALUES (?, ?, 3, 0, NULL, NULL, '1-0-dev1', 'never_opened', ?, NULL)
+        ) VALUES (?, ?, 5, 0, NULL, NULL, '1-0-dev1', 'never_opened', ?, NULL)
         """,
         ("C09J9G50PSQ", root_ts, "2026-11-05T12:00:00Z"),
     )
     repo._conn.execute(  # noqa: SLF001
-        "DELETE FROM meta WHERE key='reply_count_last_seen_backfill_v6'"
+        """
+        INSERT INTO thread_observations(
+          channel_id, thread_ts, reply_count, latest_reply,
+          reply_users_json, observed_at, source
+        ) VALUES
+          (?, ?, 5, NULL, NULL, '2026-11-05T12:00:00Z', 'sync'),
+          (?, ?, 5, NULL, NULL, '2026-11-07T12:00:00Z', 'sync')
+        """,
+        ("C09J9G50PSQ", root_ts, "C09J9G50PSQ", root_ts),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "DELETE FROM meta WHERE key IN ("
+        "'reply_count_last_seen_backfill_v6', 'reply_count_last_seen_backfill_v7')"
     )
     repo._conn.commit()  # noqa: SLF001
     repo.close()
@@ -757,9 +862,51 @@ def test_reply_count_last_seen_backfill_on_upgrade(tmp_path: Path) -> None:
         ("C09J9G50PSQ", root_ts),
     ).fetchone()
     assert row is not None
-    assert row["reply_count_last_seen"] == "2026-11-05T12:00:00Z"
-    assert repo2.get_meta("reply_count_last_seen_backfill_v6") == "1"
+    # Must prefer later count observation over older reply_count_observed_at.
+    assert row["reply_count_last_seen"] == "2026-11-07T12:00:00Z"
+    assert repo2.get_meta("reply_count_last_seen_backfill_v7") == "1"
     repo2.close()
+
+
+def test_older_threads_active_via_count_observation_in_window(
+    tmp_path: Path,
+) -> None:
+    """Count-only observations (no latest_reply) dated in window mark activity."""
+    repo = SqliteRepository(tmp_path / "older-count.db")
+    _setup(repo)
+    root_ts = "1760000000.000001"  # ~2025-10-09
+    # Seed older root with no captured replies and no latest_reply on obs.
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO threads(
+          channel_id, thread_ts, reply_count_reported, replies_captured,
+          subscribed, last_reply_ts, updated_hlc, coverage_state,
+          reply_count_observed_at, reply_count_last_seen
+        ) VALUES (?, ?, 3, 0, NULL, NULL, '1-0-dev1', 'never_opened',
+                  '2025-11-15T12:00:00Z', '2025-11-15T12:00:00Z')
+        """,
+        ("C09J9G50PSQ", root_ts),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO thread_observations(
+          channel_id, thread_ts, reply_count, latest_reply,
+          reply_users_json, observed_at, source
+        ) VALUES
+          (?, ?, 0, NULL, NULL, '2025-11-02T12:00:00Z', 'desktop'),
+          (?, ?, 3, NULL, NULL, '2025-11-15T12:00:00Z', 'desktop')
+        """,
+        ("C09J9G50PSQ", root_ts, "C09J9G50PSQ", root_ts),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    st = repo.stats(
+        "legora",
+        since="2025-11-01T00:00:00Z",
+        until="2025-12-01T00:00:00Z",
+    )
+    assert st["older_threads_active"] == 1
+    assert st["missing_replies"]["max"] >= 3
+    repo.close()
 
 
 def test_export_excludes_edit_artifacts(tmp_path: Path) -> None:

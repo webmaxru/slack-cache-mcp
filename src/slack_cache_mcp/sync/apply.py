@@ -99,7 +99,7 @@ def apply_change_row(
         elif entity == "user":
             _apply_user(repo, payload, hlc=hlc)
         elif entity == "sighting":
-            _apply_sighting(repo, payload, authenticated_device_id=device_id)
+            _apply_sighting(repo, payload, authenticated_device_id=device_id, hlc=hlc)
             ch = str(payload.get("channel_id") or "")
             ts = str(payload.get("ts") or "")
             if ch and ts:
@@ -584,6 +584,7 @@ def _apply_sighting(
     payload: dict[str, Any],
     *,
     authenticated_device_id: str,
+    hlc: str,
 ) -> None:
     payload_device = str(payload.get("device_id") or "")
     if payload_device != authenticated_device_id:
@@ -618,7 +619,15 @@ def _apply_sighting(
         last_seen=last_seen,
         commit=False,
     )
-    # Do NOT invent thread_observations from sightings alone: a reply
-    # sighting is not evidence the source reported the current reply_count.
-    # Undated message_versions that carry reply_count/latest_reply backfill
-    # using matching sighting times in _apply_message_version.
+    # Version-then-sighting: undated versions skip thread_observations at
+    # ingest; once a matching sighting arrives, recover reply_count /
+    # latest_reply from that version's raw_json (never invent counts).
+    repo.backfill_thread_observation_from_version(
+        channel_id=channel_id,
+        ts=ts,
+        content_sha256=content_sha256,
+        seen_at=last_seen,
+        source=source,
+        hlc=hlc,
+        commit=False,
+    )

@@ -394,7 +394,7 @@ def test_mark_edit_artifact_purges_only_narrow_search_docs(tmp_path: Path) -> No
 
 
 def test_oneshot_purge_already_marked_edit_artifact_docs(tmp_path: Path) -> None:
-    """Reopen after prior mark must purge only that message's docs (meta-gated)."""
+    """Reopen after prior mark must purge message + parent thread + spanning window."""
     db = tmp_path / "purge-oneshot.db"
     repo = SqliteRepository(db)
     _seed_workspace(repo)
@@ -417,17 +417,17 @@ def test_oneshot_purge_already_marked_edit_artifact_docs(tmp_path: Path) -> None
             hlc="2-0-dev1",
         )
     # Simulate an older upgrade that marked the artifact but left stale docs,
-    # and clear the one-shot gate so reopen re-runs the purge.
+    # and clear the one-shot gate so reopen re-runs the expanded purge.
     repo._conn.execute(  # noqa: SLF001
-        "DELETE FROM meta WHERE key='edit_artifact_search_docs_purged_v6'"
+        "DELETE FROM meta WHERE key='edit_artifact_search_docs_purged_v7'"
     )
     other = repo.upsert_search_doc(
         kind="thread",
         workspace_key="E0AAXJ1125B",
         channel_id="C09J9G50PSQ",
-        anchor_ts="1793958267.613009",
-        start_ts="1793958267.613009",
-        end_ts="1793958267.613009",
+        anchor_ts="1794000000.000001",
+        start_ts="1794000000.000001",
+        end_ts="1794000000.000001",
         text="keep me",
     )
     assert other is not None
@@ -440,15 +440,122 @@ def test_oneshot_purge_already_marked_edit_artifact_docs(tmp_path: Path) -> None
         end_ts="1793958382.000000",
         text="stale phantom doc",
     )
+    # Parent-thread aggregate (anchor = COALESCE(thread_ts, ts) = artifact ts).
+    repo.upsert_search_doc(
+        kind="thread",
+        workspace_key="E0AAXJ1125B",
+        channel_id="C09J9G50PSQ",
+        anchor_ts="1793958382.000000",
+        start_ts="1793958382.000000",
+        end_ts="1793958382.000000",
+        text="stale phantom thread",
+    )
+    repo.upsert_search_doc(
+        kind="window",
+        workspace_key="E0AAXJ1125B",
+        channel_id="C09J9G50PSQ",
+        anchor_ts="1793958267.613009",
+        start_ts="1793958267.613009",
+        end_ts="1793958382.000000",
+        text="stale spanning window",
+    )
+    repo.upsert_search_doc(
+        kind="window",
+        workspace_key="E0AAXJ1125B",
+        channel_id="C09J9G50PSQ",
+        anchor_ts="1794000000.000001",
+        start_ts="1794000000.000001",
+        end_ts="1794000100.000001",
+        text="unrelated window",
+    )
     repo._conn.commit()  # noqa: SLF001
     repo.close()
     repo2 = SqliteRepository(db)
-    assert repo2.get_meta("edit_artifact_search_docs_purged_v6") == "1"
+    assert repo2.get_meta("edit_artifact_search_docs_purged_v7") == "1"
     rows = repo2._conn.execute(  # noqa: SLF001
         "SELECT kind, anchor_ts, text FROM search_docs WHERE channel_id=?",
         ("C09J9G50PSQ",),
     ).fetchall()
     texts = {(r["kind"], r["anchor_ts"]): r["text"] for r in rows}
     assert ("message", "1793958382.000000") not in texts
-    assert texts.get(("thread", "1793958267.613009")) == "keep me"
+    assert ("thread", "1793958382.000000") not in texts
+    assert "stale spanning window" not in {r["text"] for r in rows}
+    assert texts.get(("thread", "1794000000.000001")) == "keep me"
+    assert texts.get(("window", "1794000000.000001")) == "unrelated window"
     repo2.close()
+
+
+def test_mark_edit_artifact_purges_parent_thread_doc(tmp_path: Path) -> None:
+    """Phantom reply must invalidate thread doc anchored at thread_ts, not others."""
+    db = tmp_path / "purge-parent-thread.db"
+    repo = SqliteRepository(db)
+    _seed_workspace(repo)
+    root_ts = "1793958100.000001"
+    phantom_ts = "1793958200.000002"
+    other_ts = "1794000000.000001"
+    root = _obs("C09J9G50PSQ", root_ts, text="root")
+    # Reply-shaped phantom belonging to root's thread.
+    phantom = _obs("C09J9G50PSQ", phantom_ts, text="", user="U1")
+    phantom.raw = {"ts": phantom_ts, "user": "U1", "thread_ts": root_ts}
+    phantom.thread_ts = root_ts
+    phantom.content_sha256 = content_sha256(phantom.raw)
+    other = _obs("C09J9G50PSQ", other_ts, text="other root")
+    for obs in (root, phantom, other):
+        repo.ingest_observation(
+            obs,
+            device_id="dev1",
+            snapshot_id="snap1",
+            state_sha256="s1",
+            seen_at="2026-11-01T00:00:00Z",
+            hlc="2-0-dev1",
+        )
+    # Force-mark phantom (migration may not match reply-shaped stamps).
+    repo._conn.execute(  # noqa: SLF001
+        "UPDATE messages SET is_edit_artifact=0 WHERE channel_id=? AND ts=?",
+        ("C09J9G50PSQ", phantom_ts),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "UPDATE messages SET thread_ts=? WHERE channel_id=? AND ts=?",
+        (root_ts, "C09J9G50PSQ", phantom_ts),
+    )
+    repo.upsert_search_doc(
+        kind="message",
+        workspace_key="E0AAXJ1125B",
+        channel_id="C09J9G50PSQ",
+        anchor_ts=phantom_ts,
+        start_ts=phantom_ts,
+        end_ts=phantom_ts,
+        text="phantom reply",
+    )
+    repo.upsert_search_doc(
+        kind="thread",
+        workspace_key="E0AAXJ1125B",
+        channel_id="C09J9G50PSQ",
+        anchor_ts=root_ts,
+        start_ts=root_ts,
+        end_ts=phantom_ts,
+        text="parent thread with phantom",
+    )
+    repo.upsert_search_doc(
+        kind="thread",
+        workspace_key="E0AAXJ1125B",
+        channel_id="C09J9G50PSQ",
+        anchor_ts=other_ts,
+        start_ts=other_ts,
+        end_ts=other_ts,
+        text="unrelated thread",
+    )
+    repo._mark_edit_artifact("C09J9G50PSQ", phantom_ts)  # noqa: SLF001
+    rows = repo._conn.execute(  # noqa: SLF001
+        "SELECT kind, anchor_ts, text FROM search_docs WHERE channel_id=?",
+        ("C09J9G50PSQ",),
+    ).fetchall()
+    texts = {r["text"] for r in rows}
+    keys = {(r["kind"], r["anchor_ts"]) for r in rows}
+    assert "phantom reply" not in texts
+    assert "parent thread with phantom" not in texts
+    assert ("message", phantom_ts) not in keys
+    assert ("thread", root_ts) not in keys
+    assert ("thread", other_ts) in keys
+    assert "unrelated thread" in texts
+    repo.close()
