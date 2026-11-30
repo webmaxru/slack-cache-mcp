@@ -133,6 +133,8 @@ CREATE TABLE IF NOT EXISTS message_versions (
   text TEXT NOT NULL,
   search_text TEXT NOT NULL,
   raw_json TEXT NOT NULL,
+  reply_count INTEGER,
+  latest_reply TEXT,
   first_seen TEXT NOT NULL,
   last_seen TEXT NOT NULL,
   PRIMARY KEY (channel_id, ts, content_sha256)

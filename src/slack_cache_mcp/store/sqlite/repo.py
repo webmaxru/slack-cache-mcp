@@ -518,10 +518,16 @@ class SqliteRepository:
         ver_cols = {
             row[1] for row in self._conn.execute("PRAGMA table_info(message_versions)").fetchall()
         }
-        if ver_cols and "is_edit_artifact" not in ver_cols:
-            self._conn.execute(
-                "ALTER TABLE message_versions ADD COLUMN is_edit_artifact INTEGER NOT NULL DEFAULT 0"
-            )
+        if ver_cols:
+            if "is_edit_artifact" not in ver_cols:
+                self._conn.execute(
+                    "ALTER TABLE message_versions ADD COLUMN is_edit_artifact INTEGER NOT NULL DEFAULT 0"
+                )
+            # Version-scoped count fields (updated on conflict; unlike raw_json).
+            if "reply_count" not in ver_cols:
+                self._conn.execute("ALTER TABLE message_versions ADD COLUMN reply_count INTEGER")
+            if "latest_reply" not in ver_cols:
+                self._conn.execute("ALTER TABLE message_versions ADD COLUMN latest_reply TEXT")
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS thread_observations (
@@ -600,6 +606,7 @@ class SqliteRepository:
                 )
         self._migrate_edit_artifacts()
         self._purge_already_marked_edit_artifact_search_docs()
+        self._drain_pending_thread_doc_rebuilds()
         self._backfill_thread_coverage()
 
     def _migrate_edit_artifacts(self) -> None:
@@ -762,12 +769,46 @@ class SqliteRepository:
         with contextlib.suppress(Exception):
             self.mark_windows_dirty(channel_id)
 
+    def _queue_thread_doc_rebuild(self, channel_id: str, thread_ts: str) -> None:
+        """Durably queue a thread search-doc rebuild (survives failed attempts)."""
+        key = f"{channel_id}|{thread_ts}"
+        raw = self.get_meta("pending_thread_doc_rebuilds") or "[]"
+        try:
+            pending = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            pending = []
+        if not isinstance(pending, list):
+            pending = []
+        if key not in pending:
+            pending.append(key)
+        self.set_meta("pending_thread_doc_rebuilds", json.dumps(pending), commit=False)
+
+    def _drain_pending_thread_doc_rebuilds(self) -> None:
+        """Rebuild queued thread docs; keep failures queued for the next open."""
+        raw = self.get_meta("pending_thread_doc_rebuilds") or "[]"
+        try:
+            pending = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            pending = []
+        if not isinstance(pending, list) or not pending:
+            return
+        remaining: list[str] = []
+        for key in pending:
+            if not isinstance(key, str) or "|" not in key:
+                continue
+            channel_id, thread_ts = key.split("|", 1)
+            try:
+                from slack_cache_mcp.search.docs import SearchDocsBuilder
+
+                SearchDocsBuilder(self)._upsert_thread_doc(channel_id, thread_ts)  # noqa: SLF001
+            except Exception:
+                remaining.append(key)
+        self.set_meta("pending_thread_doc_rebuilds", json.dumps(remaining), commit=False)
+
     def _rebuild_thread_search_doc(self, channel_id: str, thread_ts: str) -> None:
         """Recreate a thread retrieval doc after artifact purge invalidated it."""
-        with contextlib.suppress(Exception):
-            from slack_cache_mcp.search.docs import SearchDocsBuilder
-
-            SearchDocsBuilder(self)._upsert_thread_doc(channel_id, thread_ts)  # noqa: SLF001
+        self._queue_thread_doc_rebuild(channel_id, thread_ts)
+        self._drain_pending_thread_doc_rebuilds()
 
     def _delete_search_doc_ids(self, ids: list[int]) -> None:
         if not ids:
@@ -3497,18 +3538,17 @@ class SqliteRepository:
     ) -> None:
         """Stamp a deferred count after a sighting repairs undated version times.
 
-        Only when the matching version exists and the thread still has
-        ``reply_count_observed_at IS NULL`` (undated applies update reported
-        without dating). Uses ``threads.reply_count_reported`` / ``last_reply_ts``
-        — never ``message_versions.raw_json`` (hash excludes ``reply_count``, so
-        ON CONFLICT keeps a stale raw that would regress counts). No-op when a
-        dated observation already exists (avoids overwriting newer counts).
+        Uses this version's own ``reply_count`` / ``latest_reply`` columns (updated
+        on conflict; not ``raw_json``, which stays stale when the content hash
+        excludes counts). Only a root sighting of a version that itself carried
+        count metadata may date the observation, and only while
+        ``reply_count_observed_at`` is still NULL.
         """
         if not seen_at or seen_at == _EPOCH_SEEN_AT:
             return
         ver = self._conn.execute(
             """
-            SELECT thread_ts FROM message_versions
+            SELECT thread_ts, reply_count, latest_reply FROM message_versions
             WHERE channel_id=? AND ts=? AND content_sha256=?
             """,
             (channel_id, ts, content_sha256),
@@ -3516,26 +3556,28 @@ class SqliteRepository:
         if ver is None:
             return
         root = str(ver["thread_ts"]) if ver["thread_ts"] else ts
-        # Only a sighting of the *root* may date a pending root count. Reply
-        # sightings must not invent root observations (would advance the
-        # watermark and block a later dated root with a higher count).
+        # Only a sighting of the *root* may date a pending root count.
         if ts != root:
+            return
+        reply_count: int | None = None
+        if ver["reply_count"] is not None:
+            try:
+                reply_count = int(ver["reply_count"])
+            except (TypeError, ValueError):
+                reply_count = None
+        latest_reply = str(ver["latest_reply"]) if ver["latest_reply"] else None
+        # No evidence this specific version observed a count — do not invent one.
+        if reply_count is None and latest_reply is None:
             return
         thr = self._conn.execute(
             """
-            SELECT reply_count_reported, reply_count_observed_at, last_reply_ts
+            SELECT reply_count_observed_at
             FROM threads WHERE channel_id=? AND thread_ts=?
             """,
             (channel_id, root),
         ).fetchone()
-        if thr is None or thr["reply_count_observed_at"] is not None:
+        if thr is not None and thr["reply_count_observed_at"] is not None:
             return
-        if thr["reply_count_reported"] is None and not thr["last_reply_ts"]:
-            return
-        reply_count = (
-            int(thr["reply_count_reported"]) if thr["reply_count_reported"] is not None else None
-        )
-        latest_reply = str(thr["last_reply_ts"]) if thr["last_reply_ts"] else None
         self._upsert_thread_reply_observation(
             channel_id=channel_id,
             thread_ts=root,
@@ -3577,13 +3619,15 @@ class SqliteRepository:
             INSERT INTO message_versions(
               channel_id, ts, content_sha256, edited_ts, is_deletion, is_partial,
               source_rank, user_id, thread_ts, subtype, text, search_text, raw_json,
-              first_seen, last_seen
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              reply_count, latest_reply, first_seen, last_seen
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(channel_id, ts, content_sha256) DO UPDATE SET
               last_seen=MAX(message_versions.last_seen, excluded.last_seen),
               source_rank=MAX(message_versions.source_rank, excluded.source_rank),
               is_partial=MIN(message_versions.is_partial, excluded.is_partial),
-              is_deletion=MAX(message_versions.is_deletion, excluded.is_deletion)
+              is_deletion=MAX(message_versions.is_deletion, excluded.is_deletion),
+              reply_count=COALESCE(excluded.reply_count, message_versions.reply_count),
+              latest_reply=COALESCE(excluded.latest_reply, message_versions.latest_reply)
             """,
             (
                 obs.channel_id,
@@ -3599,6 +3643,8 @@ class SqliteRepository:
                 obs.text,
                 obs.search_text,
                 raw,
+                obs.reply_count,
+                obs.latest_reply,
                 seen_at,
                 seen_at,
             ),
