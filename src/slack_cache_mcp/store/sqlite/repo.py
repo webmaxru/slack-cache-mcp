@@ -3684,6 +3684,23 @@ class SqliteRepository:
         scored.sort(key=lambda item: item[0], reverse=True)
         return [payload for _score, payload in scored]
 
+    @staticmethod
+    def _payload_observed_workspace(payload: dict[str, Any]) -> str | None:
+        """Workspace that extracted the channel; fall back for older log rows.
+
+        Prefer ``observed_workspace_key`` over merged ``workspace_key``: after stub
+        field-LWW, a real upsert can log observed=EHOME with workspace_key still
+        poisoned (EOTHER). Treating the merged key as observation evidence would
+        keep the poison in ``allowed`` and skip primary restore.
+        """
+        observed = payload.get("observed_workspace_key")
+        if isinstance(observed, str) and observed:
+            return observed
+        primary = payload.get("workspace_key")
+        if isinstance(primary, str) and primary:
+            return primary
+        return None
+
     def _stub_observed_workspaces(self, channel_id: str) -> set[str]:
         """Workspaces that only appeared via isNonExistent stub channel facts."""
         out: set[str] = set()
@@ -3706,12 +3723,9 @@ class SqliteRepository:
             )
             if not (praw.get("isNonExistent") or praw.get("is_non_existent")):
                 continue
-            for key in (
-                payload.get("observed_workspace_key"),
-                payload.get("workspace_key"),
-            ):
-                if isinstance(key, str) and key:
-                    out.add(key)
+            key = self._payload_observed_workspace(payload)
+            if key:
+                out.add(key)
         return out
 
     def _workspace_keys_from_payloads(
@@ -3734,11 +3748,7 @@ class SqliteRepository:
                 keys.append(wk)
 
         for payload in payloads:
-            observed = payload.get("observed_workspace_key")
-            if isinstance(observed, str) and observed:
-                _add(observed)
-            else:
-                _add(payload.get("workspace_key"))
+            _add(self._payload_observed_workspace(payload))
             for item in payload.get("workspace_keys") or []:
                 _add(item)
         return keys
@@ -3773,9 +3783,14 @@ class SqliteRepository:
         raw_obj: dict[str, Any] = (
             raw_candidate if isinstance(raw_candidate, dict) else {}
         )
+        # Prefer observation provenance: merged workspace_key may still be stub-
+        # poisoned after a real upsert that lost field-LWW on that column.
+        restore_wk = self._payload_observed_workspace(good) or str(
+            good.get("workspace_key") or ""
+        )
         ch = Channel(
             channel_id=channel_id,
-            workspace_key=str(good["workspace_key"]),
+            workspace_key=restore_wk,
             context_team_id=good.get("context_team_id"),
             name=good.get("name"),
             kind=str(good.get("kind") or "unknown"),
@@ -3947,14 +3962,13 @@ class SqliteRepository:
             good = payloads[0] if payloads else None
             stub_ws = self._stub_observed_workspaces(cid)
             # Only ban workspaces that never appear as a real non-stub observation.
+            # Use observation provenance only — merged workspace_key can still be
+            # stub-poisoned after a real upsert (see _payload_observed_workspace).
             nonstub_observed: set[str] = set()
             for payload in payloads:
-                for key in (
-                    payload.get("observed_workspace_key"),
-                    payload.get("workspace_key"),
-                ):
-                    if isinstance(key, str) and key:
-                        nonstub_observed.add(key)
+                key = self._payload_observed_workspace(payload)
+                if key:
+                    nonstub_observed.add(key)
             stub_only = stub_ws - nonstub_observed
             allowed = self._workspace_keys_from_payloads(
                 payloads, stub_workspaces=stub_only

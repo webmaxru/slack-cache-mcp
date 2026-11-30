@@ -527,6 +527,153 @@ def test_repair_restores_primary_when_nonstub_row_keeps_stub_workspace(
     repo.close()
 
 
+def test_repair_prefers_observation_provenance_after_poisoned_upsert(
+    tmp_path: Path,
+) -> None:
+    """Real post-poison EHOME upsert must not keep EOTHER via merged workspace_key.
+
+    After stub field-LWW, a later real upsert logs observed_workspace_key=EHOME
+    alongside the still-poisoned merged workspace_key=EOTHER and both associations.
+    Counting the merged key as non-stub evidence would leave EOTHER in allowed,
+    skip primary restore, and let association repair re-add it.
+    """
+    import json as _json
+
+    db = tmp_path / "archive.db"
+    repo = SqliteRepository(db, read_only=False)
+    device = "01TESTDEVICE00000000000007"
+    repo.upsert_device(device, "test")
+    clock = HLC(device)
+    repo.upsert_workspace(_ws("EHOME"), clock.now(), "2026-01-01T00:00:00Z", device_id=device)
+    repo.upsert_workspace(_ws("EOTHER"), clock.now(), "2026-01-01T00:00:00Z", device_id=device)
+
+    home = Channel(
+        channel_id="CPOISONUPSERT",
+        workspace_key="EHOME",
+        context_team_id="THOME",
+        name="ext-portal",
+        kind="private",
+        is_ext_shared=False,
+        is_archived=False,
+        is_member=True,
+        topic="t",
+        purpose="p",
+        im_user_id=None,
+        raw={
+            "id": "CPOISONUPSERT",
+            "name": "ext-portal",
+            "context_team_id": "THOME",
+            "is_private": True,
+            "is_channel": True,
+            "isNonExistent": False,
+        },
+    )
+    h_home = clock.now()
+    repo.upsert_channel(home, h_home, "2026-01-01T00:00:00Z", device_id=device)
+
+    stub_hlc = clock.now()
+    repo.append_entity_change(
+        hlc=stub_hlc,
+        device_id=device,
+        entity="channel",
+        entity_key="CPOISONUPSERT",
+        payload={
+            "channel_id": "CPOISONUPSERT",
+            "workspace_key": "EOTHER",
+            "observed_workspace_key": "EOTHER",
+            "workspace_keys": ["EHOME", "EOTHER"],
+            "name": None,
+            "kind": "unknown",
+            "raw": {"id": "CPOISONUPSERT", "isNonExistent": True},
+        },
+    )
+
+    # Stub field-LWW wins on primary; associations still carry both workspaces.
+    poison_hlc = clock.now()
+    repo._conn.execute(  # noqa: SLF001
+        """
+        UPDATE channels SET
+          workspace_key=?, kind='private', name=?, raw_json=?,
+          updated_hlc=?, field_hlcs_json=?
+        WHERE channel_id=?
+        """,
+        (
+            "EOTHER",
+            "ext-portal",
+            _json.dumps(home.raw, ensure_ascii=False),
+            poison_hlc,
+            _json.dumps(
+                {
+                    "workspace_key": poison_hlc,
+                    "name": h_home,
+                    "topic": h_home,
+                    "purpose": h_home,
+                    "context_team_id": h_home,
+                }
+            ),
+            "CPOISONUPSERT",
+        ),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key) VALUES (?, ?)",
+        ("CPOISONUPSERT", "EOTHER"),
+    )
+    repo._conn.commit()  # noqa: SLF001
+
+    # Real post-poison EHOME upsert with an older row HLC so stub field-LWW still
+    # owns workspace_key. change_log records observed=EHOME with merged
+    # workspace_key=EOTHER and both associations.
+    repo.upsert_channel(home, h_home, "2026-01-02T00:00:00Z", device_id=device)
+    poisoned = repo._conn.execute(  # noqa: SLF001
+        "SELECT workspace_key FROM channels WHERE channel_id=?",
+        ("CPOISONUPSERT",),
+    ).fetchone()
+    assert poisoned["workspace_key"] == "EOTHER"
+    last_before = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT payload_json FROM change_log
+        WHERE entity='channel' AND entity_key='CPOISONUPSERT'
+        ORDER BY seq DESC LIMIT 1
+        """
+    ).fetchone()
+    before_payload = _json.loads(last_before["payload_json"])
+    assert before_payload.get("observed_workspace_key") == "EHOME"
+    assert before_payload.get("workspace_key") == "EOTHER"
+    assert set(before_payload.get("workspace_keys") or []) == {"EHOME", "EOTHER"}
+
+    stats = repo.repair_nonexistent_channel_stubs(device_id=device)
+    assert stats["restored"] == 1
+    row = repo._conn.execute(  # noqa: SLF001
+        "SELECT workspace_key, kind, name FROM channels WHERE channel_id=?",
+        ("CPOISONUPSERT",),
+    ).fetchone()
+    assert row["workspace_key"] == "EHOME"
+    assert row["kind"] == "private"
+    assert row["name"] == "ext-portal"
+    wks = {
+        r["workspace_key"]
+        for r in repo._conn.execute(  # noqa: SLF001
+            "SELECT workspace_key FROM channel_workspaces WHERE channel_id=?",
+            ("CPOISONUPSERT",),
+        )
+    }
+    assert wks == {"EHOME"}
+
+    last = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT payload_json FROM change_log
+        WHERE entity='channel' AND entity_key='CPOISONUPSERT'
+        ORDER BY seq DESC LIMIT 1
+        """
+    ).fetchone()
+    payload = _json.loads(last["payload_json"])
+    assert payload.get("workspace_key") == "EHOME"
+    assert payload.get("workspace_keys") == ["EHOME"]
+    assert payload.get("workspace_keys_reset") is True
+    assert payload.get("clock_repair") is True
+    repo.close()
+
+
 def test_sync_apply_accepts_primary_restore_clock_repair(tmp_path: Path) -> None:
     """Peer clock_repair with corrected primary must overwrite stub field-LWW."""
     import json as _json
