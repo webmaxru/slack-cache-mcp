@@ -25,6 +25,17 @@ _MRKDWN_LINK = re.compile(r"<(https?://[^|>]+)\|([^>]+)>")
 _MRKDWN_RAW = re.compile(r"<(https?://[^>]+)>")
 _MRKDWN_SPECIAL = re.compile(r"<!(here|channel|everyone)>")
 
+# Volatile / non-user-visible keys stripped from blocks/attachments for hashing.
+_BLOCK_NOISE_KEYS = frozenset(
+    {
+        "block_id",
+        "event_payload",
+        "app_unfurl_url",
+        "fallback",
+        "dispatch_action",
+    }
+)
+
 
 def normalize_ts(ts: Any) -> str:
     if ts is None:
@@ -40,28 +51,109 @@ def normalize_ts(ts: Any) -> str:
     return s
 
 
+def _strip_noise(obj: Any) -> Any:
+    """Recursively drop volatile keys from nested Slack structures."""
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if not isinstance(k, str):
+                continue
+            if k.startswith("_") or k in _BLOCK_NOISE_KEYS:
+                continue
+            out[k] = _strip_noise(v)
+        return out
+    if isinstance(obj, list):
+        return [_strip_noise(x) for x in obj]
+    return obj
+
+
+def _blocks_visible_text(blocks: Any) -> str:
+    """Flatten Block Kit into user-visible text for hashing/search."""
+    parts: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            t = node.get("text")
+            if isinstance(t, str) and t:
+                parts.append(t)
+            elif isinstance(t, dict) and isinstance(t.get("text"), str):
+                parts.append(t["text"])
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    if isinstance(blocks, list):
+        walk(blocks)
+    return "\n".join(p for p in parts if p)
+
+
+def _attachment_visible_text(attachments: Any) -> str:
+    parts: list[str] = []
+    if not isinstance(attachments, list):
+        return ""
+    for att in attachments:
+        if not isinstance(att, dict):
+            continue
+        for k in ("fallback", "text", "title", "pretext"):
+            if isinstance(att.get(k), str) and att[k]:
+                parts.append(att[k])
+    return "\n".join(parts)
+
+
+def _file_ids(msg: Mapping[str, Any]) -> list[str]:
+    files = msg.get("files")
+    if not isinstance(files, list):
+        return []
+    ids: list[str] = []
+    for f in files:
+        if isinstance(f, dict) and f.get("id"):
+            ids.append(str(f["id"]))
+    return sorted(ids)
+
+
+def _edited_ts_only(msg: Mapping[str, Any]) -> str | None:
+    """Hash only edited.ts — ignore volatile edited.user / shape differences."""
+    edited = msg.get("edited")
+    if isinstance(edited, dict) and edited.get("ts") is not None:
+        return normalize_ts(edited.get("ts"))
+    if isinstance(edited, str) and edited:
+        return normalize_ts(edited)
+    return None
+
+
 def _canonical_message_fields(msg: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalized user-visible content for content_sha256 (issue #12 P2-2).
+
+    Hashes: text, normalized blocks text, file ids, subtype, user, bot_id,
+    thread_ts, edited.ts only. Drops full blocks/attachments trees, client_msg_id,
+    and volatile edited object fields that caused spurious versions.
+    """
     out: dict[str, Any] = {}
-    for key in (
-        "text",
-        "blocks",
-        "attachments",
-        "subtype",
-        "user",
-        "bot_id",
-        "thread_ts",
-        "edited",
-        "client_msg_id",
-    ):
-        if key in msg:
+    text = msg.get("text")
+    if isinstance(text, str):
+        out["text"] = text
+    blocks_text = _blocks_visible_text(msg.get("blocks"))
+    if blocks_text:
+        out["blocks_text"] = blocks_text
+    att_text = _attachment_visible_text(msg.get("attachments"))
+    if att_text:
+        out["attachments_text"] = att_text
+    for key in ("subtype", "user", "bot_id", "username"):
+        if key in msg and msg[key] is not None:
             out[key] = msg[key]
+    if msg.get("thread_ts") is not None:
+        out["thread_ts"] = normalize_ts(msg.get("thread_ts"))
+    edited_ts = _edited_ts_only(msg)
+    if edited_ts:
+        out["edited_ts"] = edited_ts
+    fids = _file_ids(msg)
+    if fids:
+        out["files"] = [{"id": fid} for fid in fids]
     for k, v in msg.items():
         if isinstance(k, str) and k.startswith("whisper_"):
             out[k] = v
-    files = msg.get("files")
-    if isinstance(files, list):
-        out["files"] = [{"id": f.get("id")} for f in files if isinstance(f, dict) and f.get("id")]
-    # Drop underscore keys
     return {k: v for k, v in out.items() if not str(k).startswith("_") and k not in _HASH_EXCLUDE}
 
 
@@ -81,31 +173,64 @@ def flatten_mrkdwn(text: str) -> str:
 
 
 def search_text_from_message(msg: Mapping[str, Any]) -> str:
+    """Flatten text + blocks + attachments + files for FTS (issue #12 P2-1)."""
     parts: list[str] = []
     text = msg.get("text")
-    if isinstance(text, str):
+    if isinstance(text, str) and text:
         parts.append(flatten_mrkdwn(text))
-    # blocks rich_text — shallow flatten
-    blocks = msg.get("blocks")
-    if isinstance(blocks, list):
-        for b in blocks:
-            if not isinstance(b, dict):
-                continue
-            for el in b.get("elements") or []:
-                if isinstance(el, dict):
-                    for sub in el.get("elements") or []:
-                        if isinstance(sub, dict) and isinstance(sub.get("text"), str):
-                            parts.append(sub["text"])
-    for att in msg.get("attachments") or []:
-        if not isinstance(att, dict):
-            continue
-        for k in ("fallback", "text", "title", "pretext"):
-            if isinstance(att.get(k), str):
-                parts.append(att[k])
+    blocks_text = _blocks_visible_text(msg.get("blocks"))
+    if blocks_text:
+        parts.append(blocks_text)
+    att_text = _attachment_visible_text(msg.get("attachments"))
+    if att_text:
+        parts.append(att_text)
     for f in msg.get("files") or []:
         if not isinstance(f, dict):
             continue
         for k in ("title", "name", "preview", "plain_text"):
-            if isinstance(f.get(k), str):
+            if isinstance(f.get(k), str) and f[k]:
                 parts.append(f[k])
-    return "\n".join(p for p in parts if p)
+    # Deduplicate while preserving order
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for p in parts:
+        if p and p not in seen:
+            seen.add(p)
+            uniq.append(p)
+    return "\n".join(uniq)
+
+
+def text_fallback_from_message(msg: Mapping[str, Any]) -> str:
+    """Prefer ``text``; else first non-empty blocks/attachments visible text."""
+    text = msg.get("text")
+    if isinstance(text, str) and text:
+        return text
+    blocks_text = _blocks_visible_text(msg.get("blocks"))
+    if blocks_text:
+        return blocks_text
+    att_text = _attachment_visible_text(msg.get("attachments"))
+    if att_text:
+        return att_text
+    return text if isinstance(text, str) else ""
+
+
+def content_kind_from_message(msg: Mapping[str, Any]) -> str:
+    """Classify primary content shape for MCP/stats."""
+    files = msg.get("files")
+    has_files = isinstance(files, list) and any(
+        isinstance(f, dict) and f.get("id") for f in files
+    )
+    text = msg.get("text")
+    has_text = isinstance(text, str) and bool(text.strip())
+    has_blocks = bool(_blocks_visible_text(msg.get("blocks")))
+    if has_files and not has_text and not has_blocks:
+        return "file"
+    if has_blocks and not has_text:
+        return "blocks"
+    if has_files and has_text:
+        return "text+file"
+    if has_text:
+        return "text"
+    if msg.get("subtype"):
+        return "system"
+    return "empty"

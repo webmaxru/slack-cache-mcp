@@ -19,7 +19,13 @@ from slack_cache_mcp.domain.models import (
     User,
     Workspace,
 )
-from slack_cache_mcp.ingest.hashing import content_sha256, normalize_ts, search_text_from_message
+from slack_cache_mcp.ingest.hashing import (
+    content_kind_from_message,
+    content_sha256,
+    normalize_ts,
+    search_text_from_message,
+    text_fallback_from_message,
+)
 
 # PLAN §8.3 source ranks (edge.* mirrors desktop ranks for M5.1 Edge IDB stream)
 SOURCE_RANK = {
@@ -96,16 +102,35 @@ def as_dict(v: Any) -> dict[str, Any]:
     return {}
 
 
+# Nested keys that look message-shaped but are stamps/stubs, not messages.
+_WALK_SKIP_KEYS = frozenset(
+    {
+        "attachments",
+        "blocks",
+        "files",
+        "metadata",
+        "edited",  # {ts, user} edit stamp — phantom source (issue #12 P0-1)
+        "previous_message",  # nested stub under message_changed events
+    }
+)
+
+
 def is_message(obj: Any) -> bool:
-    """Portions derived from openclaw/slacrawl (MIT) looksLikeMessage rules."""
+    """True for real Slack messages; rejects bare ``{ts, user}`` edit stamps.
+
+    Portions derived from openclaw/slacrawl (MIT) looksLikeMessage rules, tightened
+    so an ``edited`` stamp alone is never treated as a message (issue #12 P0-1).
+    """
     if not isinstance(obj, dict) or "ts" not in obj:
         return False
     return (
         obj.get("type") == "message"
         or isinstance(obj.get("text"), str)
         or "subtype" in obj
-        or "user" in obj
         or "reply_count" in obj
+        or isinstance(obj.get("blocks"), list)
+        or isinstance(obj.get("files"), list)
+        or isinstance(obj.get("attachments"), list)
     )
 
 
@@ -128,7 +153,7 @@ def walk_messages(
             c = node.get("channel") or channel
             found[(c, normalize_ts(node.get("ts")))] = node
         for k, v in node.items():
-            if k in ("attachments", "blocks", "files", "metadata"):
+            if k in _WALK_SKIP_KEYS:
                 continue
             nc = (
                 k
@@ -319,8 +344,7 @@ def observation_from_message(
     is_del = subtype in {"tombstone", "message_deleted"} or (
         bool(clean.get("hidden")) and bool(clean.get("deleted_ts"))
     )
-    text_val = clean.get("text")
-    text = text_val if isinstance(text_val, str) else ""
+    text = text_fallback_from_message(clean)
     files_val = clean.get("files")
     files = files_val if isinstance(files_val, list) else []
     file_ids = [str(f["id"]) for f in files if isinstance(f, dict) and f.get("id")]
@@ -331,6 +355,14 @@ def observation_from_message(
     reply_users_list: list[str] = []
     if isinstance(reply_users_raw, list):
         reply_users_list = [str(u) for u in reply_users_raw if u]
+    bot_id = str(clean["bot_id"]) if clean.get("bot_id") else None
+    username = None
+    if isinstance(clean.get("username"), str) and clean["username"]:
+        username = str(clean["username"])
+    elif isinstance(clean.get("bot_profile"), dict):
+        bp = clean["bot_profile"]
+        if isinstance(bp.get("name"), str) and bp["name"]:
+            username = str(bp["name"])
     return MessageObservation(
         channel_id=channel_id,
         ts=ts,
@@ -357,6 +389,9 @@ def observation_from_message(
         ),
         reply_users=reply_users_list,
         file_ids=file_ids,
+        bot_id=bot_id,
+        username=username,
+        content_kind=content_kind_from_message(clean),
     )
 
 
