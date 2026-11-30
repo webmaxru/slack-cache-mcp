@@ -237,6 +237,12 @@ def test_get_thread_limit_does_not_undercount_captured(tmp_path: Path) -> None:
     assert thr["replies_captured"] == 2
     assert thr["replies_has_more"] is True
     assert thr["coverage_state"] == "complete"
+    meta_only = repo.get_thread("C09J9G50PSQ", root_ts, limit=0)
+    assert meta_only["replies"] == []
+    assert meta_only["replies_returned"] == 0
+    assert meta_only["replies_captured"] == 2
+    assert meta_only["replies_has_more"] is True
+    assert meta_only["coverage_state"] == "complete"
     repo.close()
 
 

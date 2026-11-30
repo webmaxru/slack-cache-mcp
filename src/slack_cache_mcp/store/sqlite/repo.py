@@ -4172,8 +4172,9 @@ class SqliteRepository:
         limit: int = 200,
     ) -> dict[str, Any]:
         root = self.get_message(channel=channel, ts=thread_ts)
-        lim = max(1, int(limit))
-        # Fetch lim+1 so we can report truncation without undercounting total.
+        lim = max(0, int(limit))
+        # lim=0: metadata-only (empty page). lim>0: fetch lim+1 for has_more.
+        fetch_n = 0 if lim == 0 else lim + 1
         reply_rows = list(
             self._conn.execute(
                 f"""
@@ -4182,11 +4183,16 @@ class SqliteRepository:
                   AND {_NOT_EDIT_ARTIFACT}
                 ORDER BY ts_num ASC LIMIT ?
                 """,
-                (channel, thread_ts, thread_ts, lim + 1),
+                (channel, thread_ts, thread_ts, fetch_n),
             ).fetchall()
         )
-        replies_has_more = len(reply_rows) > lim
-        replies = reply_rows[:lim]
+        if lim == 0:
+            replies = []
+            # has_more decided after COUNT below.
+            replies_has_more = False
+        else:
+            replies_has_more = len(reply_rows) > lim
+            replies = reply_rows[:lim]
         captured_total = int(
             self._conn.execute(
                 f"""
@@ -4197,6 +4203,8 @@ class SqliteRepository:
                 (channel, thread_ts, thread_ts),
             ).fetchone()["c"]
         )
+        if lim == 0:
+            replies_has_more = captured_total > 0
         meta = self._conn.execute(
             "SELECT * FROM threads WHERE channel_id=? AND thread_ts=?",
             (channel, thread_ts),
