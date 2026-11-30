@@ -295,7 +295,24 @@ def _ingest_profile(
     vault_writes = 0
     suspected_marked = 0
     yield_counts: dict[str, dict[str, int]] = {}
+    yield_extras: dict[str, dict[str, Any]] = {}
     idb_backend_kind = "unknown"
+
+    def _classify_hist_error(err: str) -> str:
+        """Collapse decode error strings into stable classes (issue #12 P2-4)."""
+        e = (err or "").strip()
+        if not e:
+            return "unknown"
+        if e == "deleted_no_value":
+            return "deleted_no_value"
+        if e == "empty":
+            return "empty"
+        # "ExcType: message" → ExcType
+        if ":" in e:
+            head = e.split(":", 1)[0].strip()
+            if head and " " not in head:
+                return head
+        return e[:80]
 
     def _bump(source: str, **kw: int) -> None:
         bucket = yield_counts.setdefault(
@@ -313,6 +330,12 @@ def _ingest_profile(
         )
         for k, v in kw.items():
             bucket[k] = bucket.get(k, 0) + v
+
+    def _bump_error_class(source: str, err: str) -> None:
+        extras = yield_extras.setdefault(source, {"error_classes": {}})
+        classes = extras.setdefault("error_classes", {})
+        key = _classify_hist_error(err)
+        classes[key] = int(classes.get(key, 0)) + 1
 
     # Snapshot + ingest under one try/finally so Edge raw IDB is always scrubbed,
     # even when setup or decode raises before the main body completes.
@@ -449,6 +472,7 @@ def _ingest_profile(
             for rec in backend.iter_records(include_deleted=True):
                 if rec.error:
                     hist_err += 1
+                    _bump_error_class("idb.historical", str(rec.error))
                 if rec.database.startswith("canvas") or (
                     isinstance(rec.key, str) and rec.key.startswith("syncer.")
                 ):
@@ -539,8 +563,9 @@ def _ingest_profile(
             # bucket (e.g., "idb.leveldb.historical"). Keep the umbrella bucket for non-message
             # aggregates like errors to avoid double-counting in yield reports.
             _bump("idb.historical", errors=hist_err)
-        except Exception:  # noqa: BLE001 — never fail the cycle on optional harvest
+        except Exception as exc:  # noqa: BLE001 — never fail the cycle on optional harvest
             _bump("idb.historical", errors=1)
+            _bump_error_class("idb.historical", f"{type(exc).__name__}: {exc}")
 
         # Session Storage scan (desktop only — Edge allowlist never copies it)
         if not edge_mode:
@@ -627,6 +652,7 @@ def _ingest_profile(
                 drafts=int(counts.get("drafts", 0)),
                 cache_entries=int(counts.get("cache_entries", 0)),
                 errors=int(counts.get("errors", 0)),
+                extras=yield_extras.get(src_name),
             )
 
         repo.finish_snapshot(

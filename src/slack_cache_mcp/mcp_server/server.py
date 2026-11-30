@@ -13,6 +13,9 @@ from slack_cache_mcp.store.sqlite.repo import SqliteRepository
 
 _ANNOT = {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False}
 
+# Documented max for read_channel (issue #12 P0-3).
+_READ_CHANNEL_MAX = 200
+
 
 def _permalink(domain: str | None, channel_id: str, ts: str) -> str:
     # Assemble host without a contiguous forbidden domain literal.
@@ -20,6 +23,10 @@ def _permalink(domain: str | None, channel_id: str, ts: str) -> str:
     d = domain or "workspace"
     ts_nodot = ts.replace(".", "")
     return f"https://{d}.{host_suffix}/archives/{channel_id}/p{ts_nodot}"
+
+
+def _time_error(exc: Exception) -> dict[str, Any]:
+    return {"error": "invalid_time", "message": str(exc)}
 
 
 def build_server(
@@ -39,7 +46,8 @@ def build_server(
     @mcp.tool(annotations=_ANNOT)
     def list_workspaces() -> dict[str, Any]:
         """List known workspaces in the local archive."""
-        return {"workspaces": repo.list_workspaces()}
+        with repo.read_txn():
+            return {"workspaces": repo.list_workspaces()}
 
     @mcp.tool(annotations=_ANNOT)
     def list_channels(
@@ -49,46 +57,72 @@ def build_server(
         only_with_messages: bool = False,
         limit: int = 100,
     ) -> dict[str, Any]:
-        """List channels, optionally filtered by workspace/kind/query."""
-        return {
-            "channels": repo.list_channels(
-                workspace=workspace,
-                query=query,
-                kinds=kinds,
-                only_with_messages=only_with_messages,
-                limit=min(limit, 200),
-            )
-        }
+        """List channels, optionally filtered by workspace/kind/query.
+
+        ``workspace`` accepts key, name, or domain (case-insensitive).
+        """
+        with repo.read_txn():
+            try:
+                return {
+                    "channels": repo.list_channels(
+                        workspace=workspace,
+                        query=query,
+                        kinds=kinds,
+                        only_with_messages=only_with_messages,
+                        limit=min(limit, 200),
+                    )
+                }
+            except LookupError as exc:
+                return {"error": "unknown_workspace", "message": str(exc)}
 
     @mcp.tool(annotations=_ANNOT)
     def read_channel(
         channel: str,
         after: str | None = None,
         before: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        cursor: str | None = None,
         limit: int = 50,
         order: str = "newest",
         include_replies: bool = False,
+        tz: str | None = None,
     ) -> dict[str, Any]:
-        """Read messages from a channel in the archive."""
-        msgs = repo.read_channel(
-            channel,
-            after=after,
-            before=before,
-            limit=min(limit, 200),
-            order=order,
-            include_replies=include_replies,
-        )
-        return {"messages": msgs}
+        """Read messages from a channel (paginated).
+
+        Bounds: ``since``/``oldest``/``after`` inclusive; ``until``/``latest``/``before``
+        exclusive. Naive ISO defaults to UTC; pass ``tz`` (IANA or offset) for naive
+        input. Max ``limit`` is 200. Returns ``next_cursor``, ``has_more``, ``truncated``,
+        and ``resolved`` epoch bounds.
+        """
+        with repo.read_txn():
+            try:
+                return repo.read_channel(
+                    channel,
+                    after=after,
+                    before=before,
+                    since=since,
+                    until=until,
+                    cursor=cursor,
+                    limit=min(limit, _READ_CHANNEL_MAX),
+                    order=order,
+                    include_replies=include_replies,
+                    tz=tz,
+                )
+            except ValueError as exc:
+                return _time_error(exc)
 
     @mcp.tool(annotations=_ANNOT)
     def get_thread(channel: str, thread_ts: str, limit: int = 200) -> dict[str, Any]:
-        """Get a thread root and replies."""
-        return repo.get_thread(channel, thread_ts, limit=min(limit, 200))
+        """Get a thread root and replies (includes coverage_state / observations)."""
+        with repo.read_txn():
+            return repo.get_thread(channel, thread_ts, limit=min(limit, 200))
 
     @mcp.tool(annotations=_ANNOT)
     def get_context(channel: str, ts: str, before: int = 5, after: int = 5) -> dict[str, Any]:
         """Messages around an anchor timestamp."""
-        return repo.get_context(channel, ts, before=min(before, 50), after=min(after, 50))
+        with repo.read_txn():
+            return repo.get_context(channel, ts, before=min(before, 50), after=min(after, 50))
 
     @mcp.tool(annotations=_ANNOT)
     def get_message(
@@ -97,7 +131,10 @@ def build_server(
         ref: str | None = None,
         versions: bool = False,
     ) -> dict[str, Any]:
-        """Get one message; versions=true includes history and sightings."""
+        """Get one message; versions=true includes history and sightings.
+
+        Edit-artifact phantoms return ``message: null`` (soft-excluded).
+        """
         if ref and ref.startswith("slk://"):
             parts = ref[len("slk://") :].split("/")
             if len(parts) >= 3:
@@ -105,7 +142,8 @@ def build_server(
                 ts = parts[2]
         if not channel or not ts:
             return {"error": "channel and ts (or ref) required"}
-        msg = repo.get_message(channel=channel, ts=ts, versions=versions)
+        with repo.read_txn():
+            msg = repo.get_message(channel=channel, ts=ts, versions=versions)
         return {"message": msg}
 
     @mcp.tool(annotations=_ANNOT)
@@ -117,27 +155,41 @@ def build_server(
         users: list[str] | None = None,
         after: str | None = None,
         before: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        tz: str | None = None,
         include_deleted: bool = False,
         limit: int = 10,
         context: str = "thread",
         context_size: int = 3,
         sort: str = "relevance",
     ) -> dict[str, Any]:
-        """Hybrid/lexical/semantic/exact search over the local archive."""
-        return search.search_messages(
-            query=query,
-            mode=mode,
-            limit=min(limit, 50),
-            include_deleted=include_deleted,
-            workspace=workspace,
-            channels=channels,
-            users=users,
-            after=after,
-            before=before,
-            context=context,
-            context_size=context_size,
-            sort=sort,
-        )
+        """Hybrid/lexical/semantic/exact search over the local archive.
+
+        Time bounds use the shared parser (naive ISO → UTC). ``after``/``before``
+        are deprecated aliases of ``since``/``until``.
+        """
+        with repo.read_txn():
+            try:
+                return search.search_messages(
+                    query=query,
+                    mode=mode,
+                    limit=min(limit, 50),
+                    include_deleted=include_deleted,
+                    workspace=workspace,
+                    channels=channels,
+                    users=users,
+                    after=since or after,
+                    before=until or before,
+                    context=context,
+                    context_size=context_size,
+                    sort=sort,
+                    tz=tz,
+                )
+            except ValueError as exc:
+                return _time_error(exc)
+            except LookupError as exc:
+                return {"error": "unknown_workspace", "message": str(exc)}
 
     @mcp.tool(annotations=_ANNOT)
     def resolve(
@@ -146,12 +198,14 @@ def build_server(
         workspace: str | None = None,
     ) -> dict[str, Any]:
         """Resolve a user/channel/workspace name or id to candidates."""
-        return {"candidates": repo.resolve(name_or_id, kind=kind, workspace=workspace)}
+        with repo.read_txn():
+            return {"candidates": repo.resolve(name_or_id, kind=kind, workspace=workspace)}
 
     @mcp.tool(annotations=_ANNOT)
     def get_user(user: str, workspace: str | None = None) -> dict[str, Any]:
         """Get a user profile subset from the archive."""
-        return {"user": repo.get_user(user, workspace=workspace)}
+        with repo.read_txn():
+            return {"user": repo.get_user(user, workspace=workspace)}
 
     @mcp.tool(annotations=_ANNOT)
     def cache_status(
@@ -159,9 +213,39 @@ def build_server(
         channel: str | None = None,
     ) -> dict[str, Any]:
         """Basic archive/cache status including per-source yield."""
-        status = repo.cache_status(workspace=workspace, channel=channel)
-        status["source_yield"] = repo.source_yield_report()
-        return status
+        with repo.read_txn():
+            status = repo.cache_status(workspace=workspace, channel=channel)
+            status["source_yield"] = repo.source_yield_report()
+            return status
+
+    @mcp.tool(annotations=_ANNOT)
+    def stats(
+        workspace: str,
+        channel: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        tz: str | None = None,
+        exclude_system_subtypes: bool = False,
+    ) -> dict[str, Any]:
+        """Period message/thread statistics for a workspace (issue #12 P1-7).
+
+        ``workspace`` accepts key, name, or domain. Bounds: since inclusive,
+        until exclusive; naive ISO defaults to UTC.
+        """
+        with repo.read_txn():
+            try:
+                return repo.stats(
+                    workspace,
+                    channel=channel,
+                    since=since,
+                    until=until,
+                    tz=tz,
+                    exclude_system_subtypes=exclude_system_subtypes,
+                )
+            except ValueError as exc:
+                return _time_error(exc)
+            except LookupError as exc:
+                return {"error": "unknown_workspace", "message": str(exc)}
 
     @mcp.tool(annotations=_ANNOT)
     def list_files(
@@ -170,11 +254,12 @@ def build_server(
         limit: int = 50,
     ) -> dict[str, Any]:
         """List file metadata captured from the cache (no network)."""
-        return {
-            "files": repo.list_files(
-                workspace=workspace, query=query, limit=min(limit, 200)
-            )
-        }
+        with repo.read_txn():
+            return {
+                "files": repo.list_files(
+                    workspace=workspace, query=query, limit=min(limit, 200)
+                )
+            }
 
     @mcp.tool(annotations=_ANNOT)
     def list_saved(
@@ -183,11 +268,12 @@ def build_server(
         limit: int = 50,
     ) -> dict[str, Any]:
         """List saved/Later/star/pin items from Redux slices."""
-        return {
-            "items": repo.list_saved(
-                workspace=workspace, state=state, limit=min(limit, 200)
-            )
-        }
+        with repo.read_txn():
+            return {
+                "items": repo.list_saved(
+                    workspace=workspace, state=state, limit=min(limit, 200)
+                )
+            }
 
     @mcp.tool(annotations=_ANNOT)
     def list_threads(
@@ -195,18 +281,27 @@ def build_server(
         channel: str | None = None,
         subscribed_only: bool = False,
         active_after: str | None = None,
+        tz: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
-        """List known threads with capture completeness."""
-        return {
-            "threads": repo.list_threads(
-                workspace=workspace,
-                channel=channel,
-                subscribed_only=subscribed_only,
-                active_after=active_after,
-                limit=min(limit, 200),
-            )
-        }
+        """List known threads with capture completeness and coverage_state."""
+        with repo.read_txn():
+            try:
+                return {
+                    "threads": repo.list_threads(
+                        workspace=workspace,
+                        channel=channel,
+                        subscribed_only=subscribed_only,
+                        active_after=active_after,
+                        tz=tz,
+                        include_observations=True,
+                        limit=min(limit, 200),
+                    )
+                }
+            except ValueError as exc:
+                return _time_error(exc)
+            except LookupError as exc:
+                return {"error": "unknown_workspace", "message": str(exc)}
 
     @mcp.tool(annotations=_ANNOT)
     def whats_new(
@@ -215,12 +310,13 @@ def build_server(
         limit: int = 50,
     ) -> dict[str, Any]:
         """Messages first seen since a watermark (default: last call)."""
-        return repo.whats_new(
-            since=since,
-            workspace=workspace,
-            limit=min(limit, 200),
-            watermark_store=watermark_store,
-        )
+        with repo.read_txn():
+            return repo.whats_new(
+                since=since,
+                workspace=workspace,
+                limit=min(limit, 200),
+                watermark_store=watermark_store,
+            )
 
     @mcp.tool(annotations=_ANNOT)
     def search_canvases(
@@ -229,37 +325,46 @@ def build_server(
         limit: int = 20,
     ) -> dict[str, Any]:
         """Search canvases reconstructed from local canvas IndexedDB."""
-        return {
-            "canvases": repo.list_canvases(
-                workspace=workspace, query=query, limit=min(limit, 100)
-            )
-        }
+        with repo.read_txn():
+            return {
+                "canvases": repo.list_canvases(
+                    workspace=workspace, query=query, limit=min(limit, 100)
+                )
+            }
 
     @mcp.tool(annotations=_ANNOT)
     def get_canvas(canvas_id: str) -> dict[str, Any]:
         """Get one canvas document by id."""
-        doc = repo.get_canvas(canvas_id)
-        return {"canvas": doc} if doc else {"error": "not_found"}
+        with repo.read_txn():
+            doc = repo.get_canvas(canvas_id)
+            return {"canvas": doc} if doc else {"error": "not_found"}
 
     @mcp.resource("slk://workspace/{key}")
     def workspace_resource(key: str) -> str:
-        rows = [w for w in repo.list_workspaces() if w.get("key") == key or w.get("workspace_key") == key]
-        return str(rows[0] if rows else {"error": "not_found"})
+        with repo.read_txn():
+            rows = [
+                w
+                for w in repo.list_workspaces()
+                if w.get("key") == key or w.get("workspace_key") == key
+            ]
+            return str(rows[0] if rows else {"error": "not_found"})
 
     @mcp.resource("slk://channel/{id}")
     def channel_resource(id: str) -> str:
-        status = repo.cache_status(channel=id)
-        return str(status)
+        with repo.read_txn():
+            status = repo.cache_status(channel=id)
+            return str(status)
 
     # Match tool citation refs: slk://{workspace_key}/{channel_id}/{ts}
     @mcp.resource("slk://{workspace}/{channel}/{ts}")
     def message_resource(workspace: str, channel: str, ts: str) -> str:
-        msg = repo.get_message(channel=channel, ts=ts)
-        if not msg:
-            return str({"error": "not_found"})
-        if msg.get("workspace_key") and msg["workspace_key"] != workspace:
-            return str({"error": "workspace_mismatch"})
-        return str(msg)
+        with repo.read_txn():
+            msg = repo.get_message(channel=channel, ts=ts)
+            if not msg:
+                return str({"error": "not_found"})
+            if msg.get("workspace_key") and msg["workspace_key"] != workspace:
+                return str({"error": "workspace_mismatch"})
+            return str(msg)
 
     @mcp.prompt()
     def catch_up(workspace: str | None = None, since: str | None = None) -> str:

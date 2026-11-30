@@ -11,7 +11,6 @@ from slack_cache_mcp.search.query import (
     fts_match_from_terms,
     parse_during_bounds,
     parse_query,
-    parse_time_bound,
     unsupported_operators,
 )
 from slack_cache_mcp.store.sqlite.repo import SqliteRepository
@@ -101,7 +100,10 @@ class SearchService:
         users: list[str] | None,
         after: str | None,
         before: str | None,
+        tz: str | None = None,
     ) -> dict[str, Any]:
+        from slack_cache_mcp.timeparse import parse_time_param, resolved_bounds_dict
+
         filters: dict[str, Any] = {}
         is_vals = [str(x).lower() for x in (parsed.filters.get("is") or [])]
         if "deleted" in is_vals:
@@ -115,24 +117,33 @@ class SearchService:
 
         ws = workspace or parsed.filters.get("workspace")
         if ws:
-            filters["workspace_key"] = ws
+            filters["workspace_key"] = self.repo.resolve_workspace_key(str(ws))
 
         after_v = after or parsed.filters.get("after")
         before_v = before or parsed.filters.get("before")
         on_v = parsed.filters.get("on")
         during_v = parsed.filters.get("during")
+        since_b = None
+        until_b = None
         if on_v:
-            filters["after"] = parse_time_bound(on_v, end=False)
-            filters["before"] = parse_time_bound(on_v, end=True)
+            since_b = parse_time_param(on_v, tz=tz, end=False)
+            until_b = parse_time_param(on_v, tz=tz, end=True)
+            filters["after"] = since_b.epoch
+            filters["before"] = until_b.epoch
         elif during_v:
-            start, end = parse_during_bounds(str(during_v))
+            start, end = parse_during_bounds(str(during_v), tz=tz)
             filters["after"] = start
             filters["before"] = end
+            since_b = parse_time_param(start, end=False)
+            until_b = parse_time_param(end, end=False)
         else:
             if after_v:
-                filters["after"] = parse_time_bound(str(after_v), end=False)
+                since_b = parse_time_param(str(after_v), tz=tz, end=False)
+                filters["after"] = since_b.epoch
             if before_v:
-                filters["before"] = parse_time_bound(str(before_v), end=False)
+                until_b = parse_time_param(str(before_v), tz=tz, end=False)
+                filters["before"] = until_b.epoch
+        filters["_resolved"] = resolved_bounds_dict(since=since_b, until=until_b, tz=tz)
 
         channel_vals: list[str] = list(channels or [])
         if parsed.filters.get("in"):
@@ -208,6 +219,7 @@ class SearchService:
         users: list[str] | None = None,
         after: str | None = None,
         before: str | None = None,
+        tz: str | None = None,
         context: str = "none",
         context_size: int = 3,
         sort: str = "relevance",
@@ -230,7 +242,9 @@ class SearchService:
             users=users,
             after=after,
             before=before,
+            tz=tz,
         )
+        resolved = filters.pop("_resolved", {})
 
         free = parsed.free_text.strip()
         candidate_limit = max(limit * 10, 100)
@@ -288,6 +302,7 @@ class SearchService:
             "coverage_note": self._coverage_note(mode=effective_mode),
             "next_cursor": None,
             "embedder": self.embedder.model_id,
+            "resolved": resolved,
         }
 
     def _lexical(
