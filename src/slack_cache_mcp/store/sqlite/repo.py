@@ -553,6 +553,7 @@ class SqliteRepository:
             """
         )
         self._migrate_edit_artifacts()
+        self._backfill_thread_coverage()
 
     def _migrate_edit_artifacts(self) -> None:
         """Mark phantom edit-stamp rows as is_edit_artifact=1 (idempotent).
@@ -680,6 +681,53 @@ class SqliteRepository:
             """,
             (captured, coverage, channel_id, thread_ts),
         )
+
+    def _backfill_thread_coverage(self) -> None:
+        """One-shot: recompute coverage_state for every thread after schema v6."""
+        done = self.get_meta("thread_coverage_backfill_v6")
+        if done == "1":
+            return
+        rows = self._conn.execute(
+            "SELECT channel_id, thread_ts FROM threads"
+        ).fetchall()
+        for row in rows:
+            self._refresh_thread_coverage(row["channel_id"], row["thread_ts"])
+        self._conn.execute(
+            """
+            INSERT INTO meta(key, value) VALUES ('thread_coverage_backfill_v6', '1')
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """
+        )
+
+    def _mark_phantoms_for_edited_ts(
+        self, channel_id: str, edited_ts: str | None, user_id: str | None
+    ) -> None:
+        """When a peer with ``edited_ts`` is projected, soft-exclude any phantom at that ts."""
+        if not edited_ts:
+            return
+        cand = self._conn.execute(
+            """
+            SELECT ts, text, subtype, has_files, user_id, is_edit_artifact
+            FROM messages
+            WHERE channel_id=? AND ts=?
+            """,
+            (channel_id, edited_ts),
+        ).fetchone()
+        if cand is None or int(cand["is_edit_artifact"] or 0) == 1:
+            return
+        if cand["subtype"] or (cand["text"] or "") or int(cand["has_files"] or 0):
+            return
+        if user_id is not None and cand["user_id"] is not None and cand["user_id"] != user_id:
+            # Still allow match via edited.user on a peer version of the original.
+            if not self._peer_edited_ts_matches(channel_id, edited_ts, cand["user_id"]):
+                return
+        vers = self._conn.execute(
+            "SELECT raw_json FROM message_versions WHERE channel_id=? AND ts=?",
+            (channel_id, edited_ts),
+        ).fetchall()
+        if any(_raw_has_blocks_or_files(v["raw_json"]) for v in vers):
+            return
+        self._mark_edit_artifact(channel_id, edited_ts)
 
     def _peer_edited_ts_matches(
         self, channel_id: str, ts: str, user_id: str | None
@@ -1702,6 +1750,7 @@ class SqliteRepository:
         entity_key: str,
         payload: dict[str, Any],
         op: str = "upsert",
+        commit: bool = True,
     ) -> bool:
         from slack_cache_mcp.desktop.sanitize import sanitize
 
@@ -1718,6 +1767,7 @@ class SqliteRepository:
             op=op,
             payload=clean,
             payload_sha256=sha,
+            commit=commit,
         )
 
     def upsert_source(
@@ -3162,6 +3212,7 @@ class SqliteRepository:
                 entity="message_version",
                 entity_key=entity_key,
                 payload=version_payload,
+                commit=False,
             )
             if write_sighting:
                 sighting_payload = {
@@ -3184,6 +3235,7 @@ class SqliteRepository:
                     entity="sighting",
                     entity_key=sighting_key,
                     payload=sighting_payload,
+                    commit=False,
                 )
         # thread meta + observations (issue #12 P1-4/5)
         if obs.thread_ts or (obs.reply_count and obs.reply_count > 0):
@@ -3267,9 +3319,6 @@ class SqliteRepository:
         reproject_meta: dict[str, Any] | None = None
         if reproject:
             reproject_meta = self.reproject_message(obs.channel_id, obs.ts, commit=False)
-            # Refresh coverage after projection so the just-ingested reply is counted.
-            if obs.thread_ts or (obs.reply_count and obs.reply_count > 0):
-                self._refresh_thread_coverage(obs.channel_id, obs.thread_ts or obs.ts)
         if commit:
             self._conn.commit()
             if reproject and reproject_meta is not None:
@@ -3499,6 +3548,29 @@ class SqliteRepository:
                 "INSERT INTO messages_trigram(rowid, search_text) VALUES (?, ?)",
                 (rowid, chosen.search_text),
             )
+        # When projecting an edited original, soft-exclude any phantom at edited_ts
+        # (covers sync order where the phantom landed before its peer).
+        edited_values = {chosen.edited_ts} if chosen.edited_ts else set()
+        for r in rows:
+            if r["edited_ts"]:
+                edited_values.add(r["edited_ts"])
+        for ets in edited_values:
+            self._mark_phantoms_for_edited_ts(channel_id, ets, chosen.user_id)
+
+        # Coverage refresh belongs here so sync (reproject=False on ingest) still updates.
+        roots: set[str] = set()
+        if chosen.thread_ts:
+            roots.add(chosen.thread_ts)
+        if previous_thread_ts:
+            roots.add(previous_thread_ts)
+        if reply_count and reply_count > 0:
+            roots.add(ts)
+        # Always refresh the message's own root identity when it is a thread root.
+        roots.add(chosen.thread_ts or ts)
+        for root in roots:
+            if root:
+                self._refresh_thread_coverage(channel_id, root)
+
         meta = {
             "previous_thread_ts": previous_thread_ts,
             "is_new_msg": existing is None,
