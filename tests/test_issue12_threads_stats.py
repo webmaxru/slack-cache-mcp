@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from slack_cache_mcp.domain.models import Channel, MessageObservation, Workspace
@@ -293,4 +294,139 @@ def test_read_txn_isolates(tmp_path: Path) -> None:
         assert "messages" in status
         mode = repo.ensure_wal()
         assert mode.lower() == "wal"
+    # Nested same-thread reentry must leave connection out of deferred TX.
+    with repo.read_txn(), repo.read_txn():
+        assert "messages" in repo.cache_status()
+    # No leftover deferred transaction.
+    repo._conn.execute("BEGIN IMMEDIATE")  # noqa: SLF001
+    repo._conn.execute("COMMIT")  # noqa: SLF001
+    repo.close()
+
+
+def test_epoch_seen_at_skips_thread_observations(tmp_path: Path) -> None:
+    repo = SqliteRepository(tmp_path / "epoch.db")
+    _setup(repo)
+    root_ts = "1792263023.697519"
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            root_ts,
+            "root",
+            reply_count=3,
+            latest_reply="1792263100.000001",
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s",
+        seen_at="1970-01-01T00:00:00Z",
+        hlc="2-0-dev1",
+    )
+    thr = repo.get_thread("C09J9G50PSQ", root_ts)
+    assert thr["reply_count_reported"] == 3
+    assert thr["reply_count_observed_at"] is None
+    assert thr["observations"] == []
+    # Outbox version payload carries first_seen/last_seen for peers.
+    row = repo._conn.execute(  # noqa: SLF001
+        "SELECT payload_json FROM change_log WHERE entity='message_version' LIMIT 1"
+    ).fetchone()
+    assert row is not None
+    payload = json.loads(row["payload_json"])
+    assert payload["first_seen"] == "1970-01-01T00:00:00Z"
+    assert payload["last_seen"] == "1970-01-01T00:00:00Z"
+    repo.close()
+
+
+def test_reply_count_arrival_order_and_last_reply_lww(tmp_path: Path) -> None:
+    repo = SqliteRepository(tmp_path / "order.db")
+    _setup(repo)
+    root_ts = "1792263023.697519"
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            root_ts,
+            "root",
+            reply_count=56,
+            latest_reply="1792263200.000002",
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s",
+        seen_at="2026-11-08T12:00:00Z",
+        hlc="2-0-dev1",
+    )
+    # Older observation arrives later with higher count + older latest_reply.
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            root_ts,
+            "root",
+            reply_count=57,
+            latest_reply="1792263100.000001",
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at="2026-11-07T12:00:00Z",
+        hlc="3-0-dev1",
+    )
+    thr = repo.get_thread("C09J9G50PSQ", root_ts)
+    assert thr["reply_count_reported"] == 56
+    assert thr["reply_count_observed_at"] == "2026-11-08T12:00:00Z"
+    # last_reply_ts LWW keeps the MAX ts, not the blind overwrite.
+    row = repo._conn.execute(  # noqa: SLF001
+        "SELECT last_reply_ts FROM threads WHERE channel_id=? AND thread_ts=?",
+        ("C09J9G50PSQ", root_ts),
+    ).fetchone()
+    assert row is not None
+    assert row["last_reply_ts"] == "1792263200.000002"
+    repo.close()
+
+
+def test_older_threads_active_requires_in_window_evidence(tmp_path: Path) -> None:
+    """Lifetime last_reply past ``until`` must not alone mark a thread active."""
+    repo = SqliteRepository(tmp_path / "older.db")
+    _setup(repo)
+    # October root, December last reply — no November evidence.
+    root_ts = "1760000000.000001"  # ~2025-10-09
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            root_ts,
+            "root",
+            reply_count=2,
+            latest_reply="1765000000.000001",  # ~2025-12-06
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s",
+        seen_at="2025-12-06T12:00:00Z",
+        hlc="2-0-dev1",
+    )
+    st = repo.stats(
+        "legora",
+        since="2025-11-01T00:00:00Z",
+        until="2025-12-01T00:00:00Z",
+    )
+    assert st["older_threads_active"] == 0
+
+    # Capture a November reply → now active in the window.
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            "1762500000.000002",  # ~2025-11-07
+            "nov reply",
+            thread_ts=root_ts,
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at="2025-11-07T12:00:00Z",
+        hlc="3-0-dev1",
+    )
+    st2 = repo.stats(
+        "legora",
+        since="2025-11-01T00:00:00Z",
+        until="2025-12-01T00:00:00Z",
+    )
+    assert st2["older_threads_active"] == 1
     repo.close()

@@ -207,6 +207,7 @@ def _apply_message_version(
     last_seen = str(payload.get("last_seen") or first_seen or "")
     # Prefer real bounds when present; avoid inventing 1970 when both missing —
     # sightings later repair version timestamps via merge_version_sighting_times.
+    # ingest_observation skips thread_observations when seen_at is the epoch sentinel.
     seen_at = last_seen or first_seen or "1970-01-01T00:00:00Z"
     repo.ingest_observation(
         obs,

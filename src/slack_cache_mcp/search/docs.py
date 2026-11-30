@@ -71,7 +71,10 @@ class SearchDocsBuilder:
     def upsert_message_doc(self, channel_id: str, ts: str) -> tuple[int | None, bool]:
         """Upsert message retrieval doc. Returns ``(doc_id, text_changed)``."""
         row = self.repo._conn.execute(  # noqa: SLF001
-            "SELECT * FROM messages WHERE channel_id=? AND ts=?",
+            """
+            SELECT * FROM messages
+            WHERE channel_id=? AND ts=? AND COALESCE(is_edit_artifact, 0)=0
+            """,
             (channel_id, ts),
         ).fetchone()
         if row is None:
@@ -80,7 +83,10 @@ class SearchDocsBuilder:
 
     def rebuild_message_docs(self) -> int:
         rows = self.repo._conn.execute(  # noqa: SLF001
-            "SELECT * FROM messages WHERE deleted_state='none'"
+            """
+            SELECT * FROM messages
+            WHERE deleted_state='none' AND COALESCE(is_edit_artifact, 0)=0
+            """
         ).fetchall()
         n = 0
         for i, r in enumerate(rows, start=1):
@@ -113,7 +119,7 @@ class SearchDocsBuilder:
             parent = self.repo._conn.execute(  # noqa: SLF001
                 """
                 SELECT text, deleted_state FROM messages
-                WHERE channel_id=? AND ts=?
+                WHERE channel_id=? AND ts=? AND COALESCE(is_edit_artifact, 0)=0
                 """,
                 (channel_id, m["thread_ts"]),
             ).fetchone()
@@ -321,7 +327,9 @@ class SearchDocsBuilder:
         ch = self.repo._conn.execute(  # noqa: SLF001
             """
             SELECT workspace_key FROM messages
-            WHERE channel_id=? AND deleted_state='none' LIMIT 1
+            WHERE channel_id=? AND deleted_state='none'
+              AND COALESCE(is_edit_artifact, 0)=0
+            LIMIT 1
             """,
             (channel_id,),
         ).fetchone()
@@ -484,7 +492,9 @@ class SearchDocsBuilder:
         ch = self.repo._conn.execute(  # noqa: SLF001
             """
             SELECT workspace_key FROM messages
-            WHERE channel_id=? AND deleted_state='none' LIMIT 1
+            WHERE channel_id=? AND deleted_state='none'
+              AND COALESCE(is_edit_artifact, 0)=0
+            LIMIT 1
             """,
             (channel_id,),
         ).fetchone()
@@ -502,6 +512,7 @@ class SearchDocsBuilder:
                 """
                 SELECT * FROM messages
                 WHERE channel_id=? AND deleted_state='none'
+                  AND COALESCE(is_edit_artifact, 0)=0
                   AND (thread_ts IS NULL OR thread_ts=ts)
                   AND ts_num >= ? AND ts_num <= ?
                 ORDER BY ts_num ASC
@@ -573,7 +584,9 @@ class SearchDocsBuilder:
         ch = self.repo._conn.execute(  # noqa: SLF001
             """
             SELECT workspace_key FROM messages
-            WHERE channel_id=? AND deleted_state='none' LIMIT 1
+            WHERE channel_id=? AND deleted_state='none'
+              AND COALESCE(is_edit_artifact, 0)=0
+            LIMIT 1
             """,
             (channel_id,),
         ).fetchone()
@@ -591,6 +604,7 @@ class SearchDocsBuilder:
             """
             SELECT * FROM messages
             WHERE channel_id=? AND deleted_state='none'
+              AND COALESCE(is_edit_artifact, 0)=0
               AND (thread_ts IS NULL OR thread_ts=ts)
             ORDER BY ts_num ASC
             """,
@@ -634,6 +648,7 @@ class SearchDocsBuilder:
             """
             SELECT ts FROM messages
             WHERE channel_id=? AND thread_ts=? AND ts!=? AND deleted_state='none'
+              AND COALESCE(is_edit_artifact, 0)=0
             """,
             (channel_id, parent_ts, parent_ts),
         ).fetchall()
@@ -645,6 +660,7 @@ class SearchDocsBuilder:
             """
             SELECT * FROM messages
             WHERE channel_id=? AND (ts=? OR thread_ts=?) AND deleted_state='none'
+              AND COALESCE(is_edit_artifact, 0)=0
             ORDER BY ts_num ASC
             """,
             (channel_id, thread_ts, thread_ts),
@@ -676,6 +692,7 @@ class SearchDocsBuilder:
             """
             SELECT channel_id, thread_ts FROM messages
             WHERE thread_ts IS NOT NULL AND deleted_state='none'
+              AND COALESCE(is_edit_artifact, 0)=0
             GROUP BY channel_id, thread_ts
             """
         ).fetchall()
@@ -685,6 +702,7 @@ class SearchDocsBuilder:
                 """
                 SELECT * FROM messages
                 WHERE channel_id=? AND (ts=? OR thread_ts=?) AND deleted_state='none'
+                  AND COALESCE(is_edit_artifact, 0)=0
                 ORDER BY ts_num ASC
                 """,
                 (t["channel_id"], t["thread_ts"], t["thread_ts"]),
@@ -717,7 +735,10 @@ class SearchDocsBuilder:
     def rebuild_window_docs(self) -> int:
         self._delete_kind("window")
         channels = self.repo._conn.execute(  # noqa: SLF001
-            "SELECT DISTINCT channel_id, workspace_key FROM messages WHERE deleted_state='none'"
+            """
+            SELECT DISTINCT channel_id, workspace_key FROM messages
+            WHERE deleted_state='none' AND COALESCE(is_edit_artifact, 0)=0
+            """
         ).fetchall()
         n = 0
         for ch in channels:
@@ -725,6 +746,7 @@ class SearchDocsBuilder:
                 """
                 SELECT * FROM messages
                 WHERE channel_id=? AND deleted_state='none'
+                  AND COALESCE(is_edit_artifact, 0)=0
                   AND (thread_ts IS NULL OR thread_ts=ts)
                 ORDER BY ts_num ASC
                 """,

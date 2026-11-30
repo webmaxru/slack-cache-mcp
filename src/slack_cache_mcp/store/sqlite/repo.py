@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -67,6 +68,9 @@ _SYSTEM_SUBTYPES = frozenset(
 )
 
 _READ_CHANNEL_MAX_LIMIT = 200
+
+# Sentinel used when sync payloads lack observation timestamps.
+_EPOCH_SEEN_AT = "1970-01-01T00:00:00Z"
 
 
 def _utc_now() -> str:
@@ -333,6 +337,9 @@ class SqliteRepository:
         # Crash-released OS file locks for embedding rebuilds (see acquire_*).
         self._embed_lock_fhs: list[TextIO] = []
         self._embed_lock_owner: str | None = None
+        # Serialize overlapping read_txn callers on the shared connection.
+        self._read_txn_lock = threading.RLock()
+        self._read_txn_depth = 0
 
     def close(self) -> None:
         if self._embed_lock_fhs:
@@ -3184,6 +3191,7 @@ class SqliteRepository:
             )
         if write_change_log:
             # Version content only (stable). Sightings are a separate outbox entity.
+            # Include first_seen/last_seen so sync peers get real observation times.
             version_payload = {
                 "channel_id": obs.channel_id,
                 "ts": obs.ts,
@@ -3203,6 +3211,8 @@ class SqliteRepository:
                 "reply_count": obs.reply_count,
                 "latest_reply": obs.latest_reply,
                 "reply_users": obs.reply_users,
+                "first_seen": seen_at,
+                "last_seen": seen_at,
             }
             entity_key = f"{obs.channel_id}|{obs.ts}|{obs.content_sha256}"
             self.append_entity_change(
@@ -3248,18 +3258,31 @@ class SqliteRepository:
                 (obs.channel_id, root),
             ).fetchone()
             prev_reported = int(prev["reply_count_reported"] or 0) if prev else 0
-            # Prefer the latest observed source count (not lifetime MAX) so decreases update.
-            new_reported = (
-                int(obs.reply_count) if obs.reply_count is not None else prev_reported
+            prev_observed_at = (
+                str(prev["reply_count_observed_at"])
+                if prev and prev["reply_count_observed_at"]
+                else None
             )
-            observed_at: str | None = seen_at
-            if prev and obs.reply_count is not None and new_reported == prev_reported:
-                observed_at = prev["reply_count_observed_at"] or seen_at
-            elif obs.reply_count is None:
-                observed_at = (prev["reply_count_observed_at"] if prev else None) or None
-            count_changed = obs.reply_count is not None and (
-                not prev or new_reported != prev_reported
+            # Arrival-order gate: older synced observations must not overwrite a
+            # newer decrease/increase of reply_count_reported.
+            apply_count = obs.reply_count is not None and (
+                prev_observed_at is None or seen_at >= prev_observed_at
             )
+            stamp_observed_at = False
+            observed_at: str | None = prev_observed_at
+            reported_for_insert: int | None = None
+            if apply_count:
+                assert obs.reply_count is not None
+                new_reported = int(obs.reply_count)
+                count_changed = not prev or new_reported != prev_reported
+                reported_for_insert = new_reported
+                # Never stamp the epoch sentinel into reply_count_observed_at.
+                if seen_at != _EPOCH_SEEN_AT:
+                    if count_changed:
+                        observed_at = seen_at
+                        stamp_observed_at = True
+                    else:
+                        observed_at = prev_observed_at or seen_at
             # Placeholder coverage; refreshed in reproject_message.
             self._conn.execute(
                 """
@@ -3274,8 +3297,12 @@ class SqliteRepository:
                   ),
                   subscribed=COALESCE(excluded.subscribed, threads.subscribed),
                   last_reply_ts=CASE
-                    WHEN excluded.last_reply_ts IS NOT NULL
-                         AND excluded.last_reply_ts != ''
+                    WHEN excluded.last_reply_ts IS NULL OR excluded.last_reply_ts = ''
+                    THEN threads.last_reply_ts
+                    WHEN threads.last_reply_ts IS NULL OR threads.last_reply_ts = ''
+                    THEN excluded.last_reply_ts
+                    WHEN CAST(excluded.last_reply_ts AS REAL)
+                         > CAST(threads.last_reply_ts AS REAL)
                     THEN excluded.last_reply_ts
                     ELSE threads.last_reply_ts
                   END,
@@ -3288,15 +3315,20 @@ class SqliteRepository:
                 (
                     obs.channel_id,
                     root,
-                    obs.reply_count,
+                    reported_for_insert,
                     1 if bool(obs.raw.get("_subscribed") or obs.raw.get("subscribed")) else None,
                     obs.latest_reply or (obs.ts if obs.thread_ts else None),
                     hlc,
-                    seen_at if count_changed else observed_at,
-                    1 if count_changed else 0,
+                    observed_at,
+                    1 if stamp_observed_at else 0,
                 ),
             )
-            if obs.reply_count is not None or obs.latest_reply is not None:
+            # Skip undated (epoch-sentinel) observations from sync without times —
+            # they would collide on PK and corrupt reply_count_observed_at.
+            if (
+                (obs.reply_count is not None or obs.latest_reply is not None)
+                and seen_at != _EPOCH_SEEN_AT
+            ):
                 self._conn.execute(
                     """
                     INSERT INTO thread_observations(
@@ -5689,28 +5721,34 @@ class SqliteRepository:
         """Snapshot-isolated read transaction for MCP tools (issue #12 P1-6).
 
         Uses BEGIN DEFERRED so concurrent writers (WAL) cannot tear multi-statement
-        reads. Nested calls share one outer transaction (refcount) so an inner
-        exit cannot COMMIT while an outer reader is still active.
+        reads. Overlapping readers on the shared connection are serialized with an
+        RLock held for the entire outer transaction lifetime; nested same-thread
+        calls share the lock and one outer TX (refcount) so an inner exit cannot
+        COMMIT while an outer reader is still active.
         """
-        depth = getattr(self, "_read_txn_depth", 0)
+        self._read_txn_lock.acquire()
         started = False
-        if depth == 0:
-            try:
-                self._conn.execute("BEGIN DEFERRED")
-                started = True
-            except sqlite3.OperationalError as exc:
-                if "within a transaction" not in str(exc).lower():
-                    raise
-                # Already in a writer TX — share it without committing on exit.
-                started = False
-        self._read_txn_depth = depth + 1
         try:
-            yield
+            depth = self._read_txn_depth
+            if depth == 0:
+                try:
+                    self._conn.execute("BEGIN DEFERRED")
+                    started = True
+                except sqlite3.OperationalError as exc:
+                    if "within a transaction" not in str(exc).lower():
+                        raise
+                    # Already in a writer TX — share it without committing on exit.
+                    started = False
+            self._read_txn_depth = depth + 1
+            try:
+                yield
+            finally:
+                self._read_txn_depth = max(0, self._read_txn_depth - 1)
+                if started and self._read_txn_depth == 0:
+                    with contextlib.suppress(sqlite3.Error):
+                        self._conn.execute("COMMIT")
         finally:
-            self._read_txn_depth = max(0, getattr(self, "_read_txn_depth", 1) - 1)
-            if started and self._read_txn_depth == 0:
-                with contextlib.suppress(sqlite3.Error):
-                    self._conn.execute("COMMIT")
+            self._read_txn_lock.release()
 
     def ensure_wal(self) -> str:
         """Confirm WAL journal mode is active; return the mode string."""
@@ -5846,9 +5884,11 @@ class SqliteRepository:
             missing_min += 0  # unknown timing → lower bound 0 for period
             missing_max += miss
 
-        # Older threads active in period: root before since, and either a captured
-        # reply in the window or an observation latest_reply overlapping the window
-        # (lifetime last_reply_ts may have moved past ``until``).
+        # Older threads active in period: root before since, with evidence of
+        # activity inside [since, until): captured replies in the window OR an
+        # observation whose latest_reply falls in the window. Do not use unbounded
+        # lifetime last_reply_ts (false positives when a later reply moved it past
+        # until, and false activity when only the lower bound matches).
         older_where = "COALESCE(m.workspace_key, c.workspace_key)=?"
         older_params: list[Any] = [wk]
         if channel:
@@ -5877,14 +5917,22 @@ class SqliteRepository:
                    )"""
             )
             older_params.extend([since_b.epoch, until_b.epoch])
-            # Also treat last_reply overlapping the lower bound (even if later moved past until)
-            activity_parts.append(
-                "CAST(COALESCE(t.last_reply_ts, t.thread_ts) AS REAL) >= ?"
-            )
-            older_params.append(since_b.epoch)
         elif since_b is not None:
             activity_parts.append(
-                "CAST(COALESCE(t.last_reply_ts, t.thread_ts) AS REAL) >= ?"
+                """EXISTS (
+                     SELECT 1 FROM messages r
+                     WHERE r.channel_id=t.channel_id AND r.thread_ts=t.thread_ts
+                       AND r.ts!=t.thread_ts AND COALESCE(r.is_edit_artifact,0)=0
+                       AND r.ts_num >= ?
+                   )"""
+            )
+            older_params.append(since_b.epoch)
+            activity_parts.append(
+                """EXISTS (
+                     SELECT 1 FROM thread_observations o
+                     WHERE o.channel_id=t.channel_id AND o.thread_ts=t.thread_ts
+                       AND CAST(COALESCE(o.latest_reply, o.observed_at) AS REAL) >= ?
+                   )"""
             )
             older_params.append(since_b.epoch)
         if activity_parts:

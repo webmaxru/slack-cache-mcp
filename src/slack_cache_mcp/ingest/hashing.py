@@ -70,8 +70,10 @@ def _strip_noise(obj: Any) -> Any:
 def _blocks_visible_text(blocks: Any) -> str:
     """Flatten Block Kit into user-visible text for hashing/search.
 
-    Only leaf string ``text`` / ``url`` values are collected (avoids duplicating
-    section ``text`` objects that also nest a ``text`` string).
+    Collects leaf string ``text`` / ``url`` values and mention identifiers
+    (``user_id`` / ``channel_id``) so mention-only blocks hash and fall back
+    distinctly (e.g. ``@U01``). Avoids duplicating section ``text`` objects
+    that also nest a ``text`` string.
     """
     parts: list[str] = []
 
@@ -95,6 +97,13 @@ def _blocks_visible_text(blocks: Any) -> str:
             url = node.get("url")
             if isinstance(url, str) and url:
                 parts.append(url)
+            # Rich-text user/channel mentions carry ids without a text leaf.
+            uid = node.get("user_id")
+            if isinstance(uid, str) and uid:
+                parts.append(f"@{uid}")
+            cid = node.get("channel_id")
+            if isinstance(cid, str) and cid:
+                parts.append(f"#{cid}")
             for v in node.values():
                 walk(v)
         elif isinstance(node, list):

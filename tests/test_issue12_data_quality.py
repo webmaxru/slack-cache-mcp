@@ -103,6 +103,52 @@ def test_search_text_from_blocks_and_files() -> None:
     assert obs.content_kind in {"blocks", "text+file", "file"}
 
 
+def test_rich_text_mentions_hash_and_fallback() -> None:
+    """Mention-only blocks must hash distinctly and produce @U / #C fallback text."""
+    mention_a = {
+        "ts": "1794251597.583869",
+        "user": "U1",
+        "text": "",
+        "blocks": [
+            {
+                "type": "rich_text",
+                "elements": [
+                    {
+                        "type": "rich_text_section",
+                        "elements": [{"type": "user", "user_id": "U01AAA"}],
+                    }
+                ],
+            }
+        ],
+    }
+    mention_b = {
+        "ts": "1794251597.583869",
+        "user": "U1",
+        "text": "",
+        "blocks": [
+            {
+                "type": "rich_text",
+                "elements": [
+                    {
+                        "type": "rich_text_section",
+                        "elements": [{"type": "user", "user_id": "U01BBB"}],
+                    }
+                ],
+            }
+        ],
+    }
+    assert content_sha256(mention_a) != content_sha256(mention_b)
+    assert "@U01AAA" in search_text_from_message(mention_a)
+    obs = observation_from_message(
+        mention_a,
+        channel_id="C09J9G50PSQ",
+        workspace_key="E0AAXJ1125B",
+        source="redux.messages",
+    )
+    assert obs is not None
+    assert "@U01AAA" in obs.text
+
+
 def test_bot_message_fields() -> None:
     msg = {
         "ts": "1793005213.420059",
