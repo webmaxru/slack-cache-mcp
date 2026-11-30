@@ -99,7 +99,7 @@ def apply_change_row(
         elif entity == "user":
             _apply_user(repo, payload, hlc=hlc)
         elif entity == "sighting":
-            _apply_sighting(repo, payload, authenticated_device_id=device_id, hlc=hlc)
+            _apply_sighting(repo, payload, authenticated_device_id=device_id)
             ch = str(payload.get("channel_id") or "")
             ts = str(payload.get("ts") or "")
             if ch and ts:
@@ -238,14 +238,13 @@ def _apply_message_version(
         content_sha256=obs.content_sha256,
         commit=False,
     )
-    # Legacy undated versions: if ingest used the epoch sentinel, reuse any
-    # prior sighting last_seen for thread observation watermarks/history.
-    if seen_at == _EPOCH_SEEN_AT and (
-        obs.reply_count is not None or obs.latest_reply is not None or obs.thread_ts
-    ):
+    # Legacy undated versions: only when this version actually carries
+    # reply_count/latest_reply, stamp observations using a sighting that
+    # matches THIS version's content_sha256 (no invented counts).
+    if seen_at == _EPOCH_SEEN_AT and (obs.reply_count is not None or obs.latest_reply is not None):
         sight_seen = repo.max_sighting_last_seen(
             obs.channel_id, obs.ts, content_sha256=obs.content_sha256
-        ) or repo.max_sighting_last_seen(obs.channel_id, obs.ts)
+        )
         if sight_seen:
             repo.backfill_thread_observation_from_sighting(
                 channel_id=obs.channel_id,
@@ -585,7 +584,6 @@ def _apply_sighting(
     payload: dict[str, Any],
     *,
     authenticated_device_id: str,
-    hlc: str,
 ) -> None:
     payload_device = str(payload.get("device_id") or "")
     if payload_device != authenticated_device_id:
@@ -620,31 +618,7 @@ def _apply_sighting(
         last_seen=last_seen,
         commit=False,
     )
-    # If thread meta already exists (e.g. undated version applied earlier),
-    # refresh observation watermarks with this sighting's real timestamp.
-    if last_seen and last_seen != _EPOCH_SEEN_AT:
-        thr_hint = repo._conn.execute(  # noqa: SLF001
-            """
-            SELECT thread_ts FROM message_versions
-            WHERE channel_id=? AND ts=?
-            ORDER BY last_seen DESC LIMIT 1
-            """,
-            (channel_id, ts),
-        ).fetchone()
-        root = str(thr_hint["thread_ts"]) if thr_hint and thr_hint["thread_ts"] else ts
-        thr = repo._conn.execute(  # noqa: SLF001
-            """
-            SELECT 1 FROM threads WHERE channel_id=? AND thread_ts=?
-            """,
-            (channel_id, root),
-        ).fetchone()
-        if thr:
-            repo.backfill_thread_observation_from_sighting(
-                channel_id=channel_id,
-                ts=ts,
-                seen_at=last_seen,
-                source=source,
-                hlc=hlc,
-                thread_ts=root if thr_hint and thr_hint["thread_ts"] else None,
-                commit=False,
-            )
+    # Do NOT invent thread_observations from sightings alone: a reply
+    # sighting is not evidence the source reported the current reply_count.
+    # Undated message_versions that carry reply_count/latest_reply backfill
+    # using matching sighting times in _apply_message_version.

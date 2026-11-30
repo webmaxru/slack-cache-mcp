@@ -522,16 +522,6 @@ class SqliteRepository:
             self._conn.execute(
                 "ALTER TABLE message_versions ADD COLUMN is_edit_artifact INTEGER NOT NULL DEFAULT 0"
             )
-        thr_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(threads)").fetchall()}
-        if thr_cols:
-            if "coverage_state" not in thr_cols:
-                self._conn.execute(
-                    "ALTER TABLE threads ADD COLUMN coverage_state TEXT NOT NULL DEFAULT 'never_opened'"
-                )
-            if "reply_count_observed_at" not in thr_cols:
-                self._conn.execute("ALTER TABLE threads ADD COLUMN reply_count_observed_at TEXT")
-            if "reply_count_last_seen" not in thr_cols:
-                self._conn.execute("ALTER TABLE threads ADD COLUMN reply_count_last_seen TEXT")
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS thread_observations (
@@ -546,7 +536,54 @@ class SqliteRepository:
             ) STRICT
             """
         )
+        thr_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(threads)").fetchall()}
+        if thr_cols:
+            if "coverage_state" not in thr_cols:
+                self._conn.execute(
+                    "ALTER TABLE threads ADD COLUMN coverage_state TEXT NOT NULL DEFAULT 'never_opened'"
+                )
+            if "reply_count_observed_at" not in thr_cols:
+                self._conn.execute("ALTER TABLE threads ADD COLUMN reply_count_observed_at TEXT")
+            if "reply_count_last_seen" not in thr_cols:
+                self._conn.execute("ALTER TABLE threads ADD COLUMN reply_count_last_seen TEXT")
+                # Seed watermark so a delayed pre-upgrade count cannot win
+                # against already-known newer observed_at / observation history.
+                self._conn.execute(
+                    """
+                    UPDATE threads SET reply_count_last_seen = COALESCE(
+                      reply_count_observed_at,
+                      (
+                        SELECT MAX(o.observed_at) FROM thread_observations o
+                        WHERE o.channel_id=threads.channel_id
+                          AND o.thread_ts=threads.thread_ts
+                      )
+                    )
+                    """
+                )
+            elif self.get_meta("reply_count_last_seen_backfill_v6") != "1":
+                # Column already present (prior upgrade without seed): fill NULLs.
+                self._conn.execute(
+                    """
+                    UPDATE threads SET reply_count_last_seen = COALESCE(
+                      reply_count_observed_at,
+                      (
+                        SELECT MAX(o.observed_at) FROM thread_observations o
+                        WHERE o.channel_id=threads.channel_id
+                          AND o.thread_ts=threads.thread_ts
+                      )
+                    )
+                    WHERE reply_count_last_seen IS NULL
+                    """
+                )
+            self._conn.execute(
+                """
+                INSERT INTO meta(key, value)
+                VALUES ('reply_count_last_seen_backfill_v6', '1')
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """
+            )
         self._migrate_edit_artifacts()
+        self._purge_already_marked_edit_artifact_search_docs()
         self._backfill_thread_coverage()
 
     def _migrate_edit_artifacts(self) -> None:
@@ -646,7 +683,13 @@ class SqliteRepository:
         self._purge_search_docs_after_edit_artifact(channel_id, ts)
 
     def _purge_search_docs_after_edit_artifact(self, channel_id: str, ts: str) -> None:
-        """Drop retrieval docs that could still surface a newly marked phantom."""
+        """Drop retrieval docs that could still surface a newly marked phantom.
+
+        Narrow scope: message doc for this ts, thread doc rooted at this ts,
+        and window docs whose [start_ts, end_ts] span this ts. Unrelated
+        thread/window docs in the channel are left intact; windows are marked
+        dirty so the daemon rebuilds them without the artifact.
+        """
         row = self._conn.execute(
             "SELECT rowid FROM messages WHERE channel_id=? AND ts=?",
             (channel_id, ts),
@@ -658,10 +701,16 @@ class SqliteRepository:
                 SELECT doc_id FROM search_docs
                 WHERE channel_id=? AND (
                   (kind='message' AND (anchor_ts=? OR message_rowid=?))
-                  OR kind IN ('window', 'thread')
+                  OR (kind='thread' AND anchor_ts=?)
+                  OR (
+                    kind='window'
+                    AND start_ts IS NOT NULL AND end_ts IS NOT NULL
+                    AND CAST(start_ts AS REAL) <= CAST(? AS REAL)
+                    AND CAST(end_ts AS REAL) >= CAST(? AS REAL)
+                  )
                 )
                 """,
-                (channel_id, ts, message_rowid),
+                (channel_id, ts, message_rowid, ts, ts, ts),
             ).fetchall()
         else:
             docs = self._conn.execute(
@@ -669,24 +718,75 @@ class SqliteRepository:
                 SELECT doc_id FROM search_docs
                 WHERE channel_id=? AND (
                   (kind='message' AND anchor_ts=?)
-                  OR kind IN ('window', 'thread')
+                  OR (kind='thread' AND anchor_ts=?)
+                  OR (
+                    kind='window'
+                    AND start_ts IS NOT NULL AND end_ts IS NOT NULL
+                    AND CAST(start_ts AS REAL) <= CAST(? AS REAL)
+                    AND CAST(end_ts AS REAL) >= CAST(? AS REAL)
+                  )
                 )
                 """,
-                (channel_id, ts),
+                (channel_id, ts, ts, ts, ts),
             ).fetchall()
-        ids = [int(d["doc_id"]) for d in docs]
-        if ids:
-            placeholders = ",".join("?" for _ in ids)
-            with contextlib.suppress(Exception):
-                self._conn.execute(f"DELETE FROM docs_vec WHERE doc_id IN ({placeholders})", ids)
-            with contextlib.suppress(Exception):
-                self._conn.execute(
-                    f"DELETE FROM doc_embeddings WHERE doc_id IN ({placeholders})",
-                    ids,
-                )
-            self._conn.execute(f"DELETE FROM search_docs WHERE doc_id IN ({placeholders})", ids)
+        self._delete_search_doc_ids([int(d["doc_id"]) for d in docs])
         with contextlib.suppress(Exception):
             self.mark_windows_dirty(channel_id)
+
+    def _delete_search_doc_ids(self, ids: list[int]) -> None:
+        if not ids:
+            return
+        placeholders = ",".join("?" for _ in ids)
+        with contextlib.suppress(Exception):
+            self._conn.execute(f"DELETE FROM docs_vec WHERE doc_id IN ({placeholders})", ids)
+        with contextlib.suppress(Exception):
+            self._conn.execute(
+                f"DELETE FROM doc_embeddings WHERE doc_id IN ({placeholders})",
+                ids,
+            )
+        self._conn.execute(f"DELETE FROM search_docs WHERE doc_id IN ({placeholders})", ids)
+
+    def _purge_already_marked_edit_artifact_search_docs(self) -> None:
+        """One-shot: purge message search docs for artifacts marked before purge existed."""
+        if self.get_meta("edit_artifact_search_docs_purged_v6") == "1":
+            return
+        # Table may be absent on very old schemas mid-migrate.
+        has_docs = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_docs'"
+        ).fetchone()
+        if has_docs:
+            rows = self._conn.execute(
+                """
+                SELECT channel_id, ts, rowid AS m_rowid
+                FROM messages
+                WHERE COALESCE(is_edit_artifact, 0)=1
+                """
+            ).fetchall()
+            dirty_channels: set[str] = set()
+            for row in rows:
+                channel_id = str(row["channel_id"])
+                ts = str(row["ts"])
+                m_rowid = int(row["m_rowid"])
+                docs = self._conn.execute(
+                    """
+                    SELECT doc_id FROM search_docs
+                    WHERE channel_id=? AND kind='message'
+                      AND (anchor_ts=? OR message_rowid=?)
+                    """,
+                    (channel_id, ts, m_rowid),
+                ).fetchall()
+                self._delete_search_doc_ids([int(d["doc_id"]) for d in docs])
+                dirty_channels.add(channel_id)
+            for channel_id in sorted(dirty_channels):
+                with contextlib.suppress(Exception):
+                    self.mark_windows_dirty(channel_id)
+        self._conn.execute(
+            """
+            INSERT INTO meta(key, value)
+            VALUES ('edit_artifact_search_docs_purged_v6', '1')
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """
+        )
 
     def _refresh_thread_coverage(self, channel_id: str, thread_ts: str) -> None:
         """Recompute replies_captured + coverage_state after projection."""
@@ -3272,12 +3372,16 @@ class SqliteRepository:
         thread_ts: str | None = None,
         commit: bool = True,
     ) -> None:
-        """Refresh thread observation watermarks using a real sighting timestamp.
+        """Stamp thread observations using a real sighting timestamp.
 
-        Used when a synced ``message_version`` lacked times (epoch sentinel) but a
-        sighting for the same identity carries a usable ``last_seen``.
+        Only call when a ``message_version`` actually carries ``reply_count`` /
+        ``latest_reply`` but used the epoch sentinel for ``seen_at``. Never
+        invent observations by substituting the thread's current count from a
+        bare sighting.
         """
         if not seen_at or seen_at == _EPOCH_SEEN_AT:
+            return
+        if reply_count is None and latest_reply is None:
             return
         root = thread_ts
         if root is None:
@@ -3297,31 +3401,12 @@ class SqliteRepository:
                     (channel_id, ts),
                 ).fetchone()
                 root = str(msg["thread_ts"]) if msg and msg["thread_ts"] else ts
-        thr = self._conn.execute(
-            """
-            SELECT reply_count_reported, last_reply_ts FROM threads
-            WHERE channel_id=? AND thread_ts=?
-            """,
-            (channel_id, root),
-        ).fetchone()
-        use_count = reply_count
-        use_latest = latest_reply
-        if use_count is None and thr is not None:
-            use_count = (
-                int(thr["reply_count_reported"])
-                if thr["reply_count_reported"] is not None
-                else None
-            )
-        if use_latest is None and thr is not None:
-            use_latest = thr["last_reply_ts"]
-        if use_count is None and use_latest is None and thr is None:
-            return
         self._upsert_thread_reply_observation(
             channel_id=channel_id,
             thread_ts=root,
             seen_at=seen_at,
-            reply_count=use_count,
-            latest_reply=use_latest,
+            reply_count=reply_count,
+            latest_reply=latest_reply,
             reply_users=reply_users,
             source=source,
             hlc=hlc,
@@ -5995,12 +6080,16 @@ class SqliteRepository:
                        )"""
                 )
                 older_params.extend([since_b.epoch, until_b.epoch])
+                # Observation activity only via Slack-ts latest_reply in window.
+                # Do not CAST ISO observed_at to REAL (yields year, not epoch).
                 activity_parts.append(
                     """EXISTS (
                          SELECT 1 FROM thread_observations o
                          WHERE o.channel_id=t.channel_id AND o.thread_ts=t.thread_ts
-                           AND CAST(COALESCE(o.latest_reply, o.observed_at) AS REAL) >= ?
-                           AND CAST(COALESCE(o.latest_reply, '0') AS REAL) < ?
+                           AND o.latest_reply IS NOT NULL AND o.latest_reply != ''
+                           AND o.latest_reply GLOB '[0-9]*'
+                           AND CAST(o.latest_reply AS REAL) >= ?
+                           AND CAST(o.latest_reply AS REAL) < ?
                        )"""
                 )
                 older_params.extend([since_b.epoch, until_b.epoch])
@@ -6026,7 +6115,9 @@ class SqliteRepository:
                     """EXISTS (
                          SELECT 1 FROM thread_observations o
                          WHERE o.channel_id=t.channel_id AND o.thread_ts=t.thread_ts
-                           AND CAST(COALESCE(o.latest_reply, o.observed_at) AS REAL) >= ?
+                           AND o.latest_reply IS NOT NULL AND o.latest_reply != ''
+                           AND o.latest_reply GLOB '[0-9]*'
+                           AND CAST(o.latest_reply AS REAL) >= ?
                        )"""
                 )
                 older_params.append(since_b.epoch)

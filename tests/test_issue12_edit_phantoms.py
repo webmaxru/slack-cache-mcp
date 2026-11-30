@@ -303,3 +303,152 @@ def test_historical_edited_ts_marks_and_sticky(tmp_path: Path) -> None:
     repo2 = SqliteRepository(db)
     assert repo2.get_message(channel="C09J9G50PSQ", ts=first_edit) is None
     repo2.close()
+
+
+def test_mark_edit_artifact_purges_only_narrow_search_docs(tmp_path: Path) -> None:
+    """Marking a phantom must not delete unrelated thread docs in the channel."""
+    db = tmp_path / "purge-narrow.db"
+    repo = SqliteRepository(db)
+    _seed_workspace(repo)
+    real = _obs(
+        "C09J9G50PSQ",
+        "1793958267.613009",
+        text="original",
+        edited_ts="1793958382.000000",
+    )
+    phantom = _obs("C09J9G50PSQ", "1793958382.000000", text="", user="U1")
+    phantom.raw = {"ts": "1793958382.000000", "user": "U1"}
+    phantom.content_sha256 = content_sha256(phantom.raw)
+    other_root = _obs("C09J9G50PSQ", "1794000000.000001", text="other root")
+    for obs in (real, phantom, other_root):
+        repo.ingest_observation(
+            obs,
+            device_id="dev1",
+            snapshot_id="snap1",
+            state_sha256="s1",
+            seen_at="2026-11-01T00:00:00Z",
+            hlc="2-0-dev1",
+        )
+    # Seed search docs: phantom message, unrelated thread, spanning window.
+    repo.upsert_search_doc(
+        kind="message",
+        workspace_key="E0AAXJ1125B",
+        channel_id="C09J9G50PSQ",
+        anchor_ts="1793958382.000000",
+        start_ts="1793958382.000000",
+        end_ts="1793958382.000000",
+        text="phantom",
+    )
+    repo.upsert_search_doc(
+        kind="thread",
+        workspace_key="E0AAXJ1125B",
+        channel_id="C09J9G50PSQ",
+        anchor_ts="1794000000.000001",
+        start_ts="1794000000.000001",
+        end_ts="1794000000.000001",
+        text="other thread",
+    )
+    repo.upsert_search_doc(
+        kind="thread",
+        workspace_key="E0AAXJ1125B",
+        channel_id="C09J9G50PSQ",
+        anchor_ts="1793958382.000000",
+        start_ts="1793958382.000000",
+        end_ts="1793958382.000000",
+        text="phantom thread",
+    )
+    repo.upsert_search_doc(
+        kind="window",
+        workspace_key="E0AAXJ1125B",
+        channel_id="C09J9G50PSQ",
+        anchor_ts="1793958267.613009",
+        start_ts="1793958267.613009",
+        end_ts="1793958382.000000",
+        text="window spanning phantom",
+    )
+    repo.upsert_search_doc(
+        kind="window",
+        workspace_key="E0AAXJ1125B",
+        channel_id="C09J9G50PSQ",
+        anchor_ts="1794000000.000001",
+        start_ts="1794000000.000001",
+        end_ts="1794000100.000001",
+        text="unrelated window",
+    )
+    repo._mark_edit_artifact("C09J9G50PSQ", "1793958382.000000")  # noqa: SLF001
+    rows = repo._conn.execute(  # noqa: SLF001
+        "SELECT kind, anchor_ts, start_ts, end_ts, text FROM search_docs WHERE channel_id=?",
+        ("C09J9G50PSQ",),
+    ).fetchall()
+    texts = {r["text"] for r in rows}
+    keys = {(r["kind"], r["anchor_ts"]) for r in rows}
+    assert "phantom" not in texts
+    assert "phantom thread" not in texts
+    assert "window spanning phantom" not in texts
+    assert ("message", "1793958382.000000") not in keys
+    assert ("thread", "1793958382.000000") not in keys
+    assert ("thread", "1794000000.000001") in keys
+    assert "unrelated window" in texts
+    assert "other thread" in texts
+    repo.close()
+
+
+def test_oneshot_purge_already_marked_edit_artifact_docs(tmp_path: Path) -> None:
+    """Reopen after prior mark must purge only that message's docs (meta-gated)."""
+    db = tmp_path / "purge-oneshot.db"
+    repo = SqliteRepository(db)
+    _seed_workspace(repo)
+    real = _obs(
+        "C09J9G50PSQ",
+        "1793958267.613009",
+        text="original",
+        edited_ts="1793958382.000000",
+    )
+    phantom = _obs("C09J9G50PSQ", "1793958382.000000", text="", user="U1")
+    phantom.raw = {"ts": "1793958382.000000", "user": "U1"}
+    phantom.content_sha256 = content_sha256(phantom.raw)
+    for obs in (real, phantom):
+        repo.ingest_observation(
+            obs,
+            device_id="dev1",
+            snapshot_id="snap1",
+            state_sha256="s1",
+            seen_at="2026-11-01T00:00:00Z",
+            hlc="2-0-dev1",
+        )
+    # Simulate an older upgrade that marked the artifact but left stale docs,
+    # and clear the one-shot gate so reopen re-runs the purge.
+    repo._conn.execute(  # noqa: SLF001
+        "DELETE FROM meta WHERE key='edit_artifact_search_docs_purged_v6'"
+    )
+    other = repo.upsert_search_doc(
+        kind="thread",
+        workspace_key="E0AAXJ1125B",
+        channel_id="C09J9G50PSQ",
+        anchor_ts="1793958267.613009",
+        start_ts="1793958267.613009",
+        end_ts="1793958267.613009",
+        text="keep me",
+    )
+    assert other is not None
+    repo.upsert_search_doc(
+        kind="message",
+        workspace_key="E0AAXJ1125B",
+        channel_id="C09J9G50PSQ",
+        anchor_ts="1793958382.000000",
+        start_ts="1793958382.000000",
+        end_ts="1793958382.000000",
+        text="stale phantom doc",
+    )
+    repo._conn.commit()  # noqa: SLF001
+    repo.close()
+    repo2 = SqliteRepository(db)
+    assert repo2.get_meta("edit_artifact_search_docs_purged_v6") == "1"
+    rows = repo2._conn.execute(  # noqa: SLF001
+        "SELECT kind, anchor_ts, text FROM search_docs WHERE channel_id=?",
+        ("C09J9G50PSQ",),
+    ).fetchall()
+    texts = {(r["kind"], r["anchor_ts"]): r["text"] for r in rows}
+    assert ("message", "1793958382.000000") not in texts
+    assert texts.get(("thread", "1793958267.613009")) == "keep me"
+    repo2.close()

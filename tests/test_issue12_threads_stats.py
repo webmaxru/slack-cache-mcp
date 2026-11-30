@@ -620,6 +620,148 @@ def test_sync_undated_version_uses_sighting_for_thread_observation(
     repo.close()
 
 
+def test_sighting_alone_does_not_fabricate_reply_count_observation(
+    tmp_path: Path,
+) -> None:
+    """Reply sightings must not invent thread_observations / advance watermarks."""
+    from slack_cache_mcp.sync.apply import apply_change_rows
+
+    repo = SqliteRepository(tmp_path / "sight-no-fab.db")
+    _setup(repo)
+    root_ts = "1792263023.697519"
+    reply_ts = "1792263100.000001"
+    root_sha = "sha-root-count5"
+    reply_sha = "sha-reply-only"
+    # Dated root version with count=5 at t1.
+    apply_change_rows(
+        repo,
+        [
+            {
+                "hlc": "2-0-dev1",
+                "device_id": "dev1",
+                "entity": "message_version",
+                "entity_key": f"C09J9G50PSQ|{root_ts}|{root_sha}",
+                "op": "upsert",
+                "payload_json": {
+                    "channel_id": "C09J9G50PSQ",
+                    "ts": root_ts,
+                    "workspace_key": "E0AAXJ1125B",
+                    "content_sha256": root_sha,
+                    "source_rank": 100,
+                    "user_id": "U1",
+                    "text": "root",
+                    "search_text": "root",
+                    "raw": {"ts": root_ts, "text": "root", "user": "U1", "reply_count": 5},
+                    "source": "sync",
+                    "reply_count": 5,
+                    "latest_reply": reply_ts,
+                    "first_seen": "2026-11-06T12:00:00Z",
+                    "last_seen": "2026-11-06T12:00:00Z",
+                },
+            }
+        ],
+    )
+    thr = repo.get_thread("C09J9G50PSQ", root_ts)
+    assert thr["reply_count_reported"] == 5
+    assert thr["reply_count_last_seen"] == "2026-11-06T12:00:00Z"
+    obs_before = list(thr["observations"])
+
+    # Reply sighting at t3 must not invent a count=5 observation or move watermark.
+    apply_change_rows(
+        repo,
+        [
+            {
+                "hlc": "3-0-dev1",
+                "device_id": "dev1",
+                "entity": "sighting",
+                "entity_key": f"C09J9G50PSQ|{reply_ts}|{reply_sha}|dev1|sync",
+                "op": "upsert",
+                "payload_json": {
+                    "channel_id": "C09J9G50PSQ",
+                    "ts": reply_ts,
+                    "content_sha256": reply_sha,
+                    "device_id": "dev1",
+                    "source": "sync",
+                    "first_seen": "2026-11-08T12:00:00Z",
+                    "last_seen": "2026-11-08T12:00:00Z",
+                    "snapshot_id": "snap1",
+                    "state_sha256": "s",
+                },
+            }
+        ],
+    )
+    thr2 = repo.get_thread("C09J9G50PSQ", root_ts)
+    assert thr2["reply_count_reported"] == 5
+    assert thr2["reply_count_last_seen"] == "2026-11-06T12:00:00Z"
+    assert thr2["observations"] == obs_before
+
+    # Delayed older observation with count=7 at t2 must still apply (watermark not advanced).
+    apply_change_rows(
+        repo,
+        [
+            {
+                "hlc": "4-0-dev1",
+                "device_id": "dev1",
+                "entity": "message_version",
+                "entity_key": f"C09J9G50PSQ|{root_ts}|sha-root-count7",
+                "op": "upsert",
+                "payload_json": {
+                    "channel_id": "C09J9G50PSQ",
+                    "ts": root_ts,
+                    "workspace_key": "E0AAXJ1125B",
+                    "content_sha256": "sha-root-count7",
+                    "source_rank": 100,
+                    "user_id": "U1",
+                    "text": "root",
+                    "search_text": "root",
+                    "raw": {"ts": root_ts, "text": "root", "user": "U1", "reply_count": 7},
+                    "source": "sync",
+                    "reply_count": 7,
+                    "latest_reply": reply_ts,
+                    "first_seen": "2026-11-07T12:00:00Z",
+                    "last_seen": "2026-11-07T12:00:00Z",
+                },
+            }
+        ],
+    )
+    thr3 = repo.get_thread("C09J9G50PSQ", root_ts)
+    assert thr3["reply_count_reported"] == 7
+    assert thr3["reply_count_last_seen"] == "2026-11-07T12:00:00Z"
+    repo.close()
+
+
+def test_reply_count_last_seen_backfill_on_upgrade(tmp_path: Path) -> None:
+    """Existing threads get reply_count_last_seen seeded from observed_at / history."""
+    db = tmp_path / "wm-backfill.db"
+    repo = SqliteRepository(db)
+    _setup(repo)
+    root_ts = "1792263023.697519"
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO threads(
+          channel_id, thread_ts, reply_count_reported, replies_captured,
+          subscribed, last_reply_ts, updated_hlc, coverage_state,
+          reply_count_observed_at, reply_count_last_seen
+        ) VALUES (?, ?, 3, 0, NULL, NULL, '1-0-dev1', 'never_opened', ?, NULL)
+        """,
+        ("C09J9G50PSQ", root_ts, "2026-11-05T12:00:00Z"),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "DELETE FROM meta WHERE key='reply_count_last_seen_backfill_v6'"
+    )
+    repo._conn.commit()  # noqa: SLF001
+    repo.close()
+    repo2 = SqliteRepository(db)
+    row = repo2._conn.execute(  # noqa: SLF001
+        "SELECT reply_count_last_seen FROM threads WHERE channel_id=? AND thread_ts=?",
+        ("C09J9G50PSQ", root_ts),
+    ).fetchone()
+    assert row is not None
+    assert row["reply_count_last_seen"] == "2026-11-05T12:00:00Z"
+    assert repo2.get_meta("reply_count_last_seen_backfill_v6") == "1"
+    repo2.close()
+
+
 def test_export_excludes_edit_artifacts(tmp_path: Path) -> None:
     repo = SqliteRepository(tmp_path / "export.db")
     _setup(repo)
