@@ -36,7 +36,8 @@ class ResolvedBound:
         return f"{whole}.{frac:06d}"
 
 
-def _resolve_tz(tz: str | tzinfo | None) -> tzinfo:
+def resolve_tz(tz: str | tzinfo | None) -> tzinfo:
+    """Resolve an IANA name, offset (``+01:00``), or ``UTC``/``Z`` to a tzinfo."""
     if tz is None:
         return UTC
     if isinstance(tz, tzinfo):
@@ -111,7 +112,7 @@ def parse_time_param(
         pass
 
     explicit_tz = str(tz).strip() if isinstance(tz, str) and tz.strip() else None
-    default_tz = _resolve_tz(tz)
+    default_tz = resolve_tz(tz)
 
     # YYYY-MM (month bound)
     m = re.fullmatch(r"(\d{4})-(\d{2})", raw)

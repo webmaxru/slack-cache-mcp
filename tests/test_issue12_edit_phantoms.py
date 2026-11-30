@@ -248,3 +248,58 @@ def test_reply_edit_phantom_not_top_level(tmp_path: Path) -> None:
     assert "1795769955.000000" not in top_ts
     assert "1795715125.355459" in top_ts
     repo2.close()
+
+
+def test_historical_edited_ts_marks_and_sticky(tmp_path: Path) -> None:
+    """Phantom from an earlier edit stays excluded after a second edit (Copilot P1)."""
+    db = tmp_path / "hist.db"
+    repo = SqliteRepository(db)
+    _seed_workspace(repo)
+    first_edit = "1791986236.000000"
+    second_edit = "1791996264.000000"
+    real = _obs(
+        "C09J9G50PSQ",
+        "1791986214.896279",
+        text="v1",
+        edited_ts=first_edit,
+    )
+    phantom = _obs("C09J9G50PSQ", first_edit, text="", user="U1")
+    phantom.raw = {"ts": first_edit, "user": "U1"}
+    phantom.content_sha256 = content_sha256(phantom.raw)
+    for obs in (real, phantom):
+        repo.ingest_observation(
+            obs,
+            device_id="dev1",
+            snapshot_id="snap1",
+            state_sha256="s1",
+            seen_at="2026-11-01T00:00:00Z",
+            hlc="2-0-dev1",
+        )
+    # Second edit moves current edited_ts away from the phantom ts
+    real2 = _obs(
+        "C09J9G50PSQ",
+        "1791986214.896279",
+        text="v2",
+        edited_ts=second_edit,
+    )
+    repo.ingest_observation(
+        real2,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at="2026-11-02T00:00:00Z",
+        hlc="3-0-dev1",
+    )
+    # Reproject phantom — must stay excluded (sticky)
+    repo.reproject_message("C09J9G50PSQ", first_edit)
+    assert repo.get_message(channel="C09J9G50PSQ", ts=first_edit) is None
+    flag = repo._conn.execute(  # noqa: SLF001
+        "SELECT is_edit_artifact FROM messages WHERE channel_id=? AND ts=?",
+        ("C09J9G50PSQ", first_edit),
+    ).fetchone()
+    assert flag is not None and int(flag["is_edit_artifact"]) == 1
+    # Fresh open re-runs migration against historical version edited_ts
+    repo.close()
+    repo2 = SqliteRepository(db)
+    assert repo2.get_message(channel="C09J9G50PSQ", ts=first_edit) is None
+    repo2.close()

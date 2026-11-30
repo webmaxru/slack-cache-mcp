@@ -6,6 +6,7 @@ from pathlib import Path
 
 from slack_cache_mcp.domain.models import Channel, MessageObservation, Workspace
 from slack_cache_mcp.ingest.hashing import content_sha256, normalize_ts
+from slack_cache_mcp.search.query import parse_during_bounds
 from slack_cache_mcp.store.sqlite.repo import SqliteRepository
 from slack_cache_mcp.timeparse import parse_time_param
 
@@ -115,6 +116,14 @@ def test_read_channel_parses_iso_since(tmp_path: Path) -> None:
     )
     assert {m["ts"] for m in page2["messages"]} == ts_set
     repo.close()
+
+
+def test_during_year_accepts_offset_tz() -> None:
+    """during:YYYY with tz=+01:00 must not raise ZoneInfoNotFoundError (Copilot P2)."""
+    start, end = parse_during_bounds("2026", tz="+01:00")
+    assert end > start
+    # 2026-01-01T00:00:00+01:00 == 2025-12-31T23:00:00Z
+    assert abs(start - 1767222000.0) < 1.0
 
 
 def test_read_channel_rejects_bad_time(tmp_path: Path) -> None:

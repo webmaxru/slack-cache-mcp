@@ -557,8 +557,10 @@ class SqliteRepository:
     def _migrate_edit_artifacts(self) -> None:
         """Mark phantom edit-stamp rows as is_edit_artifact=1 (idempotent).
 
-        Strict match (issue #12 P0-1): same channel, ts==other.edited_ts, same user,
-        empty text, no files/blocks in raw, subtype null.
+        Strict match (issue #12 P0-1): same channel; ``ts`` equals a peer's current
+        *or historical* ``edited_ts`` (any ``message_versions`` row); same user
+        (peer message author *or* ``edited.user`` on that version); empty text;
+        no files/blocks; subtype null.
         """
         candidates = self._conn.execute(
             """
@@ -569,15 +571,33 @@ class SqliteRepository:
               AND (m.subtype IS NULL OR m.subtype='')
               AND (m.text IS NULL OR m.text='')
               AND COALESCE(m.has_files, 0)=0
-              AND EXISTS (
-                SELECT 1 FROM messages o
-                WHERE o.channel_id=m.channel_id
-                  AND o.edited_ts=m.ts
-                  AND (
-                    (o.user_id IS NULL AND m.user_id IS NULL)
-                    OR o.user_id=m.user_id
-                  )
-                  AND COALESCE(o.is_edit_artifact, 0)=0
+              AND (
+                EXISTS (
+                  SELECT 1 FROM messages o
+                  WHERE o.channel_id=m.channel_id
+                    AND o.edited_ts=m.ts
+                    AND o.ts!=m.ts
+                    AND (
+                      (o.user_id IS NULL AND m.user_id IS NULL)
+                      OR o.user_id=m.user_id
+                    )
+                    AND COALESCE(o.is_edit_artifact, 0)=0
+                )
+                OR EXISTS (
+                  SELECT 1 FROM message_versions v
+                  WHERE v.channel_id=m.channel_id
+                    AND v.edited_ts=m.ts
+                    AND v.ts!=m.ts
+                    AND COALESCE(v.is_edit_artifact, 0)=0
+                    AND (
+                      (v.user_id IS NULL AND m.user_id IS NULL)
+                      OR v.user_id=m.user_id
+                      OR (
+                        m.user_id IS NOT NULL
+                        AND json_extract(v.raw_json, '$.edited.user')=m.user_id
+                      )
+                    )
+                )
               )
             """
         ).fetchall()
@@ -593,17 +613,7 @@ class SqliteRepository:
             ).fetchall()
             if any(_raw_has_blocks_or_files(v["raw_json"]) for v in vers):
                 continue
-            self._conn.execute(
-                "UPDATE messages SET is_edit_artifact=1 WHERE channel_id=? AND ts=?",
-                (row["channel_id"], row["ts"]),
-            )
-            self._conn.execute(
-                """
-                UPDATE message_versions SET is_edit_artifact=1
-                WHERE channel_id=? AND ts=?
-                """,
-                (row["channel_id"], row["ts"]),
-            )
+            self._mark_edit_artifact(row["channel_id"], row["ts"])
             marked += 1
         # Always refresh meta so re-runs stay idempotent and report cumulative total.
         total = self._conn.execute(
@@ -624,6 +634,83 @@ class SqliteRepository:
             """,
             (str(marked),),
         )
+
+    def _mark_edit_artifact(self, channel_id: str, ts: str) -> None:
+        """Sticky soft-exclude: mark message + all versions as edit artifacts."""
+        self._conn.execute(
+            "UPDATE messages SET is_edit_artifact=1 WHERE channel_id=? AND ts=?",
+            (channel_id, ts),
+        )
+        self._conn.execute(
+            """
+            UPDATE message_versions SET is_edit_artifact=1
+            WHERE channel_id=? AND ts=?
+            """,
+            (channel_id, ts),
+        )
+
+    def _refresh_thread_coverage(self, channel_id: str, thread_ts: str) -> None:
+        """Recompute replies_captured + coverage_state after projection."""
+        row = self._conn.execute(
+            """
+            SELECT reply_count_reported FROM threads
+            WHERE channel_id=? AND thread_ts=?
+            """,
+            (channel_id, thread_ts),
+        ).fetchone()
+        if not row:
+            return
+        captured = int(
+            self._conn.execute(
+                """
+                SELECT COUNT(*) AS c FROM messages
+                WHERE channel_id=? AND thread_ts=? AND ts!=?
+                  AND COALESCE(is_edit_artifact, 0)=0
+                """,
+                (channel_id, thread_ts, thread_ts),
+            ).fetchone()["c"]
+        )
+        reported = row["reply_count_reported"]
+        coverage = _compute_coverage_state(reported, captured)
+        self._conn.execute(
+            """
+            UPDATE threads
+            SET replies_captured=?, coverage_state=?
+            WHERE channel_id=? AND thread_ts=?
+            """,
+            (captured, coverage, channel_id, thread_ts),
+        )
+
+    def _peer_edited_ts_matches(
+        self, channel_id: str, ts: str, user_id: str | None
+    ) -> bool:
+        """True when a peer message/version has this ``ts`` as (historical) edited_ts."""
+        peer = self._conn.execute(
+            """
+            SELECT 1 FROM messages
+            WHERE channel_id=? AND edited_ts=? AND ts!=?
+              AND COALESCE(is_edit_artifact,0)=0
+              AND ((user_id IS NULL AND ? IS NULL) OR user_id=?)
+            LIMIT 1
+            """,
+            (channel_id, ts, ts, user_id, user_id),
+        ).fetchone()
+        if peer:
+            return True
+        peer_v = self._conn.execute(
+            """
+            SELECT 1 FROM message_versions
+            WHERE channel_id=? AND edited_ts=? AND ts!=?
+              AND COALESCE(is_edit_artifact,0)=0
+              AND (
+                (user_id IS NULL AND ? IS NULL) OR user_id=?
+                OR (? IS NOT NULL AND json_extract(raw_json, '$.edited.user')=?)
+              )
+            LIMIT 1
+            """,
+            (channel_id, ts, ts, user_id, user_id, user_id, user_id),
+        ).fetchone()
+        return peer_v is not None
 
     def directory_clock_epoch(self) -> int:
         raw = self.get_meta(_DIRECTORY_CLOCK_EPOCH_META)
@@ -3115,36 +3202,25 @@ class SqliteRepository:
                 observed_at = prev["reply_count_observed_at"] or seen_at
             elif not prev and obs.reply_count is None:
                 observed_at = None
-            # Live captured count for coverage (exclude edit artifacts)
-            captured = self._conn.execute(
-                """
-                SELECT COUNT(*) AS c FROM messages
-                WHERE channel_id=? AND thread_ts=? AND ts!=?
-                  AND COALESCE(is_edit_artifact, 0)=0
-                """,
-                (obs.channel_id, root, root),
-            ).fetchone()["c"]
-            coverage = _compute_coverage_state(new_reported or obs.reply_count, int(captured))
+            # Placeholder coverage; refreshed after reproject so the current reply counts.
             self._conn.execute(
                 """
                 INSERT INTO threads(
                   channel_id, thread_ts, reply_count_reported, replies_captured,
                   subscribed, last_reply_ts, updated_hlc, coverage_state,
                   reply_count_observed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, 0, ?, ?, ?, 'never_opened', ?)
                 ON CONFLICT(channel_id, thread_ts) DO UPDATE SET
                   reply_count_reported=MAX(
                     COALESCE(threads.reply_count_reported, 0),
                     COALESCE(excluded.reply_count_reported, 0)
                   ),
-                  replies_captured=excluded.replies_captured,
                   subscribed=COALESCE(excluded.subscribed, threads.subscribed),
                   last_reply_ts=MAX(
                     COALESCE(threads.last_reply_ts, ''),
                     COALESCE(excluded.last_reply_ts, '')
                   ),
                   updated_hlc=excluded.updated_hlc,
-                  coverage_state=excluded.coverage_state,
                   reply_count_observed_at=CASE
                     WHEN COALESCE(excluded.reply_count_reported, 0) >
                          COALESCE(threads.reply_count_reported, 0)
@@ -3156,12 +3232,12 @@ class SqliteRepository:
                     obs.channel_id,
                     root,
                     obs.reply_count,
-                    int(captured),
                     1 if bool(obs.raw.get("_subscribed") or obs.raw.get("subscribed")) else None,
                     obs.latest_reply or obs.ts,
                     hlc,
-                    coverage,
-                    seen_at if (obs.reply_count is not None and int(obs.reply_count) > prev_reported) else observed_at,
+                    seen_at
+                    if (obs.reply_count is not None and int(obs.reply_count) > prev_reported)
+                    else observed_at,
                 ),
             )
             if obs.reply_count is not None or obs.latest_reply is not None:
@@ -3191,6 +3267,9 @@ class SqliteRepository:
         reproject_meta: dict[str, Any] | None = None
         if reproject:
             reproject_meta = self.reproject_message(obs.channel_id, obs.ts, commit=False)
+            # Refresh coverage after projection so the just-ingested reply is counted.
+            if obs.thread_ts or (obs.reply_count and obs.reply_count > 0):
+                self._refresh_thread_coverage(obs.channel_id, obs.thread_ts or obs.ts)
         if commit:
             self._conn.commit()
             if reproject and reproject_meta is not None:
@@ -3279,34 +3358,28 @@ class SqliteRepository:
             content_kind = content_kind_from_message(raw_obj)
         except (TypeError, KeyError, json.JSONDecodeError):
             has_files = 0
-        # Detect edit-artifact shape after projection (migration also marks these).
-        is_edit_artifact = 0
-        if (
+        # Sticky soft-exclude: once marked, stay marked even if the peer's current
+        # edited_ts moved to a later edit (historical edited_ts still matches).
+        prior_flag = self._conn.execute(
+            """
+            SELECT 1 FROM messages WHERE channel_id=? AND ts=? AND COALESCE(is_edit_artifact,0)=1
+            UNION ALL
+            SELECT 1 FROM message_versions
+            WHERE channel_id=? AND ts=? AND COALESCE(is_edit_artifact,0)=1
+            LIMIT 1
+            """,
+            (channel_id, ts, channel_id, ts),
+        ).fetchone()
+        is_edit_artifact = 1 if prior_flag else 0
+        if not is_edit_artifact and (
             (not chosen.text)
             and not chosen.subtype
             and not has_files
             and not _raw_has_blocks_or_files(json.dumps(raw_obj) if raw_obj else None)
         ):
-            peer = self._conn.execute(
-                """
-                SELECT 1 FROM messages
-                WHERE channel_id=? AND edited_ts=? AND COALESCE(is_edit_artifact,0)=0
-                  AND (
-                    (user_id IS NULL AND ? IS NULL) OR user_id=?
-                  )
-                LIMIT 1
-                """,
-                (channel_id, ts, chosen.user_id, chosen.user_id),
-            ).fetchone()
-            if peer:
+            if self._peer_edited_ts_matches(channel_id, ts, chosen.user_id):
                 is_edit_artifact = 1
-                self._conn.execute(
-                    """
-                    UPDATE message_versions SET is_edit_artifact=1
-                    WHERE channel_id=? AND ts=?
-                    """,
-                    (channel_id, ts),
-                )
+                self._mark_edit_artifact(channel_id, ts)
         # Upsert messages
         previous_thread_ts: str | None = None
         existing = self._conn.execute(
@@ -5459,12 +5532,17 @@ class SqliteRepository:
                 new_mark = f"rowid:{int(insert_bound or 0)}"
                 # Clients that stop on has_more=false must be told more rows wait.
                 post_sql = (
-                    "SELECT 1 FROM messages WHERE deleted_state='none' AND rowid > ?"
+                    f"SELECT 1 FROM messages WHERE deleted_state='none' "
+                    f"AND {_NOT_EDIT_ARTIFACT} AND rowid > ?"
                 )
                 post_params: list[Any] = [insert_bound]
                 if workspace:
+                    try:
+                        post_wk = self.resolve_workspace_key(workspace)
+                    except LookupError:
+                        post_wk = workspace
                     post_sql += " AND workspace_key=?"
-                    post_params.append(workspace)
+                    post_params.append(post_wk)
                 post_sql += " LIMIT 1"
                 if self._conn.execute(post_sql, post_params).fetchone():
                     has_more = True
@@ -5472,12 +5550,17 @@ class SqliteRepository:
             new_mark = since if use_rowid else f"rowid:{int(insert_bound or 0)}"
             if not use_rowid and insert_bound is not None:
                 post_sql = (
-                    "SELECT 1 FROM messages WHERE deleted_state='none' AND rowid > ?"
+                    f"SELECT 1 FROM messages WHERE deleted_state='none' "
+                    f"AND {_NOT_EDIT_ARTIFACT} AND rowid > ?"
                 )
                 post_params = [insert_bound]
                 if workspace:
+                    try:
+                        post_wk = self.resolve_workspace_key(workspace)
+                    except LookupError:
+                        post_wk = workspace
                     post_sql += " AND workspace_key=?"
-                    post_params.append(workspace)
+                    post_params.append(post_wk)
                 post_sql += " LIMIT 1"
                 if self._conn.execute(post_sql, post_params).fetchone():
                     has_more = True

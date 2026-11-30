@@ -179,6 +179,33 @@ def test_thread_observations_and_coverage(tmp_path: Path) -> None:
     repo.close()
 
 
+def test_coverage_updates_on_reply_ingest_without_root_resight(tmp_path: Path) -> None:
+    """Coverage must count the just-projected reply (Copilot P1)."""
+    repo = SqliteRepository(tmp_path / "cov.db")
+    _setup(repo)
+    root_ts = "1792263023.697519"
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", root_ts, "root", reply_count=1, latest_reply="1792263100.000001"),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s",
+        seen_at="2026-11-06T12:00:00Z",
+        hlc="2-0-dev1",
+    )
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", "1792263100.000001", "only reply", thread_ts=root_ts),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at="2026-11-06T13:00:00Z",
+        hlc="3-0-dev1",
+    )
+    thr = repo.get_thread("C09J9G50PSQ", root_ts)
+    assert thr["replies_captured"] == 1
+    assert thr["coverage_state"] == "complete"
+    repo.close()
+
+
 def test_workspace_resolve_case_insensitive(tmp_path: Path) -> None:
     repo = SqliteRepository(tmp_path / "t.db")
     _setup(repo)
