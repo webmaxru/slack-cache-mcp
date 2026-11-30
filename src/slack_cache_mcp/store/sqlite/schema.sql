@@ -199,6 +199,7 @@ CREATE TABLE IF NOT EXISTS threads (
   updated_hlc TEXT NOT NULL,
   coverage_state TEXT NOT NULL DEFAULT 'never_opened',
   reply_count_observed_at TEXT,
+  reply_count_last_seen TEXT,
   PRIMARY KEY (channel_id, thread_ts)
 ) STRICT;
 

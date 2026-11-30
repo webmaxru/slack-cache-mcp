@@ -11,6 +11,7 @@ from slack_cache_mcp.domain.models import Channel, MessageObservation, User, Wor
 from slack_cache_mcp.ingest.hlc import HLC
 from slack_cache_mcp.store.sqlite.repo import (
     _ASSOC_REPAIR_HLC_KEY,
+    _EPOCH_SEEN_AT,
     _REPAIR_HLC_KEY,
     SqliteRepository,
     _dump_field_hlcs,
@@ -98,7 +99,7 @@ def apply_change_row(
         elif entity == "user":
             _apply_user(repo, payload, hlc=hlc)
         elif entity == "sighting":
-            _apply_sighting(repo, payload, authenticated_device_id=device_id)
+            _apply_sighting(repo, payload, authenticated_device_id=device_id, hlc=hlc)
             ch = str(payload.get("channel_id") or "")
             ts = str(payload.get("ts") or "")
             if ch and ts:
@@ -237,6 +238,27 @@ def _apply_message_version(
         content_sha256=obs.content_sha256,
         commit=False,
     )
+    # Legacy undated versions: if ingest used the epoch sentinel, reuse any
+    # prior sighting last_seen for thread observation watermarks/history.
+    if seen_at == _EPOCH_SEEN_AT and (
+        obs.reply_count is not None or obs.latest_reply is not None or obs.thread_ts
+    ):
+        sight_seen = repo.max_sighting_last_seen(
+            obs.channel_id, obs.ts, content_sha256=obs.content_sha256
+        ) or repo.max_sighting_last_seen(obs.channel_id, obs.ts)
+        if sight_seen:
+            repo.backfill_thread_observation_from_sighting(
+                channel_id=obs.channel_id,
+                ts=obs.ts,
+                seen_at=sight_seen,
+                source=obs.source,
+                hlc=hlc,
+                reply_count=obs.reply_count,
+                latest_reply=obs.latest_reply,
+                reply_users=list(obs.reply_users or []),
+                thread_ts=obs.thread_ts,
+                commit=False,
+            )
 
 
 def _directory_clock_mode(
@@ -268,11 +290,7 @@ def _directory_clock_mode(
         if prev_repair and _hlc_dominates(prev_repair, row_hlc):
             # A newer repair already won this entity — do not regress.
             return {}, False, True
-        clocks = {
-            k: v
-            for k, v in incoming_field_hlcs.items()
-            if not k.startswith("_")
-        }
+        clocks = {k: v for k, v in incoming_field_hlcs.items() if not k.startswith("_")}
         clocks[_REPAIR_HLC_KEY] = row_hlc
         return clocks, True, False
     return incoming_field_hlcs, False, False
@@ -376,9 +394,7 @@ def _apply_channel(
     )
     # Association membership is handled below (reset vs union). Avoid upsert's
     # INSERT OR IGNORE so rejected repairs cannot sneak a workspace link back in.
-    existing_field_hlcs = _load_field_hlcs(
-        existing["field_hlcs_json"] if existing else None
-    )
+    existing_field_hlcs = _load_field_hlcs(existing["field_hlcs_json"] if existing else None)
     prev_assoc = existing_field_hlcs.get(_ASSOC_REPAIR_HLC_KEY)
     # Association resets LWW on their own marker — independent of directory force_fields.
     do_reset = bool(payload.get("workspace_keys_reset")) and not (
@@ -409,11 +425,7 @@ def _apply_channel(
         associate_workspace=False,
     )
     # Authoritative reset set from repair; ordinary facts prefer observed_workspace_key.
-    assoc_keys = [
-        wk
-        for wk in (payload.get("workspace_keys") or [])
-        if isinstance(wk, str) and wk
-    ]
+    assoc_keys = [wk for wk in (payload.get("workspace_keys") or []) if isinstance(wk, str) and wk]
     primary = payload.get("workspace_key")
     primary_wk = primary if isinstance(primary, str) and primary else None
     observed_raw = payload.get("observed_workspace_key")
@@ -448,9 +460,7 @@ def _apply_channel(
             "SELECT field_hlcs_json FROM channels WHERE channel_id=?",
             (ch.channel_id,),
         ).fetchone()
-        field_map = _load_field_hlcs(
-            existing2["field_hlcs_json"] if existing2 else None
-        )
+        field_map = _load_field_hlcs(existing2["field_hlcs_json"] if existing2 else None)
         assoc_repair_clock = field_map.get(_ASSOC_REPAIR_HLC_KEY)
         # After a newer stub-association repair, older ordinary snapshots must not
         # re-union removed links. Directory-only clock_repair must not block this.
@@ -471,9 +481,7 @@ def _apply_channel(
             # Legacy/backfill: no observed_workspace_key. Prefer workspace_keys;
             # fall back to primary. Also allow lower-epoch (fill_nulls_only) rows
             # to contribute associations as a G-set until a stub-assoc repair runs.
-            legacy_keys = assoc_keys if assoc_keys else (
-                [primary_wk] if primary_wk else []
-            )
+            legacy_keys = assoc_keys if assoc_keys else ([primary_wk] if primary_wk else [])
             for wk in legacy_keys:
                 repo._conn.execute(  # noqa: SLF001
                     """
@@ -540,11 +548,7 @@ def _apply_user(
     )
     seen_at = str(payload.get("last_seen") or payload.get("first_seen") or "1970-01-01T00:00:00Z")
     workspace_keys = payload.get("workspace_keys")
-    keys = (
-        [str(k) for k in workspace_keys]
-        if isinstance(workspace_keys, list)
-        else None
-    )
+    keys = [str(k) for k in workspace_keys] if isinstance(workspace_keys, list) else None
     field_hlcs = payload.get("field_hlcs")
     incoming_field_hlcs = (
         {str(k): str(v) for k, v in field_hlcs.items() if isinstance(k, str) and isinstance(v, str)}
@@ -581,22 +585,25 @@ def _apply_sighting(
     payload: dict[str, Any],
     *,
     authenticated_device_id: str,
+    hlc: str,
 ) -> None:
     payload_device = str(payload.get("device_id") or "")
     if payload_device != authenticated_device_id:
-        raise ValueError(
-            "sighting payload device_id does not match authenticated sender"
-        )
+        raise ValueError("sighting payload device_id does not match authenticated sender")
     first_seen = str(payload.get("first_seen") or payload.get("last_seen") or "")
     last_seen = str(payload.get("last_seen") or payload.get("first_seen") or "")
     if not last_seen:
         raise ValueError("sighting payload missing last_seen/first_seen")
+    channel_id = str(payload["channel_id"])
+    ts = str(payload["ts"])
+    content_sha256 = str(payload["content_sha256"])
+    source = str(payload.get("source") or "sync")
     repo.upsert_sighting_only(
-        channel_id=str(payload["channel_id"]),
-        ts=str(payload["ts"]),
-        content_sha256=str(payload["content_sha256"]),
+        channel_id=channel_id,
+        ts=ts,
+        content_sha256=content_sha256,
         device_id=authenticated_device_id,
-        source=str(payload.get("source") or "sync"),
+        source=source,
         seen_at=last_seen,
         first_seen=first_seen or last_seen,
         snapshot_id=str(payload.get("snapshot_id") or "sync"),
@@ -606,10 +613,38 @@ def _apply_sighting(
     )
     # Merge sighting times into the version row used by projection.
     repo.merge_version_sighting_times(
-        channel_id=str(payload["channel_id"]),
-        ts=str(payload["ts"]),
-        content_sha256=str(payload["content_sha256"]),
+        channel_id=channel_id,
+        ts=ts,
+        content_sha256=content_sha256,
         first_seen=first_seen or last_seen,
         last_seen=last_seen,
         commit=False,
     )
+    # If thread meta already exists (e.g. undated version applied earlier),
+    # refresh observation watermarks with this sighting's real timestamp.
+    if last_seen and last_seen != _EPOCH_SEEN_AT:
+        thr_hint = repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT thread_ts FROM message_versions
+            WHERE channel_id=? AND ts=?
+            ORDER BY last_seen DESC LIMIT 1
+            """,
+            (channel_id, ts),
+        ).fetchone()
+        root = str(thr_hint["thread_ts"]) if thr_hint and thr_hint["thread_ts"] else ts
+        thr = repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT 1 FROM threads WHERE channel_id=? AND thread_ts=?
+            """,
+            (channel_id, root),
+        ).fetchone()
+        if thr:
+            repo.backfill_thread_observation_from_sighting(
+                channel_id=channel_id,
+                ts=ts,
+                seen_at=last_seen,
+                source=source,
+                hlc=hlc,
+                thread_ts=root if thr_hint and thr_hint["thread_ts"] else None,
+                commit=False,
+            )

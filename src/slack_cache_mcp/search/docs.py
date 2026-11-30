@@ -82,6 +82,21 @@ class SearchDocsBuilder:
         return self._upsert_from_message_row(dict(row))
 
     def rebuild_message_docs(self) -> int:
+        # Drop stale message docs that still point at edit-artifact phantoms.
+        stale = self.repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT sd.doc_id FROM search_docs sd
+            WHERE sd.kind='message' AND EXISTS (
+              SELECT 1 FROM messages m
+              WHERE COALESCE(m.is_edit_artifact, 0)=1
+                AND (
+                  m.rowid = sd.message_rowid
+                  OR (m.channel_id = sd.channel_id AND m.ts = sd.anchor_ts)
+                )
+            )
+            """
+        ).fetchall()
+        self._delete_doc_ids([int(r["doc_id"]) for r in stale])
         rows = self.repo._conn.execute(  # noqa: SLF001
             """
             SELECT * FROM messages
@@ -320,9 +335,7 @@ class SearchDocsBuilder:
                 raise
         return out
 
-    def _plan_windows_for_channel(
-        self, channel_id: str
-    ) -> dict[str, Any]:
+    def _plan_windows_for_channel(self, channel_id: str) -> dict[str, Any]:
         """Read-only snapshot: workspace + desired buckets (no doc IDs)."""
         ch = self.repo._conn.execute(  # noqa: SLF001
             """
@@ -364,9 +377,7 @@ class SearchDocsBuilder:
         }
 
     def _bucket_payload(self, msgs: list[Any]) -> dict[str, str]:
-        text = "\n".join(
-            f"{m['user_id'] or '?'}: {m['search_text'] or m['text']}" for m in msgs
-        )
+        text = "\n".join(f"{m['user_id'] or '?'}: {m['search_text'] or m['text']}" for m in msgs)
         return {
             "anchor_ts": msgs[0]["ts"],
             "start_ts": msgs[0]["ts"],
@@ -433,9 +444,7 @@ class SearchDocsBuilder:
         if workspace_key is None:
             self._delete_doc_ids([int(r["doc_id"]) for r in current])
             return 0
-        desired_keys = {
-            (b["anchor_ts"], b["start_ts"], b["end_ts"]) for b in plan["buckets"]
-        }
+        desired_keys = {(b["anchor_ts"], b["start_ts"], b["end_ts"]) for b in plan["buckets"]}
         stale_ids = [
             int(r["doc_id"])
             for r in current
@@ -444,9 +453,7 @@ class SearchDocsBuilder:
         self._delete_doc_ids(stale_ids)
         return len(plan["buckets"])
 
-    def _invalidate_and_rebuild_windows_around(
-        self, channel_id: str, focus_ts: str
-    ) -> None:
+    def _invalidate_and_rebuild_windows_around(self, channel_id: str, focus_ts: str) -> None:
         """Delete windows near ``focus_ts`` and rebuild every affected bucket.
 
         Neighbors that shared a deleted window (e.g. endpoint removal) are
@@ -531,9 +538,7 @@ class SearchDocsBuilder:
                 if bucket:
                     prev_ts = float(bucket[-1]["ts_num"])
                     gap = float(m["ts_num"]) - prev_ts
-                    size = sum(
-                        len(x["search_text"] or x["text"] or "") for x in bucket
-                    )
+                    size = sum(len(x["search_text"] or x["text"] or "") for x in bucket)
                     if gap > WINDOW_GAP_S or size > WINDOW_MAX_CHARS:
                         b0 = float(bucket[0]["ts_num"])
                         b1 = float(bucket[-1]["ts_num"])
@@ -640,9 +645,7 @@ class SearchDocsBuilder:
         self._delete_doc_ids(stale_ids)
         return n
 
-    def refresh_reply_docs_after_parent_change(
-        self, channel_id: str, parent_ts: str
-    ) -> None:
+    def refresh_reply_docs_after_parent_change(self, channel_id: str, parent_ts: str) -> None:
         """Re-upsert reply message docs so deleted parents leave no preview."""
         replies = self.repo._conn.execute(  # noqa: SLF001
             """

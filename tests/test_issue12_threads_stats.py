@@ -142,6 +142,8 @@ def test_thread_observations_and_coverage(tmp_path: Path) -> None:
     assert thr["replies_captured"] == 0
     assert thr["coverage_state"] == "never_opened"
     assert thr["reply_count_observed_at"] == "2026-11-06T12:00:00Z"
+    # last_seen advances on re-observation even when count is unchanged
+    assert thr["reply_count_last_seen"] == "2026-11-07T12:00:00Z"
     assert len(thr["observations"]) >= 1
 
     # Capture some replies → partial
@@ -372,6 +374,7 @@ def test_reply_count_arrival_order_and_last_reply_lww(tmp_path: Path) -> None:
     thr = repo.get_thread("C09J9G50PSQ", root_ts)
     assert thr["reply_count_reported"] == 56
     assert thr["reply_count_observed_at"] == "2026-11-08T12:00:00Z"
+    assert thr["reply_count_last_seen"] == "2026-11-08T12:00:00Z"
     # last_reply_ts LWW keeps the MAX ts, not the blind overwrite.
     row = repo._conn.execute(  # noqa: SLF001
         "SELECT last_reply_ts FROM threads WHERE channel_id=? AND thread_ts=?",
@@ -379,6 +382,63 @@ def test_reply_count_arrival_order_and_last_reply_lww(tmp_path: Path) -> None:
     ).fetchone()
     assert row is not None
     assert row["last_reply_ts"] == "1792263200.000002"
+    repo.close()
+
+
+def test_reply_count_watermark_blocks_stale_after_unchanged_resight(
+    tmp_path: Path,
+) -> None:
+    """Same-count resight advances last_seen; older different count must not apply."""
+    repo = SqliteRepository(tmp_path / "wm.db")
+    _setup(repo)
+    root_ts = "1792263023.697519"
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            root_ts,
+            "root",
+            reply_count=57,
+            latest_reply="1792263100.000001",
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s",
+        seen_at="2026-11-06T12:00:00Z",
+        hlc="2-0-dev1",
+    )
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            root_ts,
+            "root",
+            reply_count=57,
+            latest_reply="1792263100.000001",
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at="2026-11-08T12:00:00Z",
+        hlc="3-0-dev1",
+    )
+    # Stale observation with a different count, dated between the two above.
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            root_ts,
+            "root",
+            reply_count=56,
+            latest_reply="1792263100.000001",
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s3",
+        seen_at="2026-11-07T12:00:00Z",
+        hlc="4-0-dev1",
+    )
+    thr = repo.get_thread("C09J9G50PSQ", root_ts)
+    assert thr["reply_count_reported"] == 57
+    assert thr["reply_count_observed_at"] == "2026-11-06T12:00:00Z"
+    assert thr["reply_count_last_seen"] == "2026-11-08T12:00:00Z"
     repo.close()
 
 
@@ -429,4 +489,164 @@ def test_older_threads_active_requires_in_window_evidence(tmp_path: Path) -> Non
         until="2025-12-01T00:00:00Z",
     )
     assert st2["older_threads_active"] == 1
+    repo.close()
+
+
+def test_older_threads_active_via_in_window_last_reply_ts(tmp_path: Path) -> None:
+    """Pre-v6 threads without observations can use last_reply_ts in-window."""
+    repo = SqliteRepository(tmp_path / "older-lr.db")
+    _setup(repo)
+    root_ts = "1760000000.000001"  # ~2025-10-09
+    # Seed thread meta directly: no observation rows, last_reply in November.
+    # Channel row from _setup supplies workspace via LEFT JOIN channels.
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO threads(
+          channel_id, thread_ts, reply_count_reported, replies_captured,
+          subscribed, last_reply_ts, updated_hlc, coverage_state
+        ) VALUES (?, ?, 2, 0, NULL, ?, '1-0-dev1', 'never_opened')
+        """,
+        ("C09J9G50PSQ", root_ts, "1762500000.000002"),  # ~2025-11-07
+    )
+    repo._conn.commit()  # noqa: SLF001
+    st = repo.stats(
+        "legora",
+        since="2025-11-01T00:00:00Z",
+        until="2025-12-01T00:00:00Z",
+    )
+    assert st["older_threads_active"] == 1
+    # Without since, older_threads must stay 0 (no double-count into missing_max).
+    st_all = repo.stats("legora")
+    assert st_all["older_threads_active"] == 0
+    repo.close()
+
+
+def test_stats_without_since_does_not_double_count_missing(tmp_path: Path) -> None:
+    repo = SqliteRepository(tmp_path / "nosince.db")
+    _setup(repo)
+    root_ts = "1792263023.697519"
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            root_ts,
+            "root",
+            reply_count=5,
+            latest_reply="1792263100.000001",
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s",
+        seen_at="2026-11-06T12:00:00Z",
+        hlc="2-0-dev1",
+    )
+    st = repo.stats("legora")
+    assert st["older_threads_active"] == 0
+    # missing_max comes only from threads_started, not doubled via older_threads
+    assert st["missing_replies"]["max"] == 5
+    repo.close()
+
+
+def test_sync_undated_version_uses_sighting_for_thread_observation(
+    tmp_path: Path,
+) -> None:
+    from slack_cache_mcp.sync.apply import apply_change_rows
+
+    repo = SqliteRepository(tmp_path / "sync-epoch.db")
+    _setup(repo)
+    root_ts = "1792263023.697519"
+    sha = "sha-undated-root"
+    # Sighting arrives first with a real timestamp.
+    apply_change_rows(
+        repo,
+        [
+            {
+                "hlc": "2-0-dev1",
+                "device_id": "dev1",
+                "entity": "sighting",
+                "entity_key": f"C09J9G50PSQ|{root_ts}|{sha}|dev1|sync",
+                "op": "upsert",
+                "payload_json": {
+                    "channel_id": "C09J9G50PSQ",
+                    "ts": root_ts,
+                    "content_sha256": sha,
+                    "device_id": "dev1",
+                    "source": "sync",
+                    "first_seen": "2026-11-06T12:00:00Z",
+                    "last_seen": "2026-11-06T12:00:00Z",
+                    "snapshot_id": "snap1",
+                    "state_sha256": "s",
+                },
+            }
+        ],
+    )
+    # Undated message_version (no first_seen/last_seen) with reply_count.
+    apply_change_rows(
+        repo,
+        [
+            {
+                "hlc": "3-0-dev1",
+                "device_id": "dev1",
+                "entity": "message_version",
+                "entity_key": f"C09J9G50PSQ|{root_ts}|{sha}",
+                "op": "upsert",
+                "payload_json": {
+                    "channel_id": "C09J9G50PSQ",
+                    "ts": root_ts,
+                    "workspace_key": "E0AAXJ1125B",
+                    "content_sha256": sha,
+                    "edited_ts": None,
+                    "is_deletion": False,
+                    "is_partial": False,
+                    "source_rank": 100,
+                    "user_id": "U1",
+                    "thread_ts": None,
+                    "subtype": None,
+                    "text": "root",
+                    "search_text": "root",
+                    "raw": {"ts": root_ts, "text": "root", "user": "U1", "reply_count": 3},
+                    "source": "sync",
+                    "reply_count": 3,
+                    "latest_reply": "1792263100.000001",
+                    "reply_users": ["U2"],
+                },
+            }
+        ],
+    )
+    thr = repo.get_thread("C09J9G50PSQ", root_ts)
+    assert thr["reply_count_reported"] == 3
+    assert thr["reply_count_observed_at"] == "2026-11-06T12:00:00Z"
+    assert thr["reply_count_last_seen"] == "2026-11-06T12:00:00Z"
+    assert any(o["observed_at"] == "2026-11-06T12:00:00Z" for o in thr["observations"])
+    repo.close()
+
+
+def test_export_excludes_edit_artifacts(tmp_path: Path) -> None:
+    repo = SqliteRepository(tmp_path / "export.db")
+    _setup(repo)
+    real = _msg("C09J9G50PSQ", "1794000100.000010", "edited-msg")
+    real.edited_ts = "1794000200.000000"
+    real.raw["edited"] = {"ts": "1794000200.000000", "user": "U1"}
+    real.content_sha256 = content_sha256(real.raw)
+    repo.ingest_observation(
+        real,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s",
+        seen_at="2026-11-15T00:00:00Z",
+        hlc="10-0-dev1",
+    )
+    phantom = _msg("C09J9G50PSQ", "1794000200.000000", "")
+    phantom.raw = {"ts": "1794000200.000000", "user": "U1"}
+    phantom.content_sha256 = content_sha256(phantom.raw)
+    repo.ingest_observation(
+        phantom,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at="2026-11-15T00:00:00Z",
+        hlc="11-0-dev1",
+    )
+    exported = repo.list_messages_for_export(workspace="E0AAXJ1125B")
+    assert all(int(m.get("is_edit_artifact") or 0) == 0 for m in exported)
+    assert not any(m["ts"] == "1794000200.000000" for m in exported)
     repo.close()
