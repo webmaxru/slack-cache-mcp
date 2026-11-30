@@ -753,8 +753,21 @@ class SqliteRepository:
                 (channel_id, ts, *thread_anchors, ts, ts),
             ).fetchall()
         self._delete_search_doc_ids([int(d["doc_id"]) for d in docs])
+        # Rebuild legitimate parent thread docs (daemon only drains windows).
+        for anchor in thread_anchors:
+            if anchor == ts and thread_ts and thread_ts != ts:
+                # Skip rebuilding a thread doc anchored on the phantom itself.
+                continue
+            self._rebuild_thread_search_doc(channel_id, anchor)
         with contextlib.suppress(Exception):
             self.mark_windows_dirty(channel_id)
+
+    def _rebuild_thread_search_doc(self, channel_id: str, thread_ts: str) -> None:
+        """Recreate a thread retrieval doc after artifact purge invalidated it."""
+        with contextlib.suppress(Exception):
+            from slack_cache_mcp.search.docs import SearchDocsBuilder
+
+            SearchDocsBuilder(self)._upsert_thread_doc(channel_id, thread_ts)  # noqa: SLF001
 
     def _delete_search_doc_ids(self, ids: list[int]) -> None:
         if not ids:
@@ -772,11 +785,11 @@ class SqliteRepository:
     def _purge_already_marked_edit_artifact_search_docs(self) -> None:
         """One-shot: purge message/thread/window docs for already-marked artifacts.
 
-        v7 expands v6 (message-only) to also drop the parent thread doc and any
-        window spanning the artifact ts, then marks channel windows dirty.
-        Unrelated threads in the same channel are kept.
+        v8: after dropping phantom message docs and parent thread docs, rebuild
+        each legitimate parent thread doc (daemon only drains dirty windows, not
+        deleted thread docs). Windows stay dirty for daemon rebuild.
         """
-        if self.get_meta("edit_artifact_search_docs_purged_v7") == "1":
+        if self.get_meta("edit_artifact_search_docs_purged_v8") == "1":
             return
         # Table may be absent on very old schemas mid-migrate.
         has_docs = self._conn.execute(
@@ -791,6 +804,7 @@ class SqliteRepository:
                 """
             ).fetchall()
             dirty_channels: set[str] = set()
+            rebuild_threads: set[tuple[str, str]] = set()
             for row in rows:
                 channel_id = str(row["channel_id"])
                 ts = str(row["ts"])
@@ -817,13 +831,29 @@ class SqliteRepository:
                 ).fetchall()
                 self._delete_search_doc_ids([int(d["doc_id"]) for d in docs])
                 dirty_channels.add(channel_id)
+                # Queue parent thread rebuild (not the phantom ts itself).
+                if thread_anchor != ts:
+                    rebuild_threads.add((channel_id, thread_anchor))
+                elif thread_anchor == ts:
+                    # Top-level phantom: only rebuild if a real root still exists.
+                    real = self._conn.execute(
+                        """
+                        SELECT 1 FROM messages
+                        WHERE channel_id=? AND ts=? AND COALESCE(is_edit_artifact,0)=0
+                        """,
+                        (channel_id, ts),
+                    ).fetchone()
+                    if real:
+                        rebuild_threads.add((channel_id, ts))
+            for channel_id, anchor in sorted(rebuild_threads):
+                self._rebuild_thread_search_doc(channel_id, anchor)
             for channel_id in sorted(dirty_channels):
                 with contextlib.suppress(Exception):
                     self.mark_windows_dirty(channel_id)
         self._conn.execute(
             """
             INSERT INTO meta(key, value)
-            VALUES ('edit_artifact_search_docs_purged_v7', '1')
+            VALUES ('edit_artifact_search_docs_purged_v8', '1')
             ON CONFLICT(key) DO UPDATE SET value=excluded.value
             """
         )
@@ -3486,6 +3516,11 @@ class SqliteRepository:
         if ver is None:
             return
         root = str(ver["thread_ts"]) if ver["thread_ts"] else ts
+        # Only a sighting of the *root* may date a pending root count. Reply
+        # sightings must not invent root observations (would advance the
+        # watermark and block a later dated root with a higher count).
+        if ts != root:
+            return
         thr = self._conn.execute(
             """
             SELECT reply_count_reported, reply_count_observed_at, last_reply_ts

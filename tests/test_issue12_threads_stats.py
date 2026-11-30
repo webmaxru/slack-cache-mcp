@@ -724,7 +724,7 @@ def test_sighting_alone_does_not_fabricate_reply_count_observation(
     reply_ts = "1792263100.000001"
     root_sha = "sha-root-count5"
     reply_sha = "sha-reply-only"
-    # Dated root version with count=5 at t1.
+    # Undated root version with count=5 (pending observation).
     apply_change_rows(
         repo,
         [
@@ -747,23 +747,40 @@ def test_sighting_alone_does_not_fabricate_reply_count_observation(
                     "source": "sync",
                     "reply_count": 5,
                     "latest_reply": reply_ts,
-                    "first_seen": "2026-11-06T12:00:00Z",
-                    "last_seen": "2026-11-06T12:00:00Z",
                 },
             }
         ],
     )
     thr = repo.get_thread("C09J9G50PSQ", root_ts)
     assert thr["reply_count_reported"] == 5
-    assert thr["reply_count_last_seen"] == "2026-11-06T12:00:00Z"
-    obs_before = list(thr["observations"])
+    assert thr["reply_count_observed_at"] is None
 
-    # Reply sighting at t3 must not invent a count=5 observation or move watermark.
+    # Reply version + sighting at t3 must not invent a count=5 observation.
     apply_change_rows(
         repo,
         [
             {
                 "hlc": "3-0-dev1",
+                "device_id": "dev1",
+                "entity": "message_version",
+                "entity_key": f"C09J9G50PSQ|{reply_ts}|{reply_sha}",
+                "op": "upsert",
+                "payload_json": {
+                    "channel_id": "C09J9G50PSQ",
+                    "ts": reply_ts,
+                    "workspace_key": "E0AAXJ1125B",
+                    "content_sha256": reply_sha,
+                    "source_rank": 100,
+                    "user_id": "U2",
+                    "thread_ts": root_ts,
+                    "text": "reply",
+                    "search_text": "reply",
+                    "raw": {"ts": reply_ts, "text": "reply", "user": "U2", "thread_ts": root_ts},
+                    "source": "sync",
+                },
+            },
+            {
+                "hlc": "3-1-dev1",
                 "device_id": "dev1",
                 "entity": "sighting",
                 "entity_key": f"C09J9G50PSQ|{reply_ts}|{reply_sha}|dev1|sync",
@@ -779,15 +796,15 @@ def test_sighting_alone_does_not_fabricate_reply_count_observation(
                     "snapshot_id": "snap1",
                     "state_sha256": "s",
                 },
-            }
+            },
         ],
     )
     thr2 = repo.get_thread("C09J9G50PSQ", root_ts)
     assert thr2["reply_count_reported"] == 5
-    assert thr2["reply_count_last_seen"] == "2026-11-06T12:00:00Z"
-    assert thr2["observations"] == obs_before
+    assert thr2["reply_count_observed_at"] is None
+    assert thr2["reply_count_last_seen"] is None
 
-    # Delayed older observation with count=7 at t2 must still apply (watermark not advanced).
+    # Dated root observation with count=7 at t2 must still apply (watermark clear).
     apply_change_rows(
         repo,
         [

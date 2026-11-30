@@ -419,7 +419,9 @@ def test_oneshot_purge_already_marked_edit_artifact_docs(tmp_path: Path) -> None
     # Simulate an older upgrade that marked the artifact but left stale docs,
     # and clear the one-shot gate so reopen re-runs the expanded purge.
     repo._conn.execute(  # noqa: SLF001
-        "DELETE FROM meta WHERE key='edit_artifact_search_docs_purged_v7'"
+        "DELETE FROM meta WHERE key IN ("
+        "'edit_artifact_search_docs_purged_v7',"
+        "'edit_artifact_search_docs_purged_v8')"
     )
     other = repo.upsert_search_doc(
         kind="thread",
@@ -471,7 +473,7 @@ def test_oneshot_purge_already_marked_edit_artifact_docs(tmp_path: Path) -> None
     repo._conn.commit()  # noqa: SLF001
     repo.close()
     repo2 = SqliteRepository(db)
-    assert repo2.get_meta("edit_artifact_search_docs_purged_v7") == "1"
+    assert repo2.get_meta("edit_artifact_search_docs_purged_v8") == "1"
     rows = repo2._conn.execute(  # noqa: SLF001
         "SELECT kind, anchor_ts, text FROM search_docs WHERE channel_id=?",
         ("C09J9G50PSQ",),
@@ -486,7 +488,7 @@ def test_oneshot_purge_already_marked_edit_artifact_docs(tmp_path: Path) -> None
 
 
 def test_mark_edit_artifact_purges_parent_thread_doc(tmp_path: Path) -> None:
-    """Phantom reply must invalidate thread doc anchored at thread_ts, not others."""
+    """Phantom reply must invalidate then rebuild parent thread without phantom."""
     db = tmp_path / "purge-parent-thread.db"
     repo = SqliteRepository(db)
     _seed_workspace(repo)
@@ -551,11 +553,14 @@ def test_mark_edit_artifact_purges_parent_thread_doc(tmp_path: Path) -> None:
         ("C09J9G50PSQ",),
     ).fetchall()
     texts = {r["text"] for r in rows}
-    keys = {(r["kind"], r["anchor_ts"]) for r in rows}
+    by_key = {(r["kind"], r["anchor_ts"]): r["text"] for r in rows}
     assert "phantom reply" not in texts
     assert "parent thread with phantom" not in texts
-    assert ("message", phantom_ts) not in keys
-    assert ("thread", root_ts) not in keys
-    assert ("thread", other_ts) in keys
+    assert ("message", phantom_ts) not in by_key
+    # Parent thread doc is rebuilt from non-artifact messages (root only).
+    assert ("thread", root_ts) in by_key
+    assert "root" in by_key[("thread", root_ts)]
+    assert "phantom" not in by_key[("thread", root_ts)].lower()
+    assert ("thread", other_ts) in by_key
     assert "unrelated thread" in texts
     repo.close()
