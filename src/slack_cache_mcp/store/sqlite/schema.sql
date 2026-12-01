@@ -219,6 +219,14 @@ CREATE TABLE IF NOT EXISTS thread_observations (
   PRIMARY KEY (channel_id, thread_ts, observed_at, source)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS content_sha_aliases (
+  channel_id TEXT NOT NULL,
+  ts TEXT NOT NULL,
+  old_sha TEXT NOT NULL,
+  new_sha TEXT NOT NULL,
+  PRIMARY KEY (channel_id, ts, old_sha)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS reactions (
   channel_id TEXT NOT NULL,
   ts TEXT NOT NULL,

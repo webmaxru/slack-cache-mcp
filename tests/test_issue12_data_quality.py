@@ -1001,3 +1001,39 @@ def test_sync_import_canonicalizes_legacy_version_hash(tmp_path: Path) -> None:
     assert sight is not None
     assert sight["content_sha256"] == new_sha
     repo.close()
+
+
+
+def test_content_sha_alias_resolves_legacy_sighting_with_many_versions(tmp_path: Path) -> None:
+    """Persisted aliases resolve old hashes even when multiple versions remain."""
+    repo = SqliteRepository(tmp_path / "alias.db")
+    channel = "C1"
+    ts = "1794504882.002749"
+    raw1 = {"ts": ts, "text": "a", "user": "U1"}
+    raw2 = {"ts": ts, "text": "b", "user": "U1", "edited": {"ts": "1794504883.000000"}}
+    sha1 = content_sha256(raw1)
+    sha2 = content_sha256(raw2)
+    assert sha1 != sha2
+    old1 = hashlib.sha256(b"old-a").hexdigest()
+    old2 = hashlib.sha256(b"old-b").hexdigest()
+    for sha, raw in ((sha1, raw1), (sha2, raw2)):
+        repo._conn.execute(
+            """
+            INSERT INTO message_versions(
+              channel_id, ts, content_sha256, edited_ts, is_deletion, is_partial,
+              source_rank, user_id, thread_ts, subtype, text, search_text, raw_json,
+              first_seen, last_seen
+            ) VALUES (?, ?, ?, NULL, 0, 0, 50, 'U1', NULL, NULL, ?, ?, ?, 't', 't')
+            """,
+            (channel, ts, sha, raw["text"], raw["text"], json.dumps(raw)),
+        )
+    repo.record_content_sha_alias(channel, ts, old1, sha1)
+    repo.record_content_sha_alias(channel, ts, old2, sha2)
+    repo._conn.commit()
+    assert repo.resolve_content_sha256(channel, ts, old1) == sha1
+    assert repo.resolve_content_sha256(channel, ts, old2) == sha2
+    # Without alias, multi-version must not invent a mapping.
+    unknown = hashlib.sha256(b"unknown").hexdigest()
+    assert repo.resolve_content_sha256(channel, ts, unknown) == unknown
+    repo.close()
+

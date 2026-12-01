@@ -54,6 +54,18 @@ def _canonicalize_version_payload(
     return out, old_sha, new_sha
 
 
+def _persist_hash_alias(
+    repo: SqliteRepository,
+    payload: dict[str, Any],
+    old_sha: str,
+    new_sha: str,
+) -> None:
+    channel_id = str(payload.get("channel_id") or "")
+    ts = str(payload.get("ts") or "")
+    if channel_id and ts and old_sha and new_sha and old_sha != new_sha:
+        repo.record_content_sha_alias(channel_id, ts, old_sha, new_sha)
+
+
 def _translate_sighting_payload(
     repo: SqliteRepository,
     payload: dict[str, Any],
@@ -102,8 +114,10 @@ def apply_change_row(
     # contribute old→new mappings for later sightings in the same batch.
     original_payload = _as_dict(row.get("payload_json") or row.get("payload") or {})
     payload = original_payload
+    old_sha = ""
+    new_sha = ""
     if entity == "message_version":
-        payload, _old_sha, _new_sha = _canonicalize_version_payload(
+        payload, old_sha, new_sha = _canonicalize_version_payload(
             original_payload, remap=hash_remap
         )
     elif entity == "sighting":
@@ -120,12 +134,19 @@ def apply_change_row(
         entity_key=entity_key,
         payload_sha256=payload_sha,
     ):
+        # Still persist aliases for skipped version rows so later sightings resolve.
+        if entity == "message_version":
+            _persist_hash_alias(repo, original_payload, old_sha, new_sha)
+            with contextlib.suppress(Exception):
+                repo._conn.commit()  # noqa: SLF001
         return False, reproject
 
     # Marker + fact updates in one transaction; rollback on any failure so a
     # failed FK/apply cannot permanently skip the row.
     try:
         repo._conn.execute("BEGIN")  # noqa: SLF001
+        if entity == "message_version":
+            _persist_hash_alias(repo, original_payload, old_sha, new_sha)
         if record_outbox:
             inserted = repo.insert_change_log_row(
                 hlc=hlc,

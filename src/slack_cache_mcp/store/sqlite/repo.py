@@ -538,6 +538,37 @@ class SqliteRepository:
                 )
         self._pin_unknown_directory_field_hlcs()
         self._migrate_issue12_schema()
+        self._ensure_content_sha_aliases_table()
+
+    def _ensure_content_sha_aliases_table(self) -> None:
+        """Persist old→canonical content hashes across sync imports (issue #15)."""
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS content_sha_aliases (
+              channel_id TEXT NOT NULL,
+              ts TEXT NOT NULL,
+              old_sha TEXT NOT NULL,
+              new_sha TEXT NOT NULL,
+              PRIMARY KEY (channel_id, ts, old_sha)
+            ) STRICT
+            """
+        )
+
+    def record_content_sha_alias(
+        self, channel_id: str, ts: str, old_sha: str, new_sha: str
+    ) -> None:
+        """Remember a legacy→canonical content hash mapping."""
+        if not channel_id or not ts or not old_sha or not new_sha or old_sha == new_sha:
+            return
+        self._ensure_content_sha_aliases_table()
+        self._conn.execute(
+            """
+            INSERT INTO content_sha_aliases(channel_id, ts, old_sha, new_sha)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(channel_id, ts, old_sha) DO UPDATE SET new_sha=excluded.new_sha
+            """,
+            (channel_id, ts, old_sha, new_sha),
+        )
 
     def _migrate_issue12_schema(self) -> None:
         """Schema v6: edit artifacts, thread observations, content/bot columns."""
@@ -1101,6 +1132,12 @@ class SqliteRepository:
                 )
                 losers = [r for r in group if r["content_sha256"] != keeper["content_sha256"]]
                 for loser in losers:
+                    self.record_content_sha_alias(
+                        channel_id,
+                        ts,
+                        str(loser["content_sha256"]),
+                        str(keeper["content_sha256"]),
+                    )
                     self._retarget_message_sightings(
                         channel_id,
                         ts,
@@ -1158,6 +1195,17 @@ class SqliteRepository:
                         keeper_sha = refreshed["content_sha256"]
                 if keeper_sha != new_sha:
                     # Rename keeper sha → new_sha (no collision left in this group).
+                    self.record_content_sha_alias(
+                        channel_id, ts, str(keeper_sha), str(new_sha)
+                    )
+                    # Retarget any prior loser→keeper aliases onto the final sha.
+                    self._conn.execute(
+                        """
+                        UPDATE content_sha_aliases SET new_sha=?
+                        WHERE channel_id=? AND ts=? AND new_sha=?
+                        """,
+                        (new_sha, channel_id, ts, keeper_sha),
+                    )
                     self._retarget_message_sightings(
                         channel_id, ts, old_sha=keeper_sha, new_sha=new_sha
                     )
@@ -1294,6 +1342,18 @@ class SqliteRepository:
             mapped = remap.get((channel_id, ts, incoming_sha))
             if mapped:
                 return mapped
+        # Durable old→canonical map (survives across incremental sighting-only bundles).
+        # Lookup-only: never write here (callers may be mid-transaction / pre-BEGIN).
+        self._ensure_content_sha_aliases_table()
+        alias = self._conn.execute(
+            """
+            SELECT new_sha FROM content_sha_aliases
+            WHERE channel_id=? AND ts=? AND old_sha=?
+            """,
+            (channel_id, ts, incoming_sha),
+        ).fetchone()
+        if alias and alias["new_sha"]:
+            return str(alias["new_sha"])
         exists = self._conn.execute(
             """
             SELECT 1 FROM message_versions
