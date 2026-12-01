@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import shutil
 import subprocess
@@ -34,34 +35,57 @@ def default_scripts_dir() -> Path:
     return Path.home() / "AppData" / "Local" / "slackcache" / "scripts"
 
 
-def _vbs_embed(value: str) -> str:
-    """Escape a string for inclusion inside a VBS double-quoted literal."""
-    return value.replace('"', '""')
+def _ps_single_quote(value: str) -> str:
+    """Escape a string for inclusion inside a PowerShell single-quoted literal."""
+    return value.replace("'", "''")
+
+
+def _encoded_powershell(argv: list[str], work: str) -> str:
+    """Base64 UTF-16LE PowerShell that starts argv with CreateNoWindow.
+
+    Paths live only inside the encoded payload (single-quoted), so neither
+    ``WScript.Shell.Run`` env-expansion nor outer cmdline quoting can corrupt
+    spaces, trailing backslashes, apostrophes, or literal ``%VAR%`` tokens.
+    """
+    if not argv:
+        raise ValueError("argv must be non-empty")
+    exe = argv[0]
+    args_s = subprocess.list2cmdline(argv[1:])
+    ps = (
+        "$ErrorActionPreference='Stop';"
+        "$psi=New-Object System.Diagnostics.ProcessStartInfo;"
+        f"$psi.FileName='{_ps_single_quote(exe)}';"
+        f"$psi.Arguments='{_ps_single_quote(args_s)}';"
+        f"$psi.WorkingDirectory='{_ps_single_quote(work)}';"
+        "$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true;"
+        "try{"
+        "$p=[System.Diagnostics.Process]::Start($psi);"
+        "if($null -eq $p){exit 1};"
+        "$p.WaitForExit();"
+        "exit $p.ExitCode"
+        "}catch{exit 1}"
+    )
+    return base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
 
 
 def generate_vbs_launcher(*, argv: list[str], work: str) -> str:
     """Generate a wscript GUI-host launcher that runs argv with no console window.
 
-    ``wscript.exe`` is a GUI-subsystem binary (no console allocation). ``Run`` with
-    window style ``0`` keeps the child hidden; launch failures exit nonzero so
-    Task Scheduler ``RestartOnFailure`` can apply.
-
-    The child command line is built with ``subprocess.list2cmdline`` so Windows
-    argv rules (spaces, embedded quotes, trailing backslashes like ``D:\\``)
-    round-trip correctly, then embedded as a VBS string literal.
+    ``wscript.exe`` is GUI-subsystem (no console). It starts hidden PowerShell via
+    ``Run(..., 0, True)`` with ``-EncodedCommand`` only (no ``%`` in the outer
+    command line), and PowerShell starts the real child with ``CreateNoWindow``.
+    Launch failures exit nonzero so Task Scheduler ``RestartOnFailure`` can apply.
     """
-    if not argv:
-        raise ValueError("argv must be non-empty")
-    cmdline = subprocess.list2cmdline(argv)
-    work_lit = _vbs_embed(work)
-    cmd_lit = _vbs_embed(cmdline)
+    encoded = _encoded_powershell(argv, work)
+    # Outer command is fixed-shape + base64 => no %VAR% for Shell.Run to expand.
+    cmd = f"powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}"
+    # VBS string: only need to escape double quotes (base64 has none).
+    cmd_lit = cmd.replace('"', '""')
     return (
         "Option Explicit\r\n"
         "Dim sh, rc, cmd\r\n"
         "On Error Resume Next\r\n"
         'Set sh = CreateObject("WScript.Shell")\r\n'
-        "If Err.Number <> 0 Then WScript.Quit 1\r\n"
-        f'sh.CurrentDirectory = "{work_lit}"\r\n'
         "If Err.Number <> 0 Then WScript.Quit 1\r\n"
         f'cmd = "{cmd_lit}"\r\n'
         "If Err.Number <> 0 Then WScript.Quit 1\r\n"
@@ -73,9 +97,8 @@ def generate_vbs_launcher(*, argv: list[str], work: str) -> str:
 
 
 def write_vbs_launcher(path: Path, *, argv: list[str], work: str) -> None:
-    """Write launcher as UTF-16 LE with BOM (required by Windows Script Host)."""
+    """Write launcher as UTF-16 LE with BOM (safe for WSH; payload is ASCII-base64)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    # encoding="utf-16" => LE + BOM on Windows/CPython.
     path.write_text(generate_vbs_launcher(argv=argv, work=work), encoding="utf-16")
 
 
@@ -103,9 +126,7 @@ def generate_task_xml(
     """
     argv, work = _daemon_argv(command, data_dir)
     launcher = Path(launcher_path) if launcher_path is not None else default_scripts_dir() / LAUNCHER_NAME
-    # list2cmdline quotes the launcher path when it contains spaces.
     wscript_args = subprocess.list2cmdline(["//nologo", "//B", str(launcher)])
-    # Keep the real daemon argv visible for operators/tests (not only inside VBS).
     argv_s = subprocess.list2cmdline(argv)
     description = (
         "slack-cache-mcp continuous offline archive daemon (silent / no console); "

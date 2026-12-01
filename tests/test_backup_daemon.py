@@ -88,7 +88,7 @@ def test_task_xml_quotes_spaced_launcher_and_data_dir() -> None:
     assert "daemon-silent.vbs" in xml
 
 
-def test_vbs_launcher_quotes_spaces_and_apostrophes() -> None:
+def test_vbs_launcher_uses_encoded_command_payload() -> None:
     argv = [
         r"C:\Program Files\app\slackcache.exe",
         "daemon",
@@ -96,15 +96,28 @@ def test_vbs_launcher_quotes_spaces_and_apostrophes() -> None:
         "--data-dir",
         r"D:\O'Brien Data",
         "D:\\",
+        r"D:\%USERNAME%\Slack Data",
     ]
     vbs = generate_vbs_launcher(argv=argv, work=r"C:\Program Files\app")
-    # list2cmdline serialization is embedded (not naive per-arg Chr(34) wrapping).
-    assert subprocess.list2cmdline(argv).replace('"', '""') in vbs
-    assert "Program Files" in vbs
-    assert "O'Brien Data" in vbs
+    # Outer VBS only sees EncodedCommand base64 (no raw %VAR% for Shell.Run to expand).
+    assert "EncodedCommand" in vbs
+    assert "%USERNAME%" not in vbs
+    assert "powershell.exe" in vbs
     assert "sh.Run(cmd, 0, True)" in vbs
     assert "If Err.Number <> 0 Then WScript.Quit 1" in vbs
     assert "WScript.Quit rc" in vbs
+    # Decoded payload must still carry list2cmdline-escaped paths.
+    import base64
+    import re
+
+    match = re.search(r"EncodedCommand ([A-Za-z0-9+/=]+)", vbs)
+    assert match is not None
+    ps = base64.b64decode(match.group(1)).decode("utf-16-le")
+    # PowerShell single-quote escaping doubles apostrophes.
+    assert "O''Brien Data" in ps
+    assert r"%USERNAME%" in ps
+    assert "CreateNoWindow=$true" in ps
+    assert "catch{exit 1}" in ps
 
 
 @pytest.mark.skipif(sys.platform != "win32" or not shutil.which("wscript.exe"), reason="Windows wscript only")
@@ -127,7 +140,7 @@ def test_vbs_launcher_roundtrip_argv_exit_and_encoding(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     vbs_dir = tmp_path / "User Space" / "José"
-    expected_args = ["0", "--data-dir", "D:\\", 'quote"me', "café"]
+    expected_args = ["0", "--data-dir", "D:\\", 'quote"me', "café", r"%USERNAME%"]
     vbs_path = vbs_dir / "daemon-silent.vbs"
     write_vbs_launcher(
         vbs_path,
