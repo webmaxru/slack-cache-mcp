@@ -3,7 +3,11 @@
 Handles Chromium IDBValueWrapper tags:
   ff 11 01 — blob reference (value lives in blob file)
   ff 11 02 — Snappy-compressed payload
-plus Blink envelope + V8 (incl. wire v16 -> v15 relabel).
+plus Blink envelope + V8 (incl. wire v16/v17/v18 -> v15 relabel).
+
+Synthetic fixture recovery (issue #15 P2-8): we cannot ship real Slack IDB
+bytes; ``tests/fixture_gen/v8_serialize.py`` builds failing-shaped envelopes
+that the multi-offset / version-relabel path recovers.
 """
 
 from __future__ import annotations
@@ -24,6 +28,14 @@ from ccl_chromium_reader.serialization_formats import (  # noqa: E402
 from ccl_chromium_reader.serialization_formats import (  # noqa: E402
     ccl_v8_value_deserializer as v8d,
 )
+
+# V8 wire versions we rewrite to 15 (ccl deserializer ceiling).
+_V8_RELABEL = frozenset({16, 17, 18})
+# Scan window for Blink/V8 headers in historical payloads.
+_SCAN_BYTES = 128
+# Acceptable V8 wire version tags immediately after 0xFF.
+_V8_WIRE_MIN = 0x0D
+_V8_WIRE_MAX = 0x15
 
 
 @dataclass(frozen=True)
@@ -66,31 +78,58 @@ def parse_blob_ref(value_bytes: bytes) -> tuple[int, int]:
     return size, index
 
 
-def locate_v8_offset(data: bytes) -> tuple[int | None, int | None, int | None]:
-    """Return (offset, blink_version, v8_version_at_header) scanning first 64 bytes."""
-    n = min(len(data), 64)
+def _candidate_v8_offsets(
+    data: bytes, *, limit: int = _SCAN_BYTES
+) -> list[tuple[int, int | None, int | None]]:
+    """All plausible (offset, blink_version, v8_version) candidates in scan window."""
+    n = min(len(data), limit)
+    found: list[tuple[int, int | None, int | None]] = []
+    seen: set[int] = set()
+
+    def _add(off: int, blink: int | None, v8: int | None) -> None:
+        if off < 0 or off >= len(data) or off in seen:
+            return
+        if data[off] != 0xFF:
+            return
+        seen.add(off)
+        found.append((off, blink, v8))
+
     if n < 2:
-        return None, None, None
+        return found
 
     # Proven layout: Blink v21 envelope ff 15 fe ... V8 at offset 15
     if len(data) > 16 and data[0] == 0xFF and data[2] == 0xFE and data[15] == 0xFF:
-        blink_ver = data[1]
-        v8_ver = data[16] if len(data) > 16 else None
-        return 15, blink_ver, v8_ver
+        _add(15, data[1], data[16] if len(data) > 16 else None)
+
+    # Alternate Blink envelopes: ff <blink> fe ... with V8 later in header
+    if len(data) > 4 and data[0] == 0xFF and data[2] == 0xFE:
+        for off in (13, 14, 15, 16, 17, 18, 20, 24):
+            if len(data) > off and data[off] == 0xFF:
+                v8 = data[off + 1] if len(data) > off + 1 else None
+                _add(off, data[1], v8)
 
     # Older: ff <blink> ff <v8>
     if len(data) > 4 and data[0] == 0xFF and data[2] == 0xFF:
-        return 2, data[1], data[3]
+        _add(2, data[1], data[3])
 
-    # Scan for ff followed by V8 wire version 0x0d..0x12
+    # Exhaustive scan for ff followed by a plausible V8 wire version
     for i in range(0, n - 1):
-        if data[i] == 0xFF and 0x0D <= data[i + 1] <= 0x12:
+        if data[i] == 0xFF and _V8_WIRE_MIN <= data[i + 1] <= _V8_WIRE_MAX:
             blink = data[1] if i >= 2 and data[0] == 0xFF else None
-            return i, blink, data[i + 1]
+            _add(i, blink, data[i + 1])
 
-    if data[:1] == b"\xff":
-        return 0, None, data[1] if len(data) > 1 else None
-    return None, None, None
+    if data[:1] == b"\xff" and 0 not in seen:
+        _add(0, None, data[1] if len(data) > 1 else None)
+
+    return found
+
+
+def locate_v8_offset(data: bytes) -> tuple[int | None, int | None, int | None]:
+    """Return (offset, blink_version, v8_version_at_header) scanning first 128 bytes."""
+    cands = _candidate_v8_offsets(data)
+    if not cands:
+        return None, None, None
+    return cands[0]
 
 
 def deserialize_v8(payload: bytes) -> Any:
@@ -99,12 +138,64 @@ def deserialize_v8(payload: bytes) -> Any:
         raise ValueError("V8 payload too short")
     if p[0] != 0xFF:
         raise ValueError("Missing V8 version tag")
-    if p[1] == 16:
+    if p[1] in _V8_RELABEL:
         p[1] = 15
     return v8d.Deserializer(
         io.BytesIO(bytes(p)),
         host_object_delegate=bd.BlinkV8Deserializer().read,
     ).read()
+
+
+def _try_deserialize_at(data: bytes, offset: int) -> Any:
+    return deserialize_v8(data[offset:])
+
+
+def _decode_with_candidates(
+    d: bytes, *, raw_size: int, head_hex: str, snappy: bool
+) -> tuple[DecodeInfo, Any | None]:
+    cands = _candidate_v8_offsets(d)
+    if not cands:
+        return (
+            DecodeInfo(
+                size=raw_size,
+                head_hex=head_hex,
+                snappy=snappy,
+                error="no V8 header",
+            ),
+            None,
+        )
+    last_exc: Exception | None = None
+    for off, blink_ver, v8_ver in cands:
+        try:
+            val = _try_deserialize_at(d, off)
+        except Exception as exc:  # noqa: BLE001 — try next offset
+            last_exc = exc
+            continue
+        return (
+            DecodeInfo(
+                size=raw_size,
+                head_hex=head_hex,
+                snappy=snappy,
+                blink_version=blink_ver,
+                v8_version=v8_ver,
+                v8_offset=off,
+            ),
+            val,
+        )
+    assert last_exc is not None
+    off0, blink0, v80 = cands[0]
+    return (
+        DecodeInfo(
+            size=raw_size,
+            head_hex=head_hex,
+            snappy=snappy,
+            blink_version=blink0,
+            v8_version=v80,
+            v8_offset=off0,
+            error=f"{type(last_exc).__name__}: {last_exc}",
+        ),
+        None,
+    )
 
 
 def decode_blob_bytes(raw: bytes) -> tuple[DecodeInfo, Any | None]:
@@ -135,42 +226,8 @@ def decode_blob_bytes(raw: bytes) -> tuple[DecodeInfo, Any | None]:
             None,
         )
 
-    off, blink_ver, v8_ver = locate_v8_offset(d)
-    if off is None:
-        return (
-            DecodeInfo(
-                size=len(raw),
-                head_hex=raw[:3].hex(),
-                snappy=snappy,
-                error="no V8 header",
-            ),
-            None,
-        )
-    try:
-        val = deserialize_v8(d[off:])
-    except Exception as exc:  # noqa: BLE001 — surface as decode info
-        return (
-            DecodeInfo(
-                size=len(raw),
-                head_hex=raw[:3].hex(),
-                snappy=snappy,
-                blink_version=blink_ver,
-                v8_version=v8_ver,
-                v8_offset=off,
-                error=f"{type(exc).__name__}: {exc}",
-            ),
-            None,
-        )
-    return (
-        DecodeInfo(
-            size=len(raw),
-            head_hex=raw[:3].hex(),
-            snappy=snappy,
-            blink_version=blink_ver,
-            v8_version=v8_ver,
-            v8_offset=off,
-        ),
-        val,
+    return _decode_with_candidates(
+        d, raw_size=len(raw), head_hex=raw[:3].hex(), snappy=snappy
     )
 
 
@@ -200,15 +257,13 @@ def unwrap(value_bytes: bytes, blob_lookup: BlobLookup | None = None) -> Any:
                 raise ValueError(info.error)
             return val
 
-    # Plain Blink / V8
-    off, _, _ = locate_v8_offset(value_bytes)
-    if off is not None:
-        return deserialize_v8(value_bytes[off:])
-    # Maybe already snappy without wrapper — try as-is
-    info, val = decode_blob_bytes(value_bytes)
-    if info.error:
-        raise ValueError(info.error)
-    return val
+    # Plain Blink / V8 — try primary then alternate offsets on failure
+    info, val = _decode_with_candidates(
+        value_bytes, raw_size=len(value_bytes), head_hex=value_bytes[:3].hex(), snappy=False
+    )
+    if info.error is None and val is not None:
+        return val
+    raise ValueError(info.error or "decode failed")
 
 
 def idb_origin_dir_name() -> str:

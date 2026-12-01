@@ -202,6 +202,9 @@ CREATE TABLE IF NOT EXISTS threads (
   coverage_state TEXT NOT NULL DEFAULT 'never_opened',
   reply_count_observed_at TEXT,
   reply_count_last_seen TEXT,
+  reply_count_reported_source TEXT,
+  count_source TEXT,
+  reply_users_json TEXT,
   PRIMARY KEY (channel_id, thread_ts)
 ) STRICT;
 

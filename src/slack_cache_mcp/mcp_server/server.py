@@ -130,9 +130,11 @@ def build_server(
         ts: str | None = None,
         ref: str | None = None,
         versions: bool = False,
+        include_versions: bool | None = None,
     ) -> dict[str, Any]:
         """Get one message; versions=true includes history and sightings.
 
+        ``include_versions`` is an alias of ``versions``.
         Edit-artifact phantoms return ``message: null`` (soft-excluded).
         """
         if ref and ref.startswith("slk://"):
@@ -142,8 +144,9 @@ def build_server(
                 ts = parts[2]
         if not channel or not ts:
             return {"error": "channel and ts (or ref) required"}
+        want_versions = bool(versions) or bool(include_versions)
         with repo.read_txn():
-            msg = repo.get_message(channel=channel, ts=ts, versions=versions)
+            msg = repo.get_message(channel=channel, ts=ts, versions=want_versions)
         return {"message": msg}
 
     @mcp.tool(annotations=_ANNOT)
@@ -226,11 +229,13 @@ def build_server(
         until: str | None = None,
         tz: str | None = None,
         exclude_system_subtypes: bool = False,
+        detail: bool = False,
     ) -> dict[str, Any]:
         """Period message/thread statistics for a workspace (issue #12 P1-7).
 
         ``workspace`` accepts key, name, or domain. Bounds: since inclusive,
-        until exclusive; naive ISO defaults to UTC.
+        until exclusive; naive ISO defaults to UTC. ``detail=true`` adds
+        per-thread ``missing_replies.detail``.
         """
         with repo.read_txn():
             try:
@@ -241,6 +246,7 @@ def build_server(
                     until=until,
                     tz=tz,
                     exclude_system_subtypes=exclude_system_subtypes,
+                    detail=detail,
                 )
             except ValueError as exc:
                 return _time_error(exc)

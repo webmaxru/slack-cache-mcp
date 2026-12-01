@@ -177,8 +177,18 @@ def test_thread_observations_and_coverage(tmp_path: Path) -> None:
 
     threads = repo.list_threads(workspace="legora", include_observations=True)
     assert threads
-    assert threads[0]["coverage_state"] in {"partial", "never_opened", "complete", "stale"}
+    assert threads[0]["coverage_state"] in {
+        "partial",
+        "never_opened",
+        "complete",
+        "stale",
+        "no_replies",
+    }
     assert "observations" in threads[0]
+    assert "count_source" in threads[0]
+    thr_src = repo.get_thread("C09J9G50PSQ", root_ts)
+    assert thr_src.get("count_source") == "observation"
+    assert thr_src.get("reply_count_reported_source")
     repo.close()
 
 
@@ -376,6 +386,7 @@ def test_epoch_seen_at_skips_thread_observations(tmp_path: Path) -> None:
 
 
 def test_reply_count_arrival_order_and_last_reply_lww(tmp_path: Path) -> None:
+    """Resolve by greatest latest_reply (not arrival order); last_reply keeps MAX."""
     repo = SqliteRepository(tmp_path / "order.db")
     _setup(repo)
     root_ts = "1792263023.697519"
@@ -393,7 +404,7 @@ def test_reply_count_arrival_order_and_last_reply_lww(tmp_path: Path) -> None:
         seen_at="2026-11-08T12:00:00Z",
         hlc="2-0-dev1",
     )
-    # Older observation arrives later with higher count + older latest_reply.
+    # Older-snapshot observation: higher count but older latest_reply must lose.
     repo.ingest_observation(
         _msg(
             "C09J9G50PSQ",
@@ -412,7 +423,6 @@ def test_reply_count_arrival_order_and_last_reply_lww(tmp_path: Path) -> None:
     assert thr["reply_count_reported"] == 56
     assert thr["reply_count_observed_at"] == "2026-11-08T12:00:00Z"
     assert thr["reply_count_last_seen"] == "2026-11-08T12:00:00Z"
-    # last_reply_ts LWW keeps the MAX ts, not the blind overwrite.
     row = repo._conn.execute(  # noqa: SLF001
         "SELECT last_reply_ts FROM threads WHERE channel_id=? AND thread_ts=?",
         ("C09J9G50PSQ", root_ts),
@@ -425,7 +435,7 @@ def test_reply_count_arrival_order_and_last_reply_lww(tmp_path: Path) -> None:
 def test_reply_count_watermark_blocks_stale_after_unchanged_resight(
     tmp_path: Path,
 ) -> None:
-    """Same-count resight advances last_seen; older different count must not apply."""
+    """Same latest_reply: largest reply_count wins; last_seen is max obs time."""
     repo = SqliteRepository(tmp_path / "wm.db")
     _setup(repo)
     root_ts = "1792263023.697519"
@@ -457,7 +467,7 @@ def test_reply_count_watermark_blocks_stale_after_unchanged_resight(
         seen_at="2026-11-08T12:00:00Z",
         hlc="3-0-dev1",
     )
-    # Stale observation with a different count, dated between the two above.
+    # Stale smaller count with same latest_reply must not win on tie-break.
     repo.ingest_observation(
         _msg(
             "C09J9G50PSQ",
@@ -476,6 +486,97 @@ def test_reply_count_watermark_blocks_stale_after_unchanged_resight(
     assert thr["reply_count_reported"] == 57
     assert thr["reply_count_observed_at"] == "2026-11-06T12:00:00Z"
     assert thr["reply_count_last_seen"] == "2026-11-08T12:00:00Z"
+    repo.close()
+
+
+def test_stale_later_obs_with_older_latest_reply_does_not_lower(
+    tmp_path: Path,
+) -> None:
+    """Later-seen stale snapshot (older latest_reply, smaller count) must not lower."""
+    repo = SqliteRepository(tmp_path / "stale-later.db")
+    _setup(repo)
+    root_ts = "1794394524.922309"
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            root_ts,
+            "root",
+            reply_count=61,
+            latest_reply="1795000000.000061",
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s",
+        seen_at="2026-11-30T21:11:00Z",
+        hlc="2-0-dev1",
+    )
+    # Later observation time, but older Slack latest_reply + lower count.
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            root_ts,
+            "root",
+            reply_count=58,
+            latest_reply="1794900000.000058",
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at="2026-12-01T10:00:00Z",
+        hlc="3-0-dev1",
+    )
+    thr = repo.get_thread("C09J9G50PSQ", root_ts)
+    assert thr["reply_count_reported"] == 61
+    assert thr["reply_count_observed_at"] == "2026-11-30T21:11:00Z"
+    assert thr["reply_count_last_seen"] == "2026-12-01T10:00:00Z"
+    src = thr.get("reply_count_reported_source")
+    assert src
+    parsed = json.loads(src) if isinstance(src, str) else src
+    assert parsed["observed_at"] == "2026-11-30T21:11:00Z"
+    repo.close()
+
+
+def test_reply_count_zero_with_users_ignored(tmp_path: Path) -> None:
+    """reply_count=0 with nonempty reply_users is UNKNOWN and must not zero reported."""
+    repo = SqliteRepository(tmp_path / "zero-users.db")
+    _setup(repo)
+    root_ts = "1794838264.782029"
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            root_ts,
+            "root",
+            reply_count=6,
+            latest_reply="1794839000.000006",
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s",
+        seen_at="2026-11-20T12:00:00Z",
+        hlc="2-0-dev1",
+    )
+    zero = _msg(
+        "C09J9G50PSQ",
+        root_ts,
+        "root",
+        reply_count=0,
+        latest_reply="1794839000.000006",
+    )
+    zero.reply_users = ["U2", "U3"]
+    zero.raw["reply_count"] = 0
+    zero.raw["reply_users"] = ["U2", "U3"]
+    zero.content_sha256 = content_sha256(zero.raw)
+    repo.ingest_observation(
+        zero,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at="2026-11-21T12:00:00Z",
+        hlc="3-0-dev1",
+    )
+    thr = repo.get_thread("C09J9G50PSQ", root_ts)
+    assert thr["reply_count_reported"] == 6
+    assert any(o["reply_count"] == 0 for o in thr["observations"])
     repo.close()
 
 
@@ -578,8 +679,9 @@ def test_stats_without_since_does_not_double_count_missing(tmp_path: Path) -> No
     )
     st = repo.stats("legora")
     assert st["older_threads_active"] == 0
-    # missing_max comes only from threads_started, not doubled via older_threads
+    # Without since, missing comes only from threads_started (not older double-count).
     assert st["missing_replies"]["max"] == 5
+    assert st["missing_replies"]["min"] == 5
     repo.close()
 
 
@@ -992,11 +1094,11 @@ def test_reply_count_last_seen_backfill_on_upgrade(tmp_path: Path) -> None:
 def test_older_threads_active_via_count_observation_in_window(
     tmp_path: Path,
 ) -> None:
-    """Count *change* observations (no latest_reply) dated in window mark activity."""
+    """Count observations alone must NOT mark older threads active (issue #15)."""
     repo = SqliteRepository(tmp_path / "older-count.db")
     _setup(repo)
     root_ts = "1760000000.000001"  # ~2025-10-09
-    # Seed older root with no captured replies and no latest_reply on obs.
+    # Seed older root with no captured replies and no last_reply_ts in window.
     repo._conn.execute(  # noqa: SLF001
         """
         INSERT INTO threads(
@@ -1025,8 +1127,9 @@ def test_older_threads_active_via_count_observation_in_window(
         since="2025-11-01T00:00:00Z",
         until="2025-12-01T00:00:00Z",
     )
-    assert st["older_threads_active"] == 1
-    assert st["missing_replies"]["max"] >= 3
+    assert st["older_threads_active"] == 0
+    assert st["older_threads_captured_replies"] == 0
+    assert st["older_threads_missing_replies"] == 0
     repo.close()
 
 
@@ -1064,6 +1167,151 @@ def test_unchanged_count_observation_not_period_activity(tmp_path: Path) -> None
         until="2025-12-01T00:00:00Z",
     )
     assert st["older_threads_active"] == 0
+    repo.close()
+
+
+def test_no_replies_coverage_and_stats_total(tmp_path: Path) -> None:
+    """Standalone posts are no_replies and excluded from threads_started.total."""
+    repo = SqliteRepository(tmp_path / "no-replies.db")
+    _setup(repo)
+    # Standalone: reply_count=0, no users, no latest_reply.
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", "1794000000.000001", "standalone", reply_count=0),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s",
+        seen_at="2026-11-15T00:00:00Z",
+        hlc="2-0-dev1",
+    )
+    # Real never_opened: evidence of replies, nothing captured.
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            "1794000100.000002",
+            "threaded",
+            reply_count=3,
+            latest_reply="1794000200.000003",
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at="2026-11-15T01:00:00Z",
+        hlc="3-0-dev1",
+    )
+    thr0 = repo.get_thread("C09J9G50PSQ", "1794000000.000001")
+    assert thr0["coverage_state"] == "no_replies"
+    thr1 = repo.get_thread("C09J9G50PSQ", "1794000100.000002")
+    assert thr1["coverage_state"] == "never_opened"
+    st = repo.stats(
+        "legora",
+        since="2026-11-01T00:00:00Z",
+        until="2026-12-01T00:00:00Z",
+    )
+    assert st["threads_started"]["no_replies"] >= 1
+    assert st["threads_started"]["never_opened"] >= 1
+    assert st["threads_started"]["total"] == (
+        st["threads_started"]["complete"]
+        + st["threads_started"]["partial"]
+        + st["threads_started"]["never_opened"]
+        + st["threads_started"]["stale"]
+    )
+    assert st["threads_started"]["total"] == st["threads_started"]["never_opened"]
+    repo.close()
+
+
+def test_missing_min_from_started_and_older_last_reply(tmp_path: Path) -> None:
+    """missing_min sums started gaps + 1 per older in-window uncaptured last_reply."""
+    repo = SqliteRepository(tmp_path / "missing-min.db")
+    _setup(repo)
+    # Started in window with gap 4.
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            "1762500000.000010",  # ~2025-11-07
+            "nov root",
+            reply_count=4,
+            latest_reply="1762501000.000014",
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s",
+        seen_at="2025-11-07T12:00:00Z",
+        hlc="2-0-dev1",
+    )
+    # Older thread: last_reply in window, not captured → min +1, max + full gap.
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO threads(
+          channel_id, thread_ts, reply_count_reported, replies_captured,
+          subscribed, last_reply_ts, updated_hlc, coverage_state
+        ) VALUES (?, ?, 5, 0, NULL, ?, '1-0-dev1', 'never_opened')
+        """,
+        ("C09J9G50PSQ", "1760000000.000001", "1762500000.000099"),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    st = repo.stats(
+        "legora",
+        since="2025-11-01T00:00:00Z",
+        until="2025-12-01T00:00:00Z",
+        detail=True,
+    )
+    assert st["missing_replies"]["min"] == 4 + 1
+    assert st["missing_replies"]["max"] == 4 + 5
+    assert st["older_threads_active"] == 1
+    assert isinstance(st["missing_replies"].get("detail"), list)
+    assert len(st["missing_replies"]["detail"]) >= 2
+    repo.close()
+
+
+def test_exclude_system_subtypes_filters_threads_and_always_counts_system(
+    tmp_path: Path,
+) -> None:
+    """system_subtype_messages always counted; exclude flag filters threads_started."""
+    repo = SqliteRepository(tmp_path / "sys.db")
+    _setup(repo)
+
+    def _ingest(ts: str, text: str, *, subtype: str | None = None, **kw: object) -> None:
+        obs = _msg("C09J9G50PSQ", ts, text, **kw)  # type: ignore[arg-type]
+        if subtype:
+            obs.subtype = subtype
+            obs.raw["subtype"] = subtype
+            obs.content_sha256 = content_sha256(obs.raw)
+        repo.ingest_observation(
+            obs,
+            device_id="dev1",
+            snapshot_id="snap1",
+            state_sha256="s",
+            seen_at="2026-11-15T00:00:00Z",
+            hlc="9-0-dev1",
+        )
+
+    _ingest("1794000000.000001", "hello")
+    _ingest("1794000001.000002", "join", subtype="channel_join", reply_count=0)
+    _ingest(
+        "1794000002.000003",
+        "thread",
+        reply_count=2,
+        latest_reply="1794000003.000004",
+    )
+
+    st = repo.stats(
+        "legora",
+        since="2026-11-01T00:00:00Z",
+        until="2026-12-01T00:00:00Z",
+    )
+    assert st["system_subtype_messages"] >= 1
+    st_ex = repo.stats(
+        "legora",
+        since="2026-11-01T00:00:00Z",
+        until="2026-12-01T00:00:00Z",
+        exclude_system_subtypes=True,
+    )
+    assert st_ex["system_subtype_messages"] >= 1
+    assert st_ex["top_level"] < st["top_level"]
+    # channel_join standalone excluded from threads when flag set
+    assert st_ex["threads_started"]["no_replies"] < st["threads_started"]["no_replies"] or (
+        st_ex["threads_started"]["no_replies"] == 0
+    )
     repo.close()
 
 
