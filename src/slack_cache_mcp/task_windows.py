@@ -39,33 +39,22 @@ def _vbs_embed(value: str) -> str:
     return value.replace('"', '""')
 
 
-def _vbs_quoted_argv_expr(argv: list[str]) -> str:
-    """Build a VBS expression that concatenates Chr(34)-quoted argv elements.
-
-    Each argument is always quoted so paths with spaces or apostrophes round-trip
-    through ``WScript.Shell.Run`` without depending on nested PowerShell quoting.
-    """
-    parts: list[str] = []
-    for i, arg in enumerate(argv):
-        piece = f'Chr(34) & "{_vbs_embed(arg)}" & Chr(34)'
-        if i == 0:
-            parts.append(piece)
-        else:
-            parts.append(f'" " & {piece}')
-    return " & ".join(parts)
-
-
 def generate_vbs_launcher(*, argv: list[str], work: str) -> str:
     """Generate a wscript GUI-host launcher that runs argv with no console window.
 
     ``wscript.exe`` is a GUI-subsystem binary (no console allocation). ``Run`` with
     window style ``0`` keeps the child hidden; launch failures exit nonzero so
     Task Scheduler ``RestartOnFailure`` can apply.
+
+    The child command line is built with ``subprocess.list2cmdline`` so Windows
+    argv rules (spaces, embedded quotes, trailing backslashes like ``D:\\``)
+    round-trip correctly, then embedded as a VBS string literal.
     """
     if not argv:
         raise ValueError("argv must be non-empty")
-    cmd_expr = _vbs_quoted_argv_expr(argv)
+    cmdline = subprocess.list2cmdline(argv)
     work_lit = _vbs_embed(work)
+    cmd_lit = _vbs_embed(cmdline)
     return (
         "Option Explicit\r\n"
         "Dim sh, rc, cmd\r\n"
@@ -74,13 +63,20 @@ def generate_vbs_launcher(*, argv: list[str], work: str) -> str:
         "If Err.Number <> 0 Then WScript.Quit 1\r\n"
         f'sh.CurrentDirectory = "{work_lit}"\r\n'
         "If Err.Number <> 0 Then WScript.Quit 1\r\n"
-        f"cmd = {cmd_expr}\r\n"
+        f'cmd = "{cmd_lit}"\r\n'
         "If Err.Number <> 0 Then WScript.Quit 1\r\n"
         "' Window style 0 = hidden; WaitOnReturn True\r\n"
         "rc = sh.Run(cmd, 0, True)\r\n"
         "If Err.Number <> 0 Then WScript.Quit 1\r\n"
         "WScript.Quit rc\r\n"
     )
+
+
+def write_vbs_launcher(path: Path, *, argv: list[str], work: str) -> None:
+    """Write launcher as UTF-16 LE with BOM (required by Windows Script Host)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # encoding="utf-16" => LE + BOM on Windows/CPython.
+    path.write_text(generate_vbs_launcher(argv=argv, work=work), encoding="utf-16")
 
 
 def _daemon_argv(command: list[str] | None, data_dir: Path | None) -> tuple[list[str], str]:
@@ -176,9 +172,8 @@ def install_task(*, data_dir: Path | None = None, command: list[str] | None = No
         return {"ok": False, "error": "windows_only"}
     argv, work = _daemon_argv(command, data_dir)
     scripts_dir = default_scripts_dir()
-    scripts_dir.mkdir(parents=True, exist_ok=True)
     launcher_path = scripts_dir / LAUNCHER_NAME
-    launcher_path.write_text(generate_vbs_launcher(argv=argv, work=work), encoding="utf-8")
+    write_vbs_launcher(launcher_path, argv=argv, work=work)
     xml = generate_task_xml(command=command, data_dir=data_dir, launcher_path=launcher_path)
     with tempfile.NamedTemporaryFile(
         "w", suffix=".xml", delete=False, encoding="utf-16"

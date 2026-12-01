@@ -15,7 +15,11 @@ from slack_cache_mcp.config import load_settings
 from slack_cache_mcp.crypto_spike import run_encryption_spike
 from slack_cache_mcp.daemon import run_daemon
 from slack_cache_mcp.pipeline import run_snapshot_once
-from slack_cache_mcp.task_windows import generate_task_xml, generate_vbs_launcher
+from slack_cache_mcp.task_windows import (
+    generate_task_xml,
+    generate_vbs_launcher,
+    write_vbs_launcher,
+)
 from tests.fixture_gen.build_profile import build_synthetic_profile
 
 
@@ -85,43 +89,55 @@ def test_task_xml_quotes_spaced_launcher_and_data_dir() -> None:
 
 
 def test_vbs_launcher_quotes_spaces_and_apostrophes() -> None:
-    vbs = generate_vbs_launcher(
-        argv=[
-            r"C:\Program Files\app\slackcache.exe",
-            "daemon",
-            "--ensure-single",
-            "--data-dir",
-            r"D:\O'Brien Data",
-        ],
-        work=r"C:\Program Files\app",
-    )
+    argv = [
+        r"C:\Program Files\app\slackcache.exe",
+        "daemon",
+        "--ensure-single",
+        "--data-dir",
+        r"D:\O'Brien Data",
+        "D:\\",
+    ]
+    vbs = generate_vbs_launcher(argv=argv, work=r"C:\Program Files\app")
+    # list2cmdline serialization is embedded (not naive per-arg Chr(34) wrapping).
+    assert subprocess.list2cmdline(argv).replace('"', '""') in vbs
     assert "Program Files" in vbs
     assert "O'Brien Data" in vbs
-    assert "Chr(34)" in vbs
     assert "sh.Run(cmd, 0, True)" in vbs
     assert "If Err.Number <> 0 Then WScript.Quit 1" in vbs
     assert "WScript.Quit rc" in vbs
 
 
 @pytest.mark.skipif(sys.platform != "win32" or not shutil.which("wscript.exe"), reason="Windows wscript only")
-def test_vbs_launcher_roundtrip_success_and_missing_exe(tmp_path: Path) -> None:
-    """Execute the GUI-host launcher: spaced paths succeed; missing exe exits nonzero."""
-    work = tmp_path / "Program Files" / "app"
+def test_vbs_launcher_roundtrip_argv_exit_and_encoding(tmp_path: Path) -> None:
+    """Execute UTF-16 VBS launcher: argv round-trip, nonzero child exit, missing exe."""
+    import json
+
+    # Non-ASCII + spaces in both work and launcher directories (WSH needs UTF-16 BOM).
+    work = tmp_path / "Program Files" / "José App"
     work.mkdir(parents=True)
-    marker = tmp_path / "ok.txt"
-    script = work / "write_ok.py"
+    out_path = tmp_path / "argv.json"
+    script = work / "dump_argv.py"
     script.write_text(
-        "from pathlib import Path\n"
-        f"Path(r'''{marker}''').write_text('ok', encoding='utf-8')\n",
+        "import ctypes, json, sys\n"
+        "hwnd = ctypes.windll.kernel32.GetConsoleWindow()\n"
+        "vis = bool(ctypes.windll.user32.IsWindowVisible(hwnd)) if hwnd else False\n"
+        f"json.dump({{'argv': sys.argv[1:], 'hwnd': int(hwnd), 'visible': vis}}, "
+        f"open(r'''{out_path}''', 'w', encoding='utf-8'))\n"
+        "raise SystemExit(int(sys.argv[1]) if sys.argv[1:] and sys.argv[1].isdigit() else 0)\n",
         encoding="utf-8",
     )
-    vbs_dir = tmp_path / "User Space"
-    vbs_dir.mkdir()
+    vbs_dir = tmp_path / "User Space" / "José"
+    expected_args = ["0", "--data-dir", "D:\\", 'quote"me', "café"]
     vbs_path = vbs_dir / "daemon-silent.vbs"
-    vbs_path.write_text(
-        generate_vbs_launcher(argv=[sys.executable, str(script)], work=str(work)),
-        encoding="utf-8",
+    write_vbs_launcher(
+        vbs_path,
+        argv=[sys.executable, str(script), *expected_args],
+        work=str(work),
     )
+    # BOM-marked UTF-16 LE
+    raw = vbs_path.read_bytes()
+    assert raw[:2] == b"\xff\xfe"
+
     ok = subprocess.run(
         ["wscript.exe", "//nologo", "//B", str(vbs_path)],
         check=False,
@@ -129,12 +145,31 @@ def test_vbs_launcher_roundtrip_success_and_missing_exe(tmp_path: Path) -> None:
         text=True,
     )
     assert ok.returncode == 0
-    assert marker.read_text(encoding="utf-8") == "ok"
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+    assert payload["argv"] == expected_args
+    # wscript GUI host + Run window style 0: child must not show a visible console.
+    assert payload["visible"] is False
+
+    # Child nonzero exit must propagate through wscript.
+    vbs_fail = vbs_dir / "fail.vbs"
+    write_vbs_launcher(
+        vbs_fail,
+        argv=[sys.executable, str(script), "7"],
+        work=str(work),
+    )
+    failed = subprocess.run(
+        ["wscript.exe", "//nologo", "//B", str(vbs_fail)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert failed.returncode == 7
 
     bad_path = vbs_dir / "missing.vbs"
-    bad_path.write_text(
-        generate_vbs_launcher(argv=[str(tmp_path / "missing.exe"), "daemon"], work=str(work)),
-        encoding="utf-8",
+    write_vbs_launcher(
+        bad_path,
+        argv=[str(tmp_path / "missing.exe"), "daemon"],
+        work=str(work),
     )
     bad = subprocess.run(
         ["wscript.exe", "//nologo", "//B", str(bad_path)],
