@@ -52,6 +52,11 @@ def test_task_xml_contains_daemon() -> None:
     assert "--ensure-single" in xml
     assert "IgnoreNew" in xml
     assert "PT5M" in xml
+    # Silent install: hidden task + hidden PowerShell + CreateNoWindow child.
+    assert "<Hidden>true</Hidden>" in xml
+    assert "powershell.exe" in xml
+    assert "WindowStyle Hidden" in xml
+    assert "CreateNoWindow=$true" in xml
 
 
 def test_encryption_spike_decision() -> None:

@@ -24,22 +24,46 @@ def _slackcache_command() -> list[str]:
     return [sys.executable, "-m", "slack_cache_mcp.cli"]
 
 
+def _ps_single_quote(value: str) -> str:
+    """Escape a string for inclusion inside a PowerShell single-quoted literal."""
+    return value.replace("'", "''")
+
+
 def generate_task_xml(*, command: list[str] | None = None, data_dir: Path | None = None) -> str:
-    """Generate Task Scheduler XML (At log on + 5-minute repetition watchdog)."""
+    """Generate Task Scheduler XML (At log on + 5-minute repetition watchdog).
+
+    Action launches via hidden PowerShell and starts the daemon with
+    CreateNoWindow so console-subsystem Python/uv never flash a terminal.
+    """
     cmd = command or _slackcache_command()
-    # schtasks Action: Command + Arguments
     exe = cmd[0]
     args = list(cmd[1:]) + ["daemon", "--ensure-single"]
     if data_dir is not None:
         args.extend(["--data-dir", str(data_dir)])
-    # Use Windows-aware quoting rules for Task Scheduler argument serialization.
+    # Use Windows-aware quoting rules for the child process argument string.
     args_s = subprocess.list2cmdline(args)
-    # Working directory = parent of exe when possible
     work = str(Path(exe).resolve().parent)
+
+    # PowerShell payload uses only single-quoted path/arg literals so the
+    # outer -Command "..." quoting stays stable and --ensure-single remains
+    # visible in the task XML for tests/operators.
+    ps_command = (
+        "$psi=New-Object System.Diagnostics.ProcessStartInfo;"
+        f"$psi.FileName='{_ps_single_quote(exe)}';"
+        f"$psi.Arguments='{_ps_single_quote(args_s)}';"
+        f"$psi.WorkingDirectory='{_ps_single_quote(work)}';"
+        "$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true;"
+        "$p=[System.Diagnostics.Process]::Start($psi);$p.WaitForExit();exit $p.ExitCode"
+    )
+    powershell_args = (
+        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden "
+        f'-Command "{ps_command}"'
+    )
+
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>slack-cache-mcp continuous offline archive daemon</Description>
+    <Description>slack-cache-mcp continuous offline archive daemon (silent / no console)</Description>
     <URI>\\{TASK_NAME}</URI>
   </RegistrationInfo>
   <Triggers>
@@ -70,7 +94,7 @@ def generate_task_xml(*, command: list[str] | None = None, data_dir: Path | None
     </IdleSettings>
     <AllowStartOnDemand>true</AllowStartOnDemand>
     <Enabled>true</Enabled>
-    <Hidden>false</Hidden>
+    <Hidden>true</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
@@ -82,8 +106,8 @@ def generate_task_xml(*, command: list[str] | None = None, data_dir: Path | None
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>{escape(exe)}</Command>
-      <Arguments>{escape(args_s)}</Arguments>
+      <Command>powershell.exe</Command>
+      <Arguments>{escape(powershell_args)}</Arguments>
       <WorkingDirectory>{escape(work)}</WorkingDirectory>
     </Exec>
   </Actions>
