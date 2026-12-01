@@ -124,6 +124,7 @@ def _attachment_visible_text(attachments: Any, *, include_fallback: bool = False
     parts: list[str] = []
     if not isinstance(attachments, list):
         return ""
+    keys: tuple[str, ...]
     if include_fallback:
         keys = ("fallback", "text", "title", "pretext")
     else:
