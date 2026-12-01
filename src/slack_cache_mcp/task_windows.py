@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import os
 import shutil
 import subprocess
 import sys
@@ -11,6 +13,7 @@ from typing import Any
 from xml.sax.saxutils import escape
 
 TASK_NAME = "slackcache-daemon"
+LAUNCHER_NAME = "daemon-silent.vbs"
 
 
 def _slackcache_command() -> list[str]:
@@ -24,22 +27,116 @@ def _slackcache_command() -> list[str]:
     return [sys.executable, "-m", "slack_cache_mcp.cli"]
 
 
-def generate_task_xml(*, command: list[str] | None = None, data_dir: Path | None = None) -> str:
-    """Generate Task Scheduler XML (At log on + 5-minute repetition watchdog)."""
-    cmd = command or _slackcache_command()
-    # schtasks Action: Command + Arguments
+def default_scripts_dir() -> Path:
+    """Stable per-user scripts dir for the silent daemon launcher."""
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        return Path(local) / "slackcache" / "scripts"
+    return Path.home() / "AppData" / "Local" / "slackcache" / "scripts"
+
+
+def _ps_single_quote(value: str) -> str:
+    """Escape a string for inclusion inside a PowerShell single-quoted literal."""
+    return value.replace("'", "''")
+
+
+def _encoded_powershell(argv: list[str], work: str) -> str:
+    """Base64 UTF-16LE PowerShell that starts argv with CreateNoWindow.
+
+    Paths live only inside the encoded payload (single-quoted), so neither
+    ``WScript.Shell.Run`` env-expansion nor outer cmdline quoting can corrupt
+    spaces, trailing backslashes, apostrophes, or literal ``%VAR%`` tokens.
+    """
+    if not argv:
+        raise ValueError("argv must be non-empty")
+    exe = argv[0]
+    args_s = subprocess.list2cmdline(argv[1:])
+    ps = (
+        "$ErrorActionPreference='Stop';"
+        "$psi=New-Object System.Diagnostics.ProcessStartInfo;"
+        f"$psi.FileName='{_ps_single_quote(exe)}';"
+        f"$psi.Arguments='{_ps_single_quote(args_s)}';"
+        f"$psi.WorkingDirectory='{_ps_single_quote(work)}';"
+        "$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true;"
+        "try{"
+        "$p=[System.Diagnostics.Process]::Start($psi);"
+        "if($null -eq $p){exit 1};"
+        "$p.WaitForExit();"
+        "exit $p.ExitCode"
+        "}catch{exit 1}"
+    )
+    return base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+
+
+def generate_vbs_launcher(*, argv: list[str], work: str) -> str:
+    """Generate a wscript GUI-host launcher that runs argv with no console window.
+
+    ``wscript.exe`` is GUI-subsystem (no console). It starts hidden PowerShell via
+    ``Run(..., 0, True)`` with ``-EncodedCommand`` only (no ``%`` in the outer
+    command line), and PowerShell starts the real child with ``CreateNoWindow``.
+    Launch failures exit nonzero so Task Scheduler ``RestartOnFailure`` can apply.
+    """
+    encoded = _encoded_powershell(argv, work)
+    # Outer command is fixed-shape + base64 => no %VAR% for Shell.Run to expand.
+    cmd = f"powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}"
+    # VBS string: only need to escape double quotes (base64 has none).
+    cmd_lit = cmd.replace('"', '""')
+    return (
+        "Option Explicit\r\n"
+        "Dim sh, rc, cmd\r\n"
+        "On Error Resume Next\r\n"
+        'Set sh = CreateObject("WScript.Shell")\r\n'
+        "If Err.Number <> 0 Then WScript.Quit 1\r\n"
+        f'cmd = "{cmd_lit}"\r\n'
+        "If Err.Number <> 0 Then WScript.Quit 1\r\n"
+        "' Window style 0 = hidden; WaitOnReturn True\r\n"
+        "rc = sh.Run(cmd, 0, True)\r\n"
+        "If Err.Number <> 0 Then WScript.Quit 1\r\n"
+        "WScript.Quit rc\r\n"
+    )
+
+
+def write_vbs_launcher(path: Path, *, argv: list[str], work: str) -> None:
+    """Write launcher as UTF-16 LE with BOM (safe for WSH; payload is ASCII-base64)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(generate_vbs_launcher(argv=argv, work=work), encoding="utf-16")
+
+
+def _daemon_argv(command: list[str] | None, data_dir: Path | None) -> tuple[list[str], str]:
+    cmd = list(command or _slackcache_command())
     exe = cmd[0]
-    args = list(cmd[1:]) + ["daemon", "--ensure-single"]
+    argv = cmd + ["daemon", "--ensure-single"]
     if data_dir is not None:
-        args.extend(["--data-dir", str(data_dir)])
-    # Use Windows-aware quoting rules for Task Scheduler argument serialization.
-    args_s = subprocess.list2cmdline(args)
-    # Working directory = parent of exe when possible
+        argv.extend(["--data-dir", str(data_dir)])
     work = str(Path(exe).resolve().parent)
+    return argv, work
+
+
+def generate_task_xml(
+    *,
+    command: list[str] | None = None,
+    data_dir: Path | None = None,
+    launcher_path: Path | None = None,
+) -> str:
+    """Generate Task Scheduler XML (At log on + 5-minute repetition watchdog).
+
+    Action runs ``wscript.exe`` (GUI subsystem) against a VBS launcher so neither
+    the host nor the console-subsystem daemon child flashes a terminal. The VBS
+    content is written by ``install_task`` (see ``generate_vbs_launcher``).
+    """
+    argv, work = _daemon_argv(command, data_dir)
+    launcher = Path(launcher_path) if launcher_path is not None else default_scripts_dir() / LAUNCHER_NAME
+    wscript_args = subprocess.list2cmdline(["//nologo", "//B", str(launcher)])
+    argv_s = subprocess.list2cmdline(argv)
+    description = (
+        "slack-cache-mcp continuous offline archive daemon (silent / no console); "
+        f"runs: {argv_s}"
+    )
+
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>slack-cache-mcp continuous offline archive daemon</Description>
+    <Description>{escape(description)}</Description>
     <URI>\\{TASK_NAME}</URI>
   </RegistrationInfo>
   <Triggers>
@@ -70,7 +167,7 @@ def generate_task_xml(*, command: list[str] | None = None, data_dir: Path | None
     </IdleSettings>
     <AllowStartOnDemand>true</AllowStartOnDemand>
     <Enabled>true</Enabled>
-    <Hidden>false</Hidden>
+    <Hidden>true</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
@@ -82,9 +179,9 @@ def generate_task_xml(*, command: list[str] | None = None, data_dir: Path | None
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>{escape(exe)}</Command>
-      <Arguments>{escape(args_s)}</Arguments>
-      <WorkingDirectory>{escape(work)}</WorkingDirectory>
+      <Command>wscript.exe</Command>
+      <Arguments>{escape(wscript_args)}</Arguments>
+      <WorkingDirectory>{escape(str(launcher.parent))}</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>
@@ -94,7 +191,11 @@ def generate_task_xml(*, command: list[str] | None = None, data_dir: Path | None
 def install_task(*, data_dir: Path | None = None, command: list[str] | None = None) -> dict[str, Any]:
     if sys.platform != "win32":
         return {"ok": False, "error": "windows_only"}
-    xml = generate_task_xml(command=command, data_dir=data_dir)
+    argv, work = _daemon_argv(command, data_dir)
+    scripts_dir = default_scripts_dir()
+    launcher_path = scripts_dir / LAUNCHER_NAME
+    write_vbs_launcher(launcher_path, argv=argv, work=work)
+    xml = generate_task_xml(command=command, data_dir=data_dir, launcher_path=launcher_path)
     with tempfile.NamedTemporaryFile(
         "w", suffix=".xml", delete=False, encoding="utf-16"
     ) as fh:
@@ -113,6 +214,7 @@ def install_task(*, data_dir: Path | None = None, command: list[str] | None = No
             "stdout": (proc.stdout or "").strip(),
             "stderr": (proc.stderr or "").strip(),
             "task": TASK_NAME,
+            "launcher": str(launcher_path),
         }
     finally:
         xml_path.unlink(missing_ok=True)
