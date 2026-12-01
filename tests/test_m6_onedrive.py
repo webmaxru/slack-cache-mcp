@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 from slack_cache_mcp.domain.models import Channel, MessageObservation, Workspace
+from slack_cache_mcp.ingest.hashing import content_sha256
 from slack_cache_mcp.ingest.hlc import HLC
 from slack_cache_mcp.store.sqlite.repo import SqliteRepository
 from slack_cache_mcp.sync.bundle import (
@@ -131,6 +132,7 @@ def _seed_one_message(repo: SqliteRepository, *, device_id: str) -> None:
         seen,
         device_id=device_id,
     )
+    raw = {"ts": "1700000000.000100", "text": "hello from A", "user": "U1"}
     obs = MessageObservation(
         channel_id="C1",
         ts="1700000000.000100",
@@ -140,13 +142,13 @@ def _seed_one_message(repo: SqliteRepository, *, device_id: str) -> None:
         subtype=None,
         text="hello from A",
         search_text="hello from A",
-        content_sha256="sha-a1",
+        content_sha256=content_sha256(raw),
         edited_ts=None,
         is_deletion=False,
         is_partial=False,
         source="redux.messages",
         source_rank=100,
-        raw={"ts": "1700000000.000100", "text": "hello from A", "user": "U1"},
+        raw=raw,
     )
     repo.ingest_observation(
         obs,

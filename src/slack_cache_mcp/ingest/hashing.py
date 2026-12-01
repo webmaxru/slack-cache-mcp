@@ -275,14 +275,18 @@ def search_text_from_message(msg: Mapping[str, Any]) -> str:
 
 
 def text_fallback_from_message(msg: Mapping[str, Any]) -> str:
-    """Prefer ``text``; else first non-empty blocks/attachments visible text."""
+    """Prefer ``text``; else first non-empty blocks/attachments visible text.
+
+    Display path includes attachment ``fallback`` so attachment-only messages
+    keep a body; content hashing still omits fallback via the default.
+    """
     text = msg.get("text")
     if isinstance(text, str) and text:
         return text
     blocks_text = _blocks_visible_text(msg.get("blocks"))
     if blocks_text:
         return blocks_text
-    att_text = _attachment_visible_text(msg.get("attachments"))
+    att_text = _attachment_visible_text(msg.get("attachments"), include_fallback=True)
     if att_text:
         return att_text
     return text if isinstance(text, str) else ""

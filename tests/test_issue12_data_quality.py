@@ -8,13 +8,15 @@ from pathlib import Path
 
 from slack_cache_mcp.desktop.chromium.leveldb_records import decode_record_value
 from slack_cache_mcp.desktop.slack.redux import extract_files, observation_from_message
-from slack_cache_mcp.domain.models import Channel, Workspace
+from slack_cache_mcp.domain.models import Channel, FileMeta, Workspace
 from slack_cache_mcp.ingest.hashing import (
     content_kind_from_message,
     content_sha256,
     search_text_from_message,
+    text_fallback_from_message,
 )
 from slack_cache_mcp.store.sqlite.repo import SqliteRepository
+from slack_cache_mcp.sync.apply import apply_change_rows
 
 
 def test_hash_ignores_volatile_edited_and_block_noise() -> None:
@@ -617,4 +619,385 @@ def test_message_version_rehash_dedupe_migration(tmp_path: Path) -> None:
     assert cur["current_sha256"] == new_sha
     assert int(cur["version_count"]) == 1
     assert repo.get_meta("message_version_rehash_dedupe_v7") == "1"
+    repo.close()
+
+
+def test_text_fallback_includes_attachment_fallback() -> None:
+    """Display text keeps attachment fallback; hashing still ignores it."""
+    msg = {
+        "ts": "1.0",
+        "user": "U1",
+        "text": "",
+        "attachments": [{"fallback": "Shared a file", "title": ""}],
+    }
+    assert text_fallback_from_message(msg) == "Shared a file"
+    # Hashing ignores fallback-only attachments (no attachments_text key).
+    assert content_sha256(msg) == content_sha256(
+        {"ts": "1.0", "user": "U1", "text": "", "attachments": [{"fallback": "other"}]}
+    )
+
+
+def test_partial_file_ref_preserves_existing_metadata(tmp_path: Path) -> None:
+    """ID-only reproject must not erase previously stored file raw_json / columns."""
+    repo = SqliteRepository(tmp_path / "files.db")
+    repo.upsert_device("dev1", "test")
+    repo.upsert_source("src1", "dev1", "desktop", "/tmp/x", None)
+    repo.begin_snapshot("snap1", "src1", "test")
+    repo.upsert_workspace(
+        Workspace(
+            workspace_key="E0AAXJ1125B",
+            team_id="T1",
+            enterprise_id="E0AAXJ1125B",
+            name="LEGORA",
+            domain="legora",
+            self_user_id="U1",
+            self_is_guest=False,
+            raw={},
+        ),
+        "1-0-dev1",
+        "2026-11-01T00:00:00Z",
+        device_id="dev1",
+    )
+    repo.upsert_channel(
+        Channel(
+            channel_id="C09J9G50PSQ",
+            workspace_key="E0AAXJ1125B",
+            context_team_id=None,
+            name="general",
+            kind="channel",
+            is_ext_shared=False,
+            is_archived=False,
+            is_member=True,
+            topic=None,
+            purpose=None,
+            im_user_id=None,
+            raw={},
+        ),
+        "1-0-dev1",
+        "2026-11-01T00:00:00Z",
+        device_id="dev1",
+    )
+    full = {
+        "id": "F1",
+        "name": "doc.pdf",
+        "title": "doc",
+        "user": "U9",
+        "mimetype": "application/pdf",
+        "filetype": "pdf",
+        "size": 42,
+        "url_private": "https://files.example/doc.pdf",
+    }
+    repo.upsert_file(
+        FileMeta(
+            file_id="F1",
+            workspace_key="E0AAXJ1125B",
+            user_id="U9",
+            name="doc.pdf",
+            title="doc",
+            mimetype="application/pdf",
+            filetype="pdf",
+            size=42,
+            preview_text=None,
+            raw=full,
+            created=1700000000.0,
+        ),
+        "1-0-dev1",
+        "2026-11-01T00:00:00Z",
+    )
+    # Message with only file_ids (no files[] metadata) — must merge, not wipe.
+    msg = {
+        "ts": "1794251597.583869",
+        "user": "U1",
+        "text": "see file",
+        "type": "message",
+        "file_ids": ["F1"],
+    }
+    obs = observation_from_message(
+        msg, channel_id="C09J9G50PSQ", workspace_key="E0AAXJ1125B", source="redux.messages"
+    )
+    assert obs is not None
+    repo.ingest_observation(
+        obs,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s",
+        seen_at="2026-11-02T00:00:00Z",
+        hlc="2-0-dev1",
+    )
+    row = repo._conn.execute(
+        "SELECT name, user_id, mimetype, filetype, size, raw_json FROM files WHERE file_id=?",
+        ("F1",),
+    ).fetchone()
+    assert row["name"] == "doc.pdf"
+    assert row["user_id"] == "U9"
+    assert row["mimetype"] == "application/pdf"
+    assert row["filetype"] == "pdf"
+    assert int(row["size"]) == 42
+    stored = json.loads(row["raw_json"])
+    assert stored.get("url_private") == "https://files.example/doc.pdf"
+    repo.close()
+
+
+def test_upsert_file_enriches_nullable_columns(tmp_path: Path) -> None:
+    """ID-only row first, then full metadata must fill previously NULL columns."""
+    repo = SqliteRepository(tmp_path / "enrich.db")
+    repo.upsert_file(
+        FileMeta(
+            file_id="F2",
+            workspace_key="E0AAXJ1125B",
+            user_id=None,
+            name=None,
+            title=None,
+            mimetype=None,
+            filetype=None,
+            size=None,
+            preview_text=None,
+            raw={"id": "F2"},
+            created=None,
+        ),
+        "1-0-dev1",
+        "2026-11-01T00:00:00Z",
+    )
+    repo.upsert_file(
+        FileMeta(
+            file_id="F2",
+            workspace_key="E0AAXJ1125B",
+            user_id="U2",
+            name="x.png",
+            title="x",
+            mimetype="image/png",
+            filetype="png",
+            size=99,
+            preview_text=None,
+            raw={
+                "id": "F2",
+                "user": "U2",
+                "name": "x.png",
+                "mimetype": "image/png",
+                "filetype": "png",
+                "size": 99,
+            },
+            created=1700000001.0,
+        ),
+        "2-0-dev1",
+        "2026-11-02T00:00:00Z",
+    )
+    row = repo._conn.execute(
+        "SELECT user_id, name, mimetype, filetype, size FROM files WHERE file_id=?",
+        ("F2",),
+    ).fetchone()
+    assert row["user_id"] == "U2"
+    assert row["name"] == "x.png"
+    assert row["mimetype"] == "image/png"
+    assert row["filetype"] == "png"
+    assert int(row["size"]) == 99
+    repo.close()
+
+
+def test_rehash_migration_reprojects_unchanged_hashes(tmp_path: Path) -> None:
+    """Legacy empty messages with already-canonical hashes still reproject."""
+    repo = SqliteRepository(tmp_path / "reproj.db")
+    repo._conn.execute("DELETE FROM meta WHERE key LIKE 'message_version_rehash_dedupe_v7%'")
+    repo.upsert_device("dev1", "test")
+    repo.upsert_source("src1", "dev1", "desktop", "/tmp/x", None)
+    repo.begin_snapshot("snap1", "src1", "test")
+    repo.upsert_workspace(
+        Workspace(
+            workspace_key="E0AAXJ1125B",
+            team_id="T1",
+            enterprise_id="E0AAXJ1125B",
+            name="LEGORA",
+            domain="legora",
+            self_user_id="U1",
+            self_is_guest=False,
+            raw={},
+        ),
+        "1-0-dev1",
+        "2026-11-01T00:00:00Z",
+        device_id="dev1",
+    )
+    repo.upsert_channel(
+        Channel(
+            channel_id="C09J9G50PSQ",
+            workspace_key="E0AAXJ1125B",
+            context_team_id=None,
+            name="general",
+            kind="channel",
+            is_ext_shared=False,
+            is_archived=False,
+            is_member=True,
+            topic=None,
+            purpose=None,
+            im_user_id=None,
+            raw={},
+        ),
+        "1-0-dev1",
+        "2026-11-01T00:00:00Z",
+        device_id="dev1",
+    )
+    raw = {"ts": "1794251597.583869", "user": "U1", "text": "", "type": "message"}
+    sha = content_sha256(raw)
+    repo._conn.execute(
+        """
+        INSERT INTO message_versions(
+          channel_id, ts, content_sha256, edited_ts, is_deletion, is_partial,
+          source_rank, user_id, thread_ts, subtype, text, search_text, raw_json,
+          first_seen, last_seen
+        ) VALUES (?, ?, ?, NULL, 0, 0, 100, 'U1', NULL, NULL, '', '', ?, ?, ?)
+        """,
+        (
+            "C09J9G50PSQ",
+            "1794251597.583869",
+            sha,
+            json.dumps(raw),
+            "2026-11-01T00:00:00Z",
+            "2026-11-01T00:00:00Z",
+        ),
+    )
+    repo._conn.execute(
+        """
+        INSERT INTO messages(
+          channel_id, ts, ts_num, workspace_key, user_id, thread_ts, is_reply,
+          subtype, text, search_text, current_sha256, version_count, edited_ts,
+          deleted_state, has_files, has_links, content_kind, first_seen, last_seen
+        ) VALUES (?, ?, ?, 'E0AAXJ1125B', 'U1', NULL, 0, NULL, '', '', ?, 1, NULL,
+                  'none', 0, 0, 'empty', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')
+        """,
+        ("C09J9G50PSQ", "1794251597.583869", 1794251597.583869, sha),
+    )
+    repo._conn.commit()
+    repo._backfill_message_version_rehash_dedupe_v7()
+    got = repo.get_message(channel="C09J9G50PSQ", ts="1794251597.583869")
+    assert got is not None
+    assert got["content_kind"] == "unknown_attachment"
+    repo.close()
+
+
+def test_sync_import_canonicalizes_legacy_version_hash(tmp_path: Path) -> None:
+    """Pre-v7 message_version rows rehash on import instead of duplicating."""
+    repo = SqliteRepository(tmp_path / "sync-hash.db")
+    repo.upsert_device("dev1", "test")
+    repo.upsert_source("src1", "dev1", "desktop", "/tmp/x", None)
+    repo.begin_snapshot("snap1", "src1", "test")
+    repo.upsert_workspace(
+        Workspace(
+            workspace_key="W1",
+            team_id="T1",
+            enterprise_id="W1",
+            name="W",
+            domain="w",
+            self_user_id="U1",
+            self_is_guest=False,
+            raw={},
+        ),
+        "1-0-dev1",
+        "2026-11-01T00:00:00Z",
+        device_id="dev1",
+    )
+    repo.upsert_channel(
+        Channel(
+            channel_id="C1",
+            workspace_key="W1",
+            context_team_id=None,
+            name="general",
+            kind="channel",
+            is_ext_shared=False,
+            is_archived=False,
+            is_member=True,
+            topic=None,
+            purpose=None,
+            im_user_id=None,
+            raw={},
+        ),
+        "1-0-dev1",
+        "2026-11-01T00:00:00Z",
+        device_id="dev1",
+    )
+    raw = {"ts": "9.000001", "text": "hello", "user": "U1", "username": "Alice"}
+    new_sha = content_sha256(raw)
+    legacy_sha = hashlib.sha256(b"legacy-pre-v7").hexdigest()
+    assert legacy_sha != new_sha
+    # Local archive already migrated to canonical hash.
+    obs = observation_from_message(
+        raw, channel_id="C1", workspace_key="W1", source="redux.messages"
+    )
+    assert obs is not None
+    repo.ingest_observation(
+        obs,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s",
+        seen_at="2026-11-01T00:00:00Z",
+        hlc="2-0-dev1",
+        write_change_log=False,
+    )
+    assert (
+        repo._conn.execute(
+            "SELECT COUNT(*) AS c FROM message_versions WHERE channel_id='C1' AND ts='9.000001'"
+        ).fetchone()["c"]
+        == 1
+    )
+    stats = apply_change_rows(
+        repo,
+        [
+            {
+                "hlc": "3-0-PEER",
+                "device_id": "PEER1",
+                "entity": "message_version",
+                "entity_key": f"C1|9.000001|{legacy_sha}",
+                "op": "upsert",
+                "payload_json": {
+                    "channel_id": "C1",
+                    "ts": "9.000001",
+                    "workspace_key": "W1",
+                    "content_sha256": legacy_sha,
+                    "edited_ts": None,
+                    "is_deletion": False,
+                    "is_partial": False,
+                    "source_rank": 50,
+                    "user_id": "U1",
+                    "thread_ts": None,
+                    "subtype": None,
+                    "text": "hello",
+                    "search_text": "hello",
+                    "raw": raw,
+                    "source": "sync",
+                    "first_seen": "2026-11-02T00:00:00Z",
+                    "last_seen": "2026-11-02T00:00:00Z",
+                },
+            },
+            {
+                "hlc": "4-0-PEER",
+                "device_id": "PEER1",
+                "entity": "sighting",
+                "entity_key": f"C1|9.000001|{legacy_sha}|PEER1|sync",
+                "op": "upsert",
+                "payload_json": {
+                    "channel_id": "C1",
+                    "ts": "9.000001",
+                    "content_sha256": legacy_sha,
+                    "device_id": "PEER1",
+                    "source": "sync",
+                    "first_seen": "2026-11-02T00:00:00Z",
+                    "last_seen": "2026-11-02T00:00:00Z",
+                    "snapshot_id": "peer",
+                    "state_sha256": "peer",
+                },
+            },
+        ],
+    )
+    assert stats["failed"] == 0
+    vers = repo._conn.execute(
+        "SELECT content_sha256 FROM message_versions WHERE channel_id='C1' AND ts='9.000001'"
+    ).fetchall()
+    assert len(vers) == 1
+    assert vers[0]["content_sha256"] == new_sha
+    sight = repo._conn.execute(
+        """
+        SELECT content_sha256 FROM message_sightings
+        WHERE channel_id='C1' AND ts='9.000001' AND device_id='PEER1'
+        """
+    ).fetchone()
+    assert sight is not None
+    assert sight["content_sha256"] == new_sha
     repo.close()

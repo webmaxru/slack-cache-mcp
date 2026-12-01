@@ -580,6 +580,112 @@ def test_reply_count_zero_with_users_ignored(tmp_path: Path) -> None:
     repo.close()
 
 
+def test_first_observation_zero_count_preserves_reply_users(tmp_path: Path) -> None:
+    """Sole observation with reply_count=0 + users must not drop users / no_replies."""
+    repo = SqliteRepository(tmp_path / "zero-only-users.db")
+    _setup(repo)
+    root_ts = "1794838264.782029"
+    zero = _msg("C09J9G50PSQ", root_ts, "root", reply_count=0)
+    zero.reply_users = ["U2", "U3"]
+    zero.raw["reply_count"] = 0
+    zero.raw["reply_users"] = ["U2", "U3"]
+    zero.content_sha256 = content_sha256(zero.raw)
+    repo.ingest_observation(
+        zero,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s",
+        seen_at="2026-11-21T12:00:00Z",
+        hlc="2-0-dev1",
+    )
+    thr = repo.get_thread("C09J9G50PSQ", root_ts)
+    assert thr["coverage_state"] != "no_replies"
+    row = repo._conn.execute(  # noqa: SLF001
+        "SELECT reply_users_json FROM threads WHERE channel_id=? AND thread_ts=?",
+        ("C09J9G50PSQ", root_ts),
+    ).fetchone()
+    assert json.loads(row["reply_users_json"]) == ["U2", "U3"]
+    st = repo.stats(
+        "legora",
+        since="2026-11-01T00:00:00Z",
+        until="2026-12-01T00:00:00Z",
+    )
+    assert st["threads_started"]["total"] >= 1
+    repo.close()
+
+
+def test_captured_floor_applies_on_first_reply_projection(tmp_path: Path) -> None:
+    """First captured reply must raise reported via post-projection coverage refresh."""
+    repo = SqliteRepository(tmp_path / "floor.db")
+    _setup(repo)
+    root_ts = "1794838264.782029"
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", root_ts, "root", reply_count=0),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s",
+        seen_at="2026-11-20T12:00:00Z",
+        hlc="2-0-dev1",
+    )
+    thr0 = repo.get_thread("C09J9G50PSQ", root_ts)
+    assert int(thr0["reply_count_reported"] or 0) == 0
+    reply = _msg(
+        "C09J9G50PSQ",
+        "1794838265.000001",
+        "reply",
+        thread_ts=root_ts,
+    )
+    repo.ingest_observation(
+        reply,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at="2026-11-20T12:01:00Z",
+        hlc="3-0-dev1",
+    )
+    thr = repo.get_thread("C09J9G50PSQ", root_ts)
+    assert int(thr["replies_captured"] or 0) == 1
+    assert int(thr["reply_count_reported"] or 0) == 1
+    assert thr.get("count_source") == "captured_floor"
+    assert thr["coverage_state"] == "complete"
+    repo.close()
+
+
+def test_missing_max_includes_proven_uncaptured_last_reply(tmp_path: Path) -> None:
+    """Older thread with reported=0 + in-window uncaptured last_reply → max≥1."""
+    repo = SqliteRepository(tmp_path / "missing-max.db")
+    _setup(repo)
+    # Older root; ignored zero count; last_reply in November window, not captured.
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO threads(
+          channel_id, thread_ts, reply_count_reported, replies_captured,
+          subscribed, last_reply_ts, updated_hlc, coverage_state, reply_users_json
+        ) VALUES (?, ?, 0, 0, NULL, ?, '1-0-dev1', 'never_opened', ?)
+        """,
+        ("C09J9G50PSQ", "1760000000.000001", "1762500000.000099", json.dumps(["U2"])),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    st = repo.stats(
+        "legora",
+        since="2025-11-01T00:00:00Z",
+        until="2025-12-01T00:00:00Z",
+        detail=True,
+    )
+    assert st["missing_replies"]["min"] >= 1
+    assert st["missing_replies"]["max"] >= 1
+    assert st["missing_replies"]["max"] >= st["missing_replies"]["min"]
+    assert st["older_threads_missing_replies"] >= 1
+    older = [
+        d
+        for d in st["missing_replies"]["detail"]
+        if d.get("kind") == "older" and d.get("thread_ts") == "1760000000.000001"
+    ]
+    assert older
+    assert older[0]["missing_max_contrib"] >= 1
+    repo.close()
+
+
 def test_older_threads_active_requires_in_window_evidence(tmp_path: Path) -> None:
     """Lifetime last_reply past ``until`` must not alone mark a thread active."""
     repo = SqliteRepository(tmp_path / "older.db")

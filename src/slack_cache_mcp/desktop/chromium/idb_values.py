@@ -257,11 +257,12 @@ def unwrap(value_bytes: bytes, blob_lookup: BlobLookup | None = None) -> Any:
                 raise ValueError(info.error)
             return val
 
-    # Plain Blink / V8 — try primary then alternate offsets on failure
+    # Plain Blink / V8 — try primary then alternate offsets on failure.
+    # JS null decodes as Python None with error=None; treat that as success.
     info, val = _decode_with_candidates(
         value_bytes, raw_size=len(value_bytes), head_hex=value_bytes[:3].hex(), snappy=False
     )
-    if info.error is None and val is not None:
+    if info.error is None:
         return val
     raise ValueError(info.error or "decode failed")
 

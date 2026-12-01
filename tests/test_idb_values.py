@@ -63,6 +63,15 @@ def test_unwrap_plain_and_snappy() -> None:
     assert unwrap(wrap_idb_snappy(blink))["ok"] is True
 
 
+def test_unwrap_js_null_is_success() -> None:
+    """Decoded JavaScript null (Python None) must not raise ValueError."""
+    blink = wrap_blink_v21(V8Serializer().dumps(None))
+    assert unwrap(blink) is None
+    info, val = decode_blob_bytes(blink)
+    assert info.error is None
+    assert val is None
+
+
 def test_parse_blob_ref_varints() -> None:
     # ff 11 01 80 01 07 → size 128, index 7 (not little-endian uint64)
     raw = bytes.fromhex("ff1101800107")

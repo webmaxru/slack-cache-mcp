@@ -10,6 +10,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from slack_cache_mcp.domain.models import Channel, MessageObservation, Workspace
+from slack_cache_mcp.ingest.hashing import content_sha256
 from slack_cache_mcp.ingest.hlc import HLC, parse_hlc
 from slack_cache_mcp.store.sqlite.repo import SCHEMA_VERSION, SqliteRepository
 from slack_cache_mcp.sync.apply import apply_change_rows
@@ -116,7 +117,8 @@ def _seed_facts(
         seen,
         device_id=device_id,
     )
-    for ts, text, sha in messages:
+    for ts, text, _sha in messages:
+        raw = {"ts": ts, "text": text, "user": "U1"}
         obs = MessageObservation(
             channel_id=channel_id,
             ts=ts,
@@ -126,13 +128,14 @@ def _seed_facts(
             subtype=None,
             text=text,
             search_text=text,
-            content_sha256=sha,
+            # Always use the canonical hash so sync import rehash is a no-op.
+            content_sha256=content_sha256(raw),
             edited_ts=None,
             is_deletion=False,
             is_partial=False,
             source="redux.messages",
             source_rank=100,
-            raw={"ts": ts, "text": text, "user": "U1"},
+            raw=raw,
         )
         repo.ingest_observation(
             obs,

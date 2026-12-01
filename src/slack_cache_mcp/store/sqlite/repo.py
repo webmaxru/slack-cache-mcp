@@ -946,10 +946,16 @@ class SqliteRepository:
         )
 
     def _refresh_thread_coverage(self, channel_id: str, thread_ts: str) -> None:
-        """Recompute replies_captured + coverage_state after projection."""
+        """Recompute replies_captured + coverage_state after projection.
+
+        Also raises ``reply_count_reported`` to the captured floor when replies
+        land before / without a matching observation, so the first captured
+        reply is reflected immediately (ingest and deferred sync projection).
+        """
         row = self._conn.execute(
             """
-            SELECT reply_count_reported, last_reply_ts, reply_users_json FROM threads
+            SELECT reply_count_reported, last_reply_ts, reply_users_json, count_source
+            FROM threads
             WHERE channel_id=? AND thread_ts=?
             """,
             (channel_id, thread_ts),
@@ -967,8 +973,21 @@ class SqliteRepository:
             ).fetchone()["c"]
         )
         reported = row["reply_count_reported"]
+        reported_i = int(reported) if reported is not None else 0
+        count_source = row["count_source"]
+        if captured > reported_i:
+            reported_i = captured
+            count_source = "captured_floor"
+            self._conn.execute(
+                """
+                UPDATE threads
+                SET reply_count_reported=?, count_source=?
+                WHERE channel_id=? AND thread_ts=?
+                """,
+                (reported_i, count_source, channel_id, thread_ts),
+            )
         coverage = _compute_coverage_state(
-            reported,
+            reported_i,
             captured,
             last_reply_ts=row["last_reply_ts"],
             reply_users=_parse_reply_users_json(row["reply_users_json"]),
@@ -1069,7 +1088,6 @@ class SqliteRepository:
                     raw = {}
                 new_sha = _content_sha256(raw)
                 by_new.setdefault(new_sha, []).append(r)
-            touched = False
             for new_sha, group in by_new.items():
                 # Prefer a row that already stores new_sha; else best provenance.
                 keeper = max(
@@ -1125,7 +1143,6 @@ class SqliteRepository:
                         (channel_id, ts, loser["content_sha256"]),
                     )
                     merged += 1
-                    touched = True
                 # Refresh keeper row after merges (sha may still be old).
                 keeper_sha = keeper["content_sha256"]
                 if losers:
@@ -1159,12 +1176,13 @@ class SqliteRepository:
                         (new_sha, channel_id, ts, keeper_sha),
                     )
                     rehashed += 1
-                    touched = True
-            if touched:
-                self.reproject_message(channel_id, ts, commit=False)
+            # Always reproject so empty→unknown_attachment and file upserts apply
+            # even when the content hash was already canonical.
+            self.reproject_message(channel_id, ts, commit=False)
             batch += 1
             if batch % 200 == 0:
                 self._conn.commit()
+        self._rewrite_change_log_content_hashes()
         self._conn.execute(
             """
             INSERT INTO meta(key, value) VALUES ('message_version_rehash_dedupe_v7', '1')
@@ -1258,6 +1276,174 @@ class SqliteRepository:
                     """,
                     (new_sha, channel_id, ts, old_sha, s["device_id"], s["source"]),
                 )
+
+    def resolve_content_sha256(
+        self,
+        channel_id: str,
+        ts: str,
+        incoming_sha: str,
+        *,
+        remap: dict[tuple[str, str, str], str] | None = None,
+    ) -> str:
+        """Map a possibly-legacy content hash onto the canonical local version.
+
+        Used by sync import/export so pre-v7 hashes converge with the v7
+        content_sha256 algorithm instead of recreating duplicate versions.
+        """
+        if remap:
+            mapped = remap.get((channel_id, ts, incoming_sha))
+            if mapped:
+                return mapped
+        exists = self._conn.execute(
+            """
+            SELECT 1 FROM message_versions
+            WHERE channel_id=? AND ts=? AND content_sha256=?
+            """,
+            (channel_id, ts, incoming_sha),
+        ).fetchone()
+        if exists:
+            return incoming_sha
+        rows = self._conn.execute(
+            """
+            SELECT content_sha256, raw_json FROM message_versions
+            WHERE channel_id=? AND ts=?
+            """,
+            (channel_id, ts),
+        ).fetchall()
+        if not rows:
+            return incoming_sha
+        from slack_cache_mcp.ingest.hashing import content_sha256 as _content_sha256
+
+        # Prefer a version whose raw already canonicalizes to incoming_sha
+        # (incoming was computed with the new algorithm against matching raw).
+        for r in rows:
+            try:
+                raw = json.loads(r["raw_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                raw = {}
+            if isinstance(raw, dict) and _content_sha256(raw) == incoming_sha:
+                return str(r["content_sha256"])
+        if len(rows) == 1:
+            return str(rows[0]["content_sha256"])
+        return incoming_sha
+
+    def _rewrite_change_log_content_hashes(self) -> None:
+        """Rewrite queued message_version/sighting change_log rows to canonical hashes."""
+        from slack_cache_mcp.ingest.hashing import content_sha256 as _content_sha256
+        from slack_cache_mcp.sync.outbox import payload_sha256 as _payload_sha256
+
+        rows = self._conn.execute(
+            """
+            SELECT seq, device_id, entity, entity_key, op, payload_json, payload_sha256, hlc
+            FROM change_log
+            WHERE entity IN ('message_version', 'sighting')
+            ORDER BY seq ASC
+            """
+        ).fetchall()
+        remap: dict[tuple[str, str, str], str] = {}
+        for r in rows:
+            try:
+                payload = json.loads(r["payload_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            entity = str(r["entity"])
+            channel_id = str(payload.get("channel_id") or "")
+            ts = str(payload.get("ts") or "")
+            old_sha = str(payload.get("content_sha256") or "")
+            if not channel_id or not ts or not old_sha:
+                continue
+            new_sha = old_sha
+            if entity == "message_version":
+                raw = payload.get("raw") if isinstance(payload.get("raw"), dict) else {}
+                if not isinstance(raw, dict):
+                    raw = {}
+                new_sha = _content_sha256(raw)
+                if old_sha != new_sha:
+                    remap[(channel_id, ts, old_sha)] = new_sha
+            else:
+                new_sha = self.resolve_content_sha256(
+                    channel_id, ts, old_sha, remap=remap
+                )
+            if new_sha == old_sha:
+                continue
+            new_payload = dict(payload)
+            new_payload["content_sha256"] = new_sha
+            if entity == "message_version":
+                new_key = f"{channel_id}|{ts}|{new_sha}"
+            else:
+                device = str(payload.get("device_id") or r["device_id"])
+                source = str(payload.get("source") or "sync")
+                new_key = f"{channel_id}|{ts}|{new_sha}|{device}|{source}"
+            new_payload_sha = _payload_sha256(new_payload)
+            # Avoid UNIQUE collisions with an already-canonical duplicate row.
+            clash = self._conn.execute(
+                """
+                SELECT 1 FROM change_log
+                WHERE device_id=? AND entity=? AND entity_key=? AND payload_sha256=?
+                  AND seq!=?
+                """,
+                (r["device_id"], entity, new_key, new_payload_sha, r["seq"]),
+            ).fetchone()
+            if clash:
+                self._conn.execute("DELETE FROM change_log WHERE seq=?", (r["seq"],))
+                continue
+            self._conn.execute(
+                """
+                UPDATE change_log
+                SET entity_key=?, payload_json=?, payload_sha256=?
+                WHERE seq=?
+                """,
+                (
+                    new_key,
+                    json.dumps(new_payload, ensure_ascii=False),
+                    new_payload_sha,
+                    r["seq"],
+                ),
+            )
+
+    def canonicalize_change_log_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        """Return a change_log row with message hashes rewritten for export."""
+        entity = str(row.get("entity") or "")
+        if entity not in {"message_version", "sighting"}:
+            return row
+        payload = row.get("payload_json")
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except (TypeError, json.JSONDecodeError):
+                return row
+        if not isinstance(payload, dict):
+            return row
+        from slack_cache_mcp.ingest.hashing import content_sha256 as _content_sha256
+        from slack_cache_mcp.sync.outbox import payload_sha256 as _payload_sha256
+
+        channel_id = str(payload.get("channel_id") or "")
+        ts = str(payload.get("ts") or "")
+        old_sha = str(payload.get("content_sha256") or "")
+        if not channel_id or not ts or not old_sha:
+            return row
+        new_payload = dict(payload)
+        if entity == "message_version":
+            raw = payload.get("raw") if isinstance(payload.get("raw"), dict) else {}
+            if not isinstance(raw, dict):
+                raw = {}
+            new_sha = _content_sha256(raw)
+            new_key = f"{channel_id}|{ts}|{new_sha}"
+        else:
+            new_sha = self.resolve_content_sha256(channel_id, ts, old_sha)
+            device = str(payload.get("device_id") or row.get("device_id") or "")
+            source = str(payload.get("source") or "sync")
+            new_key = f"{channel_id}|{ts}|{new_sha}|{device}|{source}"
+        if new_sha == old_sha:
+            return row
+        new_payload["content_sha256"] = new_sha
+        out = dict(row)
+        out["entity_key"] = new_key
+        out["payload_json"] = new_payload
+        out["payload_sha256"] = _payload_sha256(new_payload)
+        return out
 
     def _mark_phantoms_for_edited_ts(
         self, channel_id: str, edited_ts: str | None, user_id: str | None
@@ -3861,9 +4047,24 @@ class SqliteRepository:
                 separators=(",", ":"),
             )
 
-        users_json = (
-            winner["reply_users_json"] if winner is not None else prev["reply_users_json"]
-        )
+        # Resolve reply_users independently of count validity so reply_count=0
+        # observations with explicit users still populate threads.reply_users_json
+        # (keeps coverage / threads_started.total from collapsing to no_replies).
+        users_json: str | None = None
+        if winner is not None and _parse_reply_users_json(winner["reply_users_json"]):
+            users_json = winner["reply_users_json"]
+        else:
+            best_users: str | None = None
+            best_key = (-1.0, "")
+            for o in obs_rows:
+                parsed = _parse_reply_users_json(o["reply_users_json"])
+                if not parsed:
+                    continue
+                key = (_ts_num(str(o["latest_reply"] or "")), str(o["observed_at"] or ""))
+                if best_users is None or key > best_key:
+                    best_users = o["reply_users_json"]
+                    best_key = key
+            users_json = best_users if best_users is not None else prev["reply_users_json"]
 
         observed_at = prev["reply_count_observed_at"]
         if candidate != prev_reported:
@@ -4279,6 +4480,11 @@ class SqliteRepository:
                 by_id.setdefault(str(singular["id"]), singular)
             for fid in file_ids:
                 fobj = by_id.get(fid, {"id": fid})
+                if not isinstance(fobj, dict):
+                    fobj = {"id": fid}
+                # Merge ID-only / partial refs into any already-stored file object
+                # so re-sighting a message cannot wipe URLs and other metadata.
+                fobj = self._merge_file_raw(fid, fobj)
                 created_raw = fobj.get("created")
                 created = float(created_raw) if isinstance(created_raw, (int, float)) else None
                 self._upsert_file_row(
@@ -4308,7 +4514,7 @@ class SqliteRepository:
                                 else None
                             )
                         ),
-                        raw=fobj if isinstance(fobj, dict) else {},
+                        raw=fobj,
                         created=created,
                     ),
                     hlc="0-0-reproject",
@@ -5564,10 +5770,34 @@ class SqliteRepository:
             "embedded": embedded,
         }
 
+    def _merge_file_raw(self, file_id: str, incoming: dict[str, Any]) -> dict[str, Any]:
+        """Merge a (possibly ID-only) file payload into any stored raw_json."""
+        row = self._conn.execute(
+            "SELECT raw_json FROM files WHERE file_id=?", (file_id,)
+        ).fetchone()
+        if not row or not row["raw_json"]:
+            out = dict(incoming)
+            out.setdefault("id", file_id)
+            return out
+        try:
+            prev = json.loads(row["raw_json"])
+        except (TypeError, json.JSONDecodeError):
+            prev = {}
+        if not isinstance(prev, dict):
+            prev = {}
+        merged = dict(prev)
+        for k, v in incoming.items():
+            if v is not None:
+                merged[k] = v
+        merged.setdefault("id", file_id)
+        return merged
+
     def _upsert_file_row(
         self, f: FileMeta, hlc: str, seen_at: str, *, commit: bool = False
     ) -> None:
-        raw = json.dumps(f.raw, ensure_ascii=False)
+        # Preserve richer stored raw when the incoming object is a bare id stub.
+        merged_raw = self._merge_file_raw(f.file_id, f.raw if isinstance(f.raw, dict) else {})
+        raw = json.dumps(merged_raw, ensure_ascii=False)
         self._conn.execute(
             """
             INSERT INTO files(
@@ -5576,8 +5806,12 @@ class SqliteRepository:
               first_seen, last_seen, updated_hlc
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(file_id) DO UPDATE SET
+              user_id=COALESCE(excluded.user_id, files.user_id),
               name=COALESCE(excluded.name, files.name),
               title=COALESCE(excluded.title, files.title),
+              mimetype=COALESCE(excluded.mimetype, files.mimetype),
+              filetype=COALESCE(excluded.filetype, files.filetype),
+              size=COALESCE(excluded.size, files.size),
               preview_text=COALESCE(excluded.preview_text, files.preview_text),
               created=COALESCE(excluded.created, files.created),
               local_path=COALESCE(excluded.local_path, files.local_path),
@@ -6768,8 +7002,6 @@ class SqliteRepository:
             for r in older_rows:
                 miss = max(0, int(r["reported"] or 0) - int(r["captured"] or 0))
                 older_captured_replies += int(r["captured_in_window"] or 0)
-                older_missing_replies += miss
-                missing_max += miss
                 last_reply = r["last_reply_ts"]
                 last_in_window = False
                 if last_reply:
@@ -6790,6 +7022,11 @@ class SqliteRepository:
                     if not captured_last:
                         min_contrib = 1
                         missing_min += 1
+                # Proven in-window missing last_reply also floors the upper bound
+                # (e.g. ignored zero count + uncaptured latest_reply → min=1,max≥1).
+                max_contrib = max(miss, min_contrib)
+                missing_max += max_contrib
+                older_missing_replies += max_contrib
                 if detail and (miss > 0 or min_contrib > 0):
                     missing_detail.append(
                         {
@@ -6800,7 +7037,7 @@ class SqliteRepository:
                             "captured": int(r["captured"] or 0),
                             "missing": miss,
                             "missing_min_contrib": min_contrib,
-                            "missing_max_contrib": miss,
+                            "missing_max_contrib": max_contrib,
                             "last_reply_ts": last_reply,
                         }
                     )
