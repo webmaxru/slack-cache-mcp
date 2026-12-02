@@ -178,6 +178,8 @@ def _export_bundle_locked(
     )
     serializable: list[dict[str, Any]] = []
     for r in rows:
+        # Migration rewrites queued change_log hashes; import rehashes from raw.
+        # Do not rewrite here independently of local message_versions (would diverge).
         payload = r["payload_json"]
         if isinstance(payload, str):
             payload = json.loads(payload)

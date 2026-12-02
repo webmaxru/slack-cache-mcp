@@ -332,10 +332,14 @@ def _ingest_profile(
             bucket[k] = bucket.get(k, 0) + v
 
     def _bump_error_class(source: str, err: str) -> None:
-        extras = yield_extras.setdefault(source, {"error_classes": {}})
+        extras = yield_extras.setdefault(source, {"error_classes": {}, "hard_errors": 0})
         classes = extras.setdefault("error_classes", {})
         key = _classify_hist_error(err)
         classes[key] = int(classes.get(key, 0)) + 1
+        # Soft classes (tombstones / empty values) stay classified but do not
+        # inflate the hard-error counter the same way as ValueError floods.
+        if key not in {"deleted_no_value", "empty"}:
+            extras["hard_errors"] = int(extras.get("hard_errors", 0)) + 1
 
     # Snapshot + ingest under one try/finally so Edge raw IDB is always scrubbed,
     # even when setup or decode raises before the main body completes.
@@ -468,10 +472,14 @@ def _ingest_profile(
         try:
             backend = open_idb_backend(mirror)
             hist_err = 0
+            hist_hard_err = 0
             canvas_rows: list[Any] = []
             for rec in backend.iter_records(include_deleted=True):
                 if rec.error:
                     hist_err += 1
+                    soft = str(rec.error) in {"deleted_no_value", "empty"}
+                    if not soft:
+                        hist_hard_err += 1
                     _bump_error_class("idb.historical", str(rec.error))
                 if rec.database.startswith("canvas") or (
                     isinstance(rec.key, str) and rec.key.startswith("syncer.")
@@ -562,7 +570,10 @@ def _ingest_profile(
             # Note: message yields are already counted per-message under the concrete source
             # bucket (e.g., "idb.leveldb.historical"). Keep the umbrella bucket for non-message
             # aggregates like errors to avoid double-counting in yield reports.
+            # ``errors`` remains the total (incl. soft deleted/empty); hard_errors is separate.
             _bump("idb.historical", errors=hist_err)
+            if hist_hard_err:
+                yield_extras.setdefault("idb.historical", {})["hard_errors"] = hist_hard_err
         except Exception as exc:  # noqa: BLE001 — never fail the cycle on optional harvest
             _bump("idb.historical", errors=1)
             _bump_error_class("idb.historical", f"{type(exc).__name__}: {exc}")

@@ -102,6 +102,37 @@ def wrap_blink_v21(v8_payload: bytes) -> bytes:
     return bytes(header) + v8_payload
 
 
+def wrap_blink_v8_at_offset(v8_payload: bytes, *, offset: int = 24) -> bytes:
+    """Blink-like envelope with V8 at a non-15 offset (synthetic historical layout)."""
+    if offset < 4:
+        raise ValueError("offset must be >= 4")
+    header = bytearray(offset)
+    header[0] = 0xFF
+    header[1] = 0x15
+    header[2] = 0xFE
+    return bytes(header) + v8_payload
+
+
+def wrap_blink_misleading_then_v8(v8_payload: bytes, *, real_offset: int = 48) -> bytes:
+    """Failing-shaped record: Blink v21 points at junk V8 @15; real V8 later.
+
+    Models historical IDB rows that raised ValueError under the single-offset
+    decoder. Multi-candidate deserialize recovers the trailing payload.
+    Real Slack bytes are not used (offline/synthetic-only policy).
+    """
+    if real_offset <= 17:
+        raise ValueError("real_offset must leave room for a fake header at 15")
+    buf = bytearray(real_offset)
+    buf[0] = 0xFF
+    buf[1] = 0x15
+    buf[2] = 0xFE
+    # Fake V8 tag at the classic offset — truncated/junk body will fail deserialize.
+    buf[15] = 0xFF
+    buf[16] = 0x0F
+    buf[17] = 0x6F  # 'o' object start without terminator → ValueError
+    return bytes(buf) + v8_payload
+
+
 def wrap_idb_snappy(blink_or_v8: bytes) -> bytes:
     """Prefix ff 11 02 and Snappy-compress (literal encoder)."""
     from tests.fixture_gen.snappy_literal import compress_literals

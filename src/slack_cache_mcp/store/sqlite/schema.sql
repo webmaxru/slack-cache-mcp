@@ -202,6 +202,9 @@ CREATE TABLE IF NOT EXISTS threads (
   coverage_state TEXT NOT NULL DEFAULT 'never_opened',
   reply_count_observed_at TEXT,
   reply_count_last_seen TEXT,
+  reply_count_reported_source TEXT,
+  count_source TEXT,
+  reply_users_json TEXT,
   PRIMARY KEY (channel_id, thread_ts)
 ) STRICT;
 
@@ -214,6 +217,14 @@ CREATE TABLE IF NOT EXISTS thread_observations (
   observed_at TEXT NOT NULL,
   source TEXT NOT NULL,
   PRIMARY KEY (channel_id, thread_ts, observed_at, source)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS content_sha_aliases (
+  channel_id TEXT NOT NULL,
+  ts TEXT NOT NULL,
+  old_sha TEXT NOT NULL,
+  new_sha TEXT NOT NULL,
+  PRIMARY KEY (channel_id, ts, old_sha)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS reactions (

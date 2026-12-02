@@ -8,6 +8,7 @@ from typing import Any
 
 from slack_cache_mcp.desktop.sanitize import sanitize
 from slack_cache_mcp.domain.models import Channel, MessageObservation, User, Workspace
+from slack_cache_mcp.ingest.hashing import content_sha256 as canonical_content_sha256
 from slack_cache_mcp.ingest.hlc import HLC
 from slack_cache_mcp.store.sqlite.repo import (
     _ASSOC_REPAIR_HLC_KEY,
@@ -18,6 +19,8 @@ from slack_cache_mcp.store.sqlite.repo import (
     _load_field_hlcs,
 )
 from slack_cache_mcp.sync.outbox import payload_sha256
+
+HashRemap = dict[tuple[str, str, str], str]
 
 
 def _as_dict(payload: Any) -> dict[str, Any]:
@@ -30,25 +33,96 @@ def _as_dict(payload: Any) -> dict[str, Any]:
     return clean
 
 
+def _canonicalize_version_payload(
+    payload: dict[str, Any],
+    *,
+    remap: HashRemap | None = None,
+) -> tuple[dict[str, Any], str, str]:
+    """Rehash message_version payload from raw; record old→new in ``remap``."""
+    raw = payload.get("raw") if isinstance(payload.get("raw"), dict) else {}
+    if not isinstance(raw, dict):
+        raw = {}
+    old_sha = str(payload.get("content_sha256") or "")
+    new_sha = canonical_content_sha256(raw)
+    out = dict(payload)
+    out["content_sha256"] = new_sha
+    if old_sha and new_sha and old_sha != new_sha:
+        channel_id = str(payload.get("channel_id") or "")
+        ts = str(payload.get("ts") or "")
+        if channel_id and ts and remap is not None:
+            remap[(channel_id, ts, old_sha)] = new_sha
+    return out, old_sha, new_sha
+
+
+def _persist_hash_alias(
+    repo: SqliteRepository,
+    payload: dict[str, Any],
+    old_sha: str,
+    new_sha: str,
+) -> None:
+    channel_id = str(payload.get("channel_id") or "")
+    ts = str(payload.get("ts") or "")
+    if channel_id and ts and old_sha and new_sha and old_sha != new_sha:
+        repo.record_content_sha_alias(channel_id, ts, old_sha, new_sha)
+
+
+def _translate_sighting_payload(
+    repo: SqliteRepository,
+    payload: dict[str, Any],
+    *,
+    remap: HashRemap | None = None,
+) -> dict[str, Any]:
+    """Translate a sighting's content_sha256 through remap / local versions."""
+    channel_id = str(payload.get("channel_id") or "")
+    ts = str(payload.get("ts") or "")
+    old_sha = str(payload.get("content_sha256") or "")
+    if not channel_id or not ts or not old_sha:
+        return payload
+    new_sha = repo.resolve_content_sha256(channel_id, ts, old_sha, remap=remap)
+    if new_sha == old_sha:
+        return payload
+    out = dict(payload)
+    out["content_sha256"] = new_sha
+    return out
+
+
 def apply_change_row(
     repo: SqliteRepository,
     row: dict[str, Any],
     *,
     hlc_clock: HLC | None = None,
     record_outbox: bool = True,
+    hash_remap: HashRemap | None = None,
 ) -> tuple[bool, set[tuple[str, str]]]:
     """Apply one change_log row atomically.
 
     Returns ``(applied, reproject_keys)``. Idempotent on
     ``(device_id, entity, entity_key, payload_sha256)``.
+
+    Message version hashes are recomputed from ``raw`` so pre-v7 bundles cannot
+    recreate duplicate versions after the local rehash migration. Sightings are
+    translated through ``hash_remap`` / local versions.
     """
     device_id = str(row["device_id"])
     entity = str(row["entity"])
     entity_key = str(row["entity_key"])
     op = str(row.get("op") or "upsert")
     hlc = str(row["hlc"])
-    payload = _as_dict(row.get("payload_json") or row.get("payload") or {})
-    payload_sha = str(row.get("payload_sha256") or payload_sha256(payload))
+    # Keep the peer's original payload for outbox idempotency; apply a
+    # hash-canonicalized copy so pre-v7 bundles merge with post-migration state.
+    # Canonicalize before the idempotency check so skipped version rows still
+    # contribute old→new mappings for later sightings in the same batch.
+    original_payload = _as_dict(row.get("payload_json") or row.get("payload") or {})
+    payload = original_payload
+    old_sha = ""
+    new_sha = ""
+    if entity == "message_version":
+        payload, old_sha, new_sha = _canonicalize_version_payload(
+            original_payload, remap=hash_remap
+        )
+    elif entity == "sighting":
+        payload = _translate_sighting_payload(repo, original_payload, remap=hash_remap)
+    payload_sha = str(row.get("payload_sha256") or payload_sha256(original_payload))
     reproject: set[tuple[str, str]] = set()
 
     if hlc_clock is not None:
@@ -60,12 +134,19 @@ def apply_change_row(
         entity_key=entity_key,
         payload_sha256=payload_sha,
     ):
+        # Still persist aliases for skipped version rows so later sightings resolve.
+        if entity == "message_version":
+            _persist_hash_alias(repo, original_payload, old_sha, new_sha)
+            with contextlib.suppress(Exception):
+                repo._conn.commit()  # noqa: SLF001
         return False, reproject
 
     # Marker + fact updates in one transaction; rollback on any failure so a
     # failed FK/apply cannot permanently skip the row.
     try:
         repo._conn.execute("BEGIN")  # noqa: SLF001
+        if entity == "message_version":
+            _persist_hash_alias(repo, original_payload, old_sha, new_sha)
         if record_outbox:
             inserted = repo.insert_change_log_row(
                 hlc=hlc,
@@ -73,7 +154,7 @@ def apply_change_row(
                 entity=entity,
                 entity_key=entity_key,
                 op=op,
-                payload=payload,
+                payload=original_payload,
                 payload_sha256=payload_sha,
                 commit=False,
             )
@@ -142,6 +223,7 @@ def apply_change_rows(
     failed = 0
     touched: set[tuple[str, str]] = set()
     errors: list[str] = []
+    hash_remap: HashRemap = {}
     # Workspaces before channels (FK); messages before sightings.
     ordered = sorted(
         enumerate(rows),
@@ -154,6 +236,7 @@ def apply_change_rows(
                 row,
                 hlc_clock=hlc_clock,
                 record_outbox=True,
+                hash_remap=hash_remap,
             )
             if ok:
                 applied += 1

@@ -22,6 +22,7 @@ from slack_cache_mcp.domain.models import (
 from slack_cache_mcp.ingest.hashing import (
     content_kind_from_message,
     content_sha256,
+    message_file_ids,
     normalize_ts,
     search_text_from_message,
     text_fallback_from_message,
@@ -311,9 +312,13 @@ def extract_files(state: Mapping[str, Any], workspace_key: str) -> list[FileMeta
     for fid, f in as_dict(clean.get("files")).items():
         if not isinstance(f, dict):
             continue
+        created_raw = f.get("created")
+        created: float | None = None
+        if isinstance(created_raw, (int, float)):
+            created = float(created_raw)
         out.append(
             FileMeta(
-                file_id=str(fid),
+                file_id=str(f.get("id") or fid),
                 workspace_key=workspace_key,
                 user_id=str(f["user"]) if f.get("user") else None,
                 name=f.get("name"),
@@ -323,6 +328,7 @@ def extract_files(state: Mapping[str, Any], workspace_key: str) -> list[FileMeta
                 size=int(f["size"]) if isinstance(f.get("size"), (int, float)) else None,
                 preview_text=f.get("preview") or f.get("plain_text"),
                 raw=sanitize(f) if isinstance(f, dict) else {},
+                created=created,
             )
         )
     return out
@@ -345,9 +351,36 @@ def observation_from_message(
         bool(clean.get("hidden")) and bool(clean.get("deleted_ts"))
     )
     text = text_fallback_from_message(clean)
-    files_val = clean.get("files")
-    files = files_val if isinstance(files_val, list) else []
-    file_ids = [str(f["id"]) for f in files if isinstance(f, dict) and f.get("id")]
+    file_ids = message_file_ids(clean)
+    # Normalize alternate file shapes onto raw.files so reproject/link paths see them.
+    if file_ids and not (
+        isinstance(clean.get("files"), list)
+        and any(isinstance(f, dict) and f.get("id") for f in clean["files"])
+    ):
+        existing = clean.get("files")
+        normalized: list[dict[str, Any]] = []
+        if isinstance(existing, list):
+            for f in existing:
+                if isinstance(f, dict) and f.get("id"):
+                    normalized.append(f)
+                elif isinstance(f, str):
+                    normalized.append({"id": f})
+        elif isinstance(existing, dict):
+            for k, f in existing.items():
+                if isinstance(f, dict):
+                    if not f.get("id"):
+                        f = {**f, "id": str(k)}
+                    normalized.append(f)
+                else:
+                    normalized.append({"id": str(k)})
+        singular = clean.get("file")
+        if isinstance(singular, dict) and singular.get("id"):
+            if not any(f.get("id") == singular["id"] for f in normalized):
+                normalized.append(singular)
+        for fid in file_ids:
+            if not any(f.get("id") == fid for f in normalized):
+                normalized.append({"id": fid})
+        clean = {**clean, "files": normalized}
     edited = clean.get("edited") if isinstance(clean.get("edited"), dict) else None
     edited_ts = normalize_ts(edited.get("ts")) if edited else None
     thread_ts = normalize_ts(clean.get("thread_ts")) if clean.get("thread_ts") else None
