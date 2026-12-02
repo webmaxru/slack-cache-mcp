@@ -912,6 +912,27 @@ def test_copilot_idb_skip_fingerprint_respects_capture_dms(tmp_path: Path) -> No
     r2.close()
 
 
+def test_idb_dir_fingerprint_detects_same_size_blob_changes(tmp_path: Path) -> None:
+    from slack_cache_mcp.pipeline import _idb_dir_fingerprint
+
+    blob = (
+        tmp_path
+        / "IndexedDB"
+        / "https_app.slack.com_0.indexeddb.blob"
+        / "1"
+        / "00"
+        / "5"
+    )
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(b"first")
+    first = _idb_dir_fingerprint(blob.parents[3])
+
+    blob.write_bytes(b"other")
+
+    assert first is not None
+    assert _idb_dir_fingerprint(blob.parents[3]) != first
+
+
 def test_copilot_sync_resolve_chained_alias_and_fold_export_raw(tmp_path: Path) -> None:
     from slack_cache_mcp.sync.apply import apply_change_row
 

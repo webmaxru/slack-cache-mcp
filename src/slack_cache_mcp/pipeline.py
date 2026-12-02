@@ -143,9 +143,6 @@ def _idb_dir_fingerprint(idb_dir: Path) -> str | None:
             st = p.stat()
         except OSError:
             continue
-        if ".indexeddb.blob/" in rel:
-            entries.append(f"{rel}:{st.st_size}")
-            continue
         h = hashlib.sha256()
         try:
             with p.open("rb") as fh:
