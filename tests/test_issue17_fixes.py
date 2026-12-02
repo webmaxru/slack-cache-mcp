@@ -602,19 +602,15 @@ def test_p2_5_chromium_idb_leveldb_blobs_and_unchanged_skip(tmp_path: Path) -> N
     entries = [
         (1, global_meta_key, b"\x01"),
         (1, store_meta_key, store_name.encode("utf-16-be")),
-        (1, ccl_idb.IndexedDb.make_prefix(db_id, store_id, 3) + raw_k2, ext_obj_val),
-        (1, ccl_idb.IndexedDb.make_prefix(db_id, store_id, 3) + raw_k3, ext_obj_missing_val),
         (1, ccl_idb.IndexedDb.make_prefix(db_id, store_id, 1) + raw_k1, b"\x01" + inline_blob),
         (1, ccl_idb.IndexedDb.make_prefix(db_id, store_id, 1) + raw_k2, blob_ref_val),
-        # Deleted record with missing blob -> should classify as soft deleted_blob_missing
-        (0, ccl_idb.IndexedDb.make_prefix(db_id, store_id, 1) + raw_k3, b""),
-    ]
-    # Also verify a live->deleted sequence with a blob_ref value triggers deleted_blob_missing
-    entries_with_del_blob = entries[:-1] + [
+        (1, ccl_idb.IndexedDb.make_prefix(db_id, store_id, 3) + raw_k2, ext_obj_val),
+        # Live record with missing blob followed by tombstone -> should classify as soft deleted_blob_missing
         (1, ccl_idb.IndexedDb.make_prefix(db_id, store_id, 1) + raw_k3, missing_ref_val),
+        (1, ccl_idb.IndexedDb.make_prefix(db_id, store_id, 3) + raw_k3, ext_obj_missing_val),
         (0, ccl_idb.IndexedDb.make_prefix(db_id, store_id, 1) + raw_k3, b""),
     ]
-    _write_leveldb_log(idb_level / "000003.log", entries_with_del_blob)
+    _write_leveldb_log(idb_level / "000003.log", entries)
 
     harvested = harvest_leveldb_dir(idb_level, blob_root=idb_blob)
     # Only the ObjectStoreData entries (index_id == 1) are returned; metadata/index_id==3 skipped.
@@ -626,10 +622,11 @@ def test_p2_5_chromium_idb_leveldb_blobs_and_unchanged_skip(tmp_path: Path) -> N
         for v in live_vals
     }
     assert texts == {"inline idb msg", "external blob idb msg"}
-    # Deleted record with missing blob (raw_k3 seq=9 has empty value, seq=8 live has missing blob -> 1 hard or soft)
-    # Verify deleted record without value is marked deleted_no_value or deleted_blob_missing
-    del_errs = {err for raw, _, err in harvested if raw.state == "deleted"}
-    assert del_errs <= {"deleted_no_value", "deleted_blob_missing"}
+    # Live record with missing blob followed by a tombstone must emit deleted_blob_missing (soft error).
+    all_errs = {err for _, _, err in harvested if err is not None}
+    assert "deleted_blob_missing" in all_errs
+    assert "deleted_no_value" in all_errs
+    assert not any(e.startswith("FileNotFoundError:") for e in all_errs)
 
     # Full pipeline snapshot #1 & #2 (unchanged IDB skip)
     # Provide minimal Local Storage root-state / local-settings so pipeline treats profile as valid
@@ -1076,3 +1073,285 @@ def test_copilot_sync_resolve_chained_alias_and_fold_export_raw(tmp_path: Path) 
     assert rev_alias is None
     repo.close()
     peer.close()
+
+
+def test_copilot_r2_incomplete_idb_history_does_not_resolve_stale_blob(tmp_path: Path) -> None:
+    from ccl_chromium_reader import ccl_chromium_indexeddb as ccl_idb
+
+    def _varint(n: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                break
+        return bytes(out)
+
+    idb_level = tmp_path / "https_app.slack.com_0.indexeddb.leveldb"
+    idb_blob = tmp_path / "https_app.slack.com_0.indexeddb.blob"
+    idb_level.mkdir(parents=True)
+    (idb_level / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+    (idb_level / "MANIFEST-000001").write_bytes(b"\x00")
+    (idb_blob / "1" / "00").mkdir(parents=True)
+
+    ser = V8Serializer()
+    old_blob = wrap_idb_snappy(wrap_blink_v21(ser.dumps({"messages": {"C1": {"1.1": {"ts": "1.1", "text": "stale blob5"}}}})))
+    new_blob = wrap_idb_snappy(wrap_blink_v21(ser.dumps({"messages": {"C1": {"1.2": {"ts": "1.2", "text": "current blob6"}}}})))
+    (idb_blob / "1" / "00" / "5").write_bytes(old_blob)
+    (idb_blob / "1" / "00" / "6").write_bytes(new_blob)
+
+    raw_k = b"\x01" + _varint(len("persist:k")) + "persist:k".encode("utf-16-be")
+    raw_k_ambig = b"\x01" + _varint(len("persist:ambig")) + "persist:ambig".encode("utf-16-be")
+    entries = [
+        # Orphaned BlobEntryKey(5) at seq=1 (its ObjectStoreData was compacted away),
+        # followed by current ObjectStoreData(seq=2) + BlobEntryKey(6) at seq=3.
+        (1, ccl_idb.IndexedDb.make_prefix(1, 1, 3) + raw_k, b"\x00" + _varint(5) + _varint(0) + _varint(len(old_blob))),
+        (1, ccl_idb.IndexedDb.make_prefix(1, 1, 1) + raw_k, b"\x01\xff\x11\x01" + _varint(len(new_blob)) + _varint(0)),
+        (1, ccl_idb.IndexedDb.make_prefix(1, 1, 3) + raw_k, b"\x00" + _varint(6) + _varint(0) + _varint(len(new_blob))),
+        # Ambiguous: orphaned BlobEntryKey(5) precedes ObjectStoreData with NO matching post-data BlobEntryKey.
+        (1, ccl_idb.IndexedDb.make_prefix(1, 1, 3) + raw_k_ambig, b"\x00" + _varint(5) + _varint(0) + _varint(len(old_blob))),
+        (1, ccl_idb.IndexedDb.make_prefix(1, 1, 1) + raw_k_ambig, b"\x01\xff\x11\x01" + _varint(len(new_blob)) + _varint(0)),
+    ]
+    _write_leveldb_log(idb_level / "000003.log", entries)
+
+    harvested = harvest_leveldb_dir(idb_level, blob_root=idb_blob)
+    by_key = {raw.decoded_key: (val, err) for raw, val, err in harvested}
+    val_k, err_k = by_key["persist:k"]
+    assert err_k is None
+    assert next(iter(val_k["messages"]["C1"].values()))["text"] == "current blob6"
+
+    val_ambig, err_ambig = by_key["persist:ambig"]
+    assert val_ambig is None
+    assert err_ambig is not None
+
+
+def test_copilot_r2_inline_idb_only_persists_workspace_and_channels(tmp_path: Path) -> None:
+    from ccl_chromium_reader import ccl_chromium_indexeddb as ccl_idb
+
+    def _varint(n: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                break
+        return bytes(out)
+
+    profile = tmp_path / "profile_inline_only"
+    idb_level = profile / "IndexedDB" / "https_app.slack.com_0.indexeddb.leveldb"
+    idb_level.mkdir(parents=True)
+    (idb_level / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+    (idb_level / "MANIFEST-000001").write_bytes(b"\x00")
+    (profile / "local-settings.json").write_text("{}", encoding="utf-8")
+
+    state = {
+        "bootData": {
+            "user_id": "U1",
+            "team_id": "T0SYNTH1001",
+            "enterprise_id": "E0SYNTH1001",
+        },
+        "teams": {
+            "T0SYNTH1001": {
+                "id": "T0SYNTH1001",
+                "name": "SYNTHWS",
+                "domain": "synthws",
+                "enterprise_id": "E0SYNTH1001",
+            }
+        },
+        "channels": {
+            "C0INLINE1": {"id": "C0INLINE1", "name": "inline-chan", "is_channel": True, "is_member": True},
+        },
+        "messages": {
+            "C0INLINE1": {
+                "1794000000.000100": {
+                    "ts": "1794000000.000100",
+                    "user": "U1",
+                    "text": "inline workspace test msg",
+                }
+            }
+        },
+    }
+    inline_blob = wrap_idb_snappy(wrap_blink_v21(V8Serializer().dumps(state)))
+    raw_k = b"\x01" + _varint(len("persist:root")) + "persist:root".encode("utf-16-be")
+    _write_leveldb_log(
+        idb_level / "000003.log",
+        [(1, ccl_idb.IndexedDb.make_prefix(1, 1, 1) + raw_k, b"\x01" + inline_blob)],
+    )
+
+    settings = load_settings(data_dir=tmp_path / "data_inline", source=profile)
+    run_snapshot_once(settings)
+
+    repo = SqliteRepository(settings.archive_db, read_only=True)
+    st = repo.stats("synthws")
+    assert st["workspace"] != "unknown"
+    assert st["messages"] == 1
+    assert "C0INLINE1" in st["channels"]
+    hits = repo.search_fts("inline", filters={"workspace": st["workspace"]}, limit=10)
+    assert len(hits) == 1
+    assert hits[0]["workspace_key"] == st["workspace"]
+    repo.close()
+
+
+def test_copilot_r2_sync_reconciles_folded_times_and_retargets_orphan_sighting(tmp_path: Path) -> None:
+    from slack_cache_mcp.sync.apply import apply_change_row
+
+    peer = SqliteRepository(tmp_path / "reconcile_peer.db")
+    _seed_ws_and_channel(peer)
+    ts = "1794000000.000700"
+    filed_obs = _obs(
+        "C0SYNTH1001",
+        ts,
+        "folded file msg",
+        files=[{"id": "F99", "name": "spec.pdf"}],
+    )
+    unfiled_obs = _obs("C0SYNTH1001", ts, "folded file msg", files=[])
+    other_ver = _obs("C0SYNTH1001", ts, "earlier edit", files=[])
+
+    peer.ingest_observation(
+        filed_obs,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-12-01T12:00:00Z",
+        hlc="1-0-dev1",
+    )
+    # Add a second version so single-version fallback in resolve_content_sha256 cannot hide missing retargeting.
+    peer.ingest_observation(
+        other_ver,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at="2026-12-01T11:30:00Z",
+        hlc="1-1-dev1",
+    )
+    peer.upsert_device("dev2", "peer2")
+    # Pre-existing sighting referencing unfiled_obs.content_sha256 before the unfiled version arrives.
+    peer._conn.execute(
+        """
+        INSERT INTO message_sightings(
+          channel_id, ts, content_sha256, device_id, source,
+          first_seen, last_seen, sightings, first_snapshot_id, last_snapshot_id,
+          last_state_sha256
+        ) VALUES (?, ?, ?, 'dev2', 'desktop.redux', '2026-12-01T09:00:00Z', '2026-12-01T09:00:00Z', 1, 'sp2', 'sp2', 'st2')
+        """,
+        ("C0SYNTH1001", ts, unfiled_obs.content_sha256),
+    )
+    peer._conn.commit()
+
+    apply_change_row(
+        peer,
+        {
+            "device_id": "dev2",
+            "entity": "message_version",
+            "entity_key": f"C0SYNTH1001|{ts}|{unfiled_obs.content_sha256}",
+            "op": "upsert",
+            "hlc": "2-0-dev2",
+            "payload": {
+                "channel_id": "C0SYNTH1001",
+                "ts": ts,
+                "workspace_key": "E0SYNTH1001",
+                "content_sha256": unfiled_obs.content_sha256,
+                "text": "folded file msg",
+                "search_text": "folded file msg",
+                "raw": unfiled_obs.raw,
+                "source": "desktop.redux",
+                "source_rank": 60,
+                "first_seen": "2026-12-01T10:00:00Z",
+                "last_seen": "2026-12-01T13:00:00Z",
+            },
+        },
+    )
+
+    mv = peer._conn.execute(
+        "SELECT first_seen, last_seen FROM message_versions WHERE channel_id=? AND ts=? AND content_sha256=?",
+        ("C0SYNTH1001", ts, filed_obs.content_sha256),
+    ).fetchone()
+    assert mv is not None
+    # Reconciled from both 10:00-13:00 payload bounds and 09:00 pre-existing retargeted sighting.
+    assert mv["first_seen"] == "2026-12-01T09:00:00Z"
+    assert mv["last_seen"] == "2026-12-01T13:00:00Z"
+
+    s_rows = peer._conn.execute(
+        "SELECT content_sha256 FROM message_sightings WHERE channel_id=? AND ts=? AND device_id='dev2'",
+        ("C0SYNTH1001", ts),
+    ).fetchall()
+    assert [r["content_sha256"] for r in s_rows] == [filed_obs.content_sha256]
+    peer.close()
+
+
+def test_copilot_r2_bounded_window_missing_last_reply_and_workspace_channel_filter(tmp_path: Path) -> None:
+    repo = SqliteRepository(tmp_path / "stats_bounds_ws.db")
+    _seed_ws_and_channel(repo, workspace_key="E0WS1", domain="wsone", channel_id="C0WS1")
+    repo.upsert_workspace(
+        Workspace(
+            workspace_key="E0WS2",
+            team_id="T0WS2",
+            enterprise_id="E0WS2",
+            name="WSTWO",
+            domain="wstwo",
+            self_user_id="U2",
+            self_is_guest=False,
+            raw={},
+        ),
+        "1-0-dev1",
+        "2026-11-01T00:00:00Z",
+        device_id="dev1",
+    )
+    repo.upsert_channel(
+        Channel(
+            channel_id="C0WS2",
+            workspace_key="E0WS2",
+            context_team_id=None,
+            name="other-ws-chan",
+            kind="public",
+            is_ext_shared=False,
+            is_archived=False,
+            is_member=True,
+            topic=None,
+            purpose=None,
+            im_user_id=None,
+            raw={},
+        ),
+        "1-0-dev1",
+        "2026-11-01T00:00:00Z",
+        device_id="dev1",
+    )
+
+    # Nov root reporting 2 replies, 0 captured, NO latest_reply metadata.
+    repo.ingest_observation(
+        _obs("C0WS1", "1794700800.000100", "nov root no last_reply", workspace_key="E0WS1", reply_count=2, latest_reply=None),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-12-01T00:00:00Z",
+        hlc="1-0-dev1",
+    )
+    repo.ingest_observation(
+        _obs("C0WS2", "1795000000.000100", "ws2 msg", workspace_key="E0WS2"),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at="2026-12-01T00:00:00Z",
+        hlc="1-1-dev1",
+    )
+
+    # Bounded window (until Dec 1): min must be 0 because replies could be in Dec; max=2.
+    bounded = repo.stats("wsone", since="2026-11-01T00:00:00Z", until="2026-12-01T00:00:00Z")
+    assert bounded["missing_replies"] == {"min": 0, "max": 2}
+
+    # Unbounded upper window (no until): all replies >= root >= since, so min=2, max=2.
+    unbounded = repo.stats("wsone", since="2026-11-01T00:00:00Z")
+    assert unbounded["missing_replies"] == {"min": 2, "max": 2}
+
+    # Explicit channel belonging to another workspace must not leak freshness timestamps.
+    cross_ws = repo.stats("wsone", channel="C0WS2")
+    assert cross_ws["channels"] == {}
+    same_ws = repo.stats("wsone", channel="C0WS1")
+    assert "C0WS1" in same_ws["channels"]
+    repo.close()

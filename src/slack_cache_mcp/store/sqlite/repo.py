@@ -5021,6 +5021,19 @@ class SqliteRepository:
                 )
                 self._conn.execute(
                     """
+                    UPDATE content_sha_aliases SET new_sha=?
+                    WHERE channel_id=? AND ts=? AND new_sha=?
+                    """,
+                    (target_sha, obs.channel_id, obs.ts, obs.content_sha256),
+                )
+                self._retarget_message_sightings(
+                    obs.channel_id,
+                    obs.ts,
+                    old_sha=obs.content_sha256,
+                    new_sha=target_sha,
+                )
+                self._conn.execute(
+                    """
                     UPDATE message_versions SET
                       last_seen=MAX(last_seen, ?),
                       first_seen=MIN(first_seen, ?),
@@ -7952,7 +7965,13 @@ class SqliteRepository:
             root_in_win = (since_epoch is None or tts_num >= since_epoch) and (
                 until_epoch is None or tts_num < until_epoch
             )
-            all_in_win = root_in_win and (not last_out_win) and (not has_cap_out)
+            bounded_until_ok = (until_epoch is None) or last_in_win
+            all_in_win = (
+                root_in_win
+                and bounded_until_ok
+                and (not last_out_win)
+                and (not has_cap_out)
+            )
             if all_in_win:
                 min_c = miss
                 if last_in_win and last_uncap:
@@ -8147,23 +8166,22 @@ class SqliteRepository:
         ).fetchone()
         as_of = str(snap_row["as_of"]) if snap_row and snap_row["as_of"] else None
 
+        chan_rows = self._conn.execute(
+            """
+            SELECT DISTINCT channel_id FROM (
+              SELECT channel_id FROM channels WHERE workspace_key=?
+              UNION
+              SELECT channel_id FROM channel_workspaces WHERE workspace_key=?
+              UNION
+              SELECT channel_id FROM messages WHERE workspace_key=?
+            )
+            ORDER BY channel_id
+            """,
+            (wk, wk, wk),
+        ).fetchall()
+        chan_ids = [str(cr["channel_id"]) for cr in chan_rows]
         if channel:
-            chan_ids = [channel]
-        else:
-            chan_rows = self._conn.execute(
-                """
-                SELECT DISTINCT channel_id FROM (
-                  SELECT channel_id FROM channels WHERE workspace_key=?
-                  UNION
-                  SELECT channel_id FROM channel_workspaces WHERE workspace_key=?
-                  UNION
-                  SELECT channel_id FROM messages WHERE workspace_key=?
-                )
-                ORDER BY channel_id
-                """,
-                (wk, wk, wk),
-            ).fetchall()
-            chan_ids = [str(cr["channel_id"]) for cr in chan_rows]
+            chan_ids = [cid for cid in chan_ids if cid == channel]
 
         channels_freshness: dict[str, dict[str, Any]] = {}
         for cid in chan_ids:

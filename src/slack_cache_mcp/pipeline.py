@@ -548,9 +548,39 @@ def _ingest_profile(
                         ws, channels, users, files, messages, reactions, saved = redux.extract_all(
                             clean
                         )
+                        if ws.workspace_key in teams:
+                            t = teams[ws.workspace_key]
+                            ws.name = ws.name or t.get("name")
+                            ws.domain = ws.domain or t.get("domain")
+                        if ws.workspace_key in root_ws:
+                            t = root_ws[ws.workspace_key]
+                            ws.name = ws.name or t.get("name")
+                            ws.domain = ws.domain or t.get("domain")
                         channels, messages = _filter_dms(
                             channels, messages, capture_dms=settings.capture_dms
                         )
+                        if not known:
+                            repo.insert_state_generation(
+                                sha,
+                                ws.workspace_key,
+                                ws.self_user_id,
+                                None,
+                                snapshot_id,
+                                seen_at,
+                                vault_path=None,
+                            )
+                            generations_new += 1
+                        repo.upsert_workspace(ws, hlc.now(), seen_at, device_id=device_id)
+                        for ch in channels:
+                            repo.upsert_channel(ch, hlc.now(), seen_at, device_id=device_id)
+                        for u in users:
+                            repo.upsert_user(u, hlc.now(), seen_at, device_id=device_id)
+                        for f in files:
+                            repo.upsert_file(f, hlc.now(), seen_at)
+                        for rx in reactions:
+                            repo.upsert_reaction(rx, hlc.now())
+                        for item in saved:
+                            repo.upsert_saved_item(item, seen_at)
                         hist_base = (
                             "idb.leveldb.historical"
                             if rec.state == "deleted"
@@ -571,18 +601,6 @@ def _ingest_profile(
                             ):
                                 messages_ingested += 1
                                 _bump(obs.source, messages=1)
-                        if not known:
-                            repo.insert_state_generation(
-                                sha,
-                                ws.workspace_key,
-                                ws.self_user_id,
-                                None,
-                                snapshot_id,
-                                seen_at,
-                                vault_path=None,
-                            )
-                            repo.upsert_workspace(ws, hlc.now(), seen_at, device_id=device_id)
-                            generations_new += 1
                     # Message-shaped single values from historical records
                     if isinstance(val_obj, dict) and redux.is_message(val_obj):
                         cid = val_obj.get("channel")
