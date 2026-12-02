@@ -6,12 +6,14 @@ Uses vendored ccl RawLevelDb. Always operate on a mirror copy (skip LOCK).
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Iterator
-from dataclasses import dataclass
+import io
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import slack_cache_mcp._vendor  # noqa: F401
+from ccl_chromium_reader import ccl_chromium_indexeddb as ccl_idb
 from ccl_chromium_reader.storage_formats.ccl_leveldb import KeyState, RawLevelDb
 
 from slack_cache_mcp.desktop.chromium.idb_values import unwrap
@@ -24,6 +26,11 @@ class RawLevelRecord:
     seq: int
     state: str  # live | deleted | unknown
     origin_file: str
+    db_id: int | None = None
+    store_id: int | None = None
+    database_name: str | None = None
+    store_name: str | None = None
+    decoded_key: str | None = None
 
 
 def _state_name(state: KeyState) -> str:
@@ -79,20 +86,218 @@ def decode_record_value(
         return None, f"{type(exc).__name__}: {exc}"
 
 
+def _parse_chromium_idb_metadata(
+    raw_records: list[RawLevelRecord],
+) -> tuple[
+    dict[int, str],
+    dict[tuple[int, int], str],
+    dict[tuple[int, int, bytes, int], int],
+]:
+    """Extract database names, object store names, and external blob numbers."""
+    # Global metadata: key prefix 00 00 00 00 c9 -> db_id
+    db_name_recs: dict[bytes, RawLevelRecord] = {}
+    store_meta_recs: dict[tuple[int, int], RawLevelRecord] = {}
+    ext_recs: list[tuple[int, int, bytes, int, bytes]] = []
+
+    for r in raw_records:
+        if r.user_key.startswith(b"\x00\x00\x00\x00\xc9") and r.state == "live":
+            prev = db_name_recs.get(r.user_key)
+            if prev is None or prev.seq < r.seq:
+                db_name_recs[r.user_key] = r
+            continue
+        try:
+            db_id, store_id, index_id, prefix_len = ccl_idb.IndexedDb.read_prefix(
+                io.BytesIO(r.user_key)
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        tail = r.user_key[prefix_len:]
+        if db_id >= 1 and store_id == 0 and index_id == 0 and r.state == "live":
+            if len(tail) >= 2 and tail[0] == 50:
+                parsed = ccl_idb._le_varint_from_bytes(tail[1:])  # noqa: SLF001
+                if parsed is not None:
+                    obj_store_id, var_raw = parsed
+                    meta_off = 1 + len(var_raw)
+                    if meta_off < len(tail) and tail[meta_off] == 0:
+                        k_meta = (db_id, obj_store_id)
+                        prev = store_meta_recs.get(k_meta)
+                        if prev is None or prev.seq < r.seq:
+                            store_meta_recs[k_meta] = r
+        elif db_id >= 1 and store_id >= 1 and index_id == 3 and r.value:
+            ext_recs.append((db_id, store_id, tail, r.seq, r.value))
+
+    db_names: dict[int, str] = {}
+    for rec in db_name_recs.values():
+        try:
+            with io.BytesIO(rec.user_key[5:]) as buff:
+                origin_len = ccl_idb.read_le_varint(buff)
+                if origin_len is None:
+                    continue
+                buff.read(origin_len * 2)
+                db_len = ccl_idb.read_le_varint(buff)
+                if db_len is None:
+                    continue
+                db_name = buff.read(db_len * 2).decode("utf-16-be", errors="replace")
+            db_id = ccl_idb.decode_truncated_int(rec.value)
+            db_names[db_id] = db_name
+        except Exception:  # noqa: BLE001
+            continue
+
+    store_names: dict[tuple[int, int], str] = {}
+    for (db_id, obj_store_id), rec in store_meta_recs.items():
+        with contextlib.suppress(Exception):
+            store_names[(db_id, obj_store_id)] = rec.value.decode("utf-16-be", errors="replace")
+
+    ext_blobs: dict[tuple[int, int, bytes, int], int] = {}
+    ext_recs.sort(key=lambda item: item[3])
+    for db_id, store_id, raw_key, _seq, val_bytes in ext_recs:
+        with contextlib.suppress(Exception):
+            buff = io.BytesIO(val_bytes)
+            idx = 0
+            while buff.tell() < len(val_bytes):
+                info = ccl_idb.IndexedDBExternalObject.from_stream(buff)
+                if info.blob_number is not None:
+                    ext_blobs[(db_id, store_id, raw_key, idx)] = int(info.blob_number)
+                idx += 1
+
+    return db_names, store_names, ext_blobs
+
+
+def _decode_idb_key_str(raw_key: bytes) -> str:
+    if not raw_key:
+        return ""
+    try:
+        parsed = ccl_idb.IdbKey(raw_key)
+        val = parsed.value
+        if isinstance(val, str):
+            return val
+        if isinstance(val, (bytes, bytearray)):
+            return bytes(val).decode("utf-8", errors="replace")
+        return str(val)
+    except Exception:  # noqa: BLE001
+        return raw_key.decode("utf-8", errors="replace")
+
+
+def _strip_idb_value_version(value: bytes) -> bytes:
+    """Strip Chromium ObjectStoreData LE-varint value_version prefix."""
+    if not value:
+        return b""
+    parsed = ccl_idb._le_varint_from_bytes(value)  # noqa: SLF001
+    if parsed is None:
+        return value
+    _ver, raw_varint = parsed
+    return value[len(raw_varint) :]
+
+
+def _read_chromium_blob_file(
+    blob_root: Path,
+    *,
+    db_id: int,
+    blob_number: int,
+) -> bytes | None:
+    for db_dir in (f"{db_id:x}", str(db_id)):
+        p = blob_root / db_dir / f"{blob_number >> 8:02x}" / f"{blob_number:x}"
+        if p.is_file():
+            try:
+                return p.read_bytes()
+            except OSError:
+                return None
+    return None
+
+
 def harvest_leveldb_dir(
     leveldb_dir: Path,
     *,
-    blob_lookup: Any | None = None,
+    blob_lookup: Callable[[int], bytes | None] | None = None,
+    blob_root: Path | None = None,
     include_deleted: bool = True,
 ) -> list[tuple[RawLevelRecord, Any | None, str | None]]:
     """Return [(raw, decoded_or_None, error_or_None), ...]."""
+    raw_records = list(iter_raw_records(leveldb_dir))
+    is_chromium_idb = any(r.user_key.startswith(b"\x00\x00\x00\x00") for r in raw_records)
     out: list[tuple[RawLevelRecord, Any | None, str | None]] = []
-    for raw in iter_raw_records(leveldb_dir):
+
+    if not is_chromium_idb:
+        for raw in raw_records:
+            if not include_deleted and raw.state == "deleted":
+                continue
+            if raw.state == "deleted" and not raw.value:
+                out.append((raw, None, "deleted_no_value"))
+                continue
+            val, err = decode_record_value(raw.value, blob_lookup=blob_lookup)
+            out.append((raw, val, err))
+        return out
+
+    db_names, store_names, ext_blobs = _parse_chromium_idb_metadata(raw_records)
+    for raw in raw_records:
+        try:
+            db_id, store_id, index_id, prefix_len = ccl_idb.IndexedDb.read_prefix(
+                io.BytesIO(raw.user_key)
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        # Decode only ObjectStoreData entries (db_id >= 1, store_id >= 1, index_id == 1);
+        # skip metadata (db_id == 0 / store_id == 0), blob tables (index_id == 3), and indexes.
+        if db_id < 1 or store_id < 1 or index_id != 1:
+            continue
         if not include_deleted and raw.state == "deleted":
             continue
-        if raw.state == "deleted" and not raw.value:
-            out.append((raw, None, "deleted_no_value"))
+        raw_key = raw.user_key[prefix_len:]
+        annotated = replace(
+            raw,
+            db_id=db_id,
+            store_id=store_id,
+            database_name=db_names.get(db_id),
+            store_name=store_names.get((db_id, store_id)),
+            decoded_key=_decode_idb_key_str(raw_key),
+        )
+        if annotated.state == "deleted" and not annotated.value:
+            out.append((annotated, None, "deleted_no_value"))
             continue
-        val, err = decode_record_value(raw.value, blob_lookup=blob_lookup)
-        out.append((raw, val, err))
+
+        payload = _strip_idb_value_version(annotated.value)
+        if not payload:
+            out.append(
+                (
+                    annotated,
+                    None,
+                    "deleted_no_value" if annotated.state == "deleted" else "empty",
+                )
+            )
+            continue
+
+        def _rec_blob_lookup(
+            ext_idx: int,
+            *,
+            _db_id: int = db_id,
+            _store_id: int = store_id,
+            _raw_key: bytes = raw_key,
+        ) -> bytes | None:
+            blob_number = ext_blobs.get((_db_id, _store_id, _raw_key, int(ext_idx)))
+            if blob_number is not None and blob_root is not None:
+                data = _read_chromium_blob_file(
+                    blob_root, db_id=_db_id, blob_number=blob_number
+                )
+                if data is not None:
+                    return data
+            if blob_lookup is not None and blob_number is not None:
+                data = blob_lookup(blob_number)
+                if data is not None:
+                    return data
+            if blob_lookup is not None and blob_number is None:
+                return blob_lookup(ext_idx)
+            return None
+
+        val, err = decode_record_value(payload, blob_lookup=_rec_blob_lookup)
+        if err is not None and annotated.value[:1] == b"\xff":
+            # Fallback if a synthetic fixture wrote IDBValueWrapper without value_version prefix.
+            val2, err2 = decode_record_value(annotated.value, blob_lookup=_rec_blob_lookup)
+            if err2 is None:
+                val, err = val2, None
+        if err is not None and annotated.state == "deleted" and (
+            err.startswith("FileNotFoundError:")
+            or "blob_ref requires blob_lookup" in err
+        ):
+            err = "deleted_blob_missing"
+        out.append((annotated, val, err))
     return out

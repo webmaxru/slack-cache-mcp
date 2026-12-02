@@ -261,11 +261,14 @@ def build_server(
     ) -> dict[str, Any]:
         """List file metadata captured from the cache (no network)."""
         with repo.read_txn():
-            return {
-                "files": repo.list_files(
-                    workspace=workspace, query=query, limit=min(limit, 200)
-                )
-            }
+            try:
+                return {
+                    "files": repo.list_files(
+                        workspace=workspace, query=query, limit=min(limit, 200)
+                    )
+                }
+            except LookupError as exc:
+                return {"error": "unknown_workspace", "message": str(exc)}
 
     @mcp.tool(annotations=_ANNOT)
     def list_saved(

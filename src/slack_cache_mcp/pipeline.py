@@ -130,6 +130,35 @@ def _filter_dms(
     return channels, messages
 
 
+def _idb_dir_fingerprint(idb_dir: Path) -> str | None:
+    """Stable SHA-256 fingerprint of IndexedDB files in the mirror (excludes LOCK)."""
+    if not idb_dir.is_dir():
+        return None
+    entries: list[str] = []
+    for p in sorted(idb_dir.rglob("*")):
+        if p.is_symlink() or not p.is_file() or p.name == "LOCK":
+            continue
+        rel = p.relative_to(idb_dir).as_posix()
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if ".indexeddb.blob/" in rel:
+            entries.append(f"{rel}:{st.st_size}")
+            continue
+        h = hashlib.sha256()
+        try:
+            with p.open("rb") as fh:
+                while chunk := fh.read(65536):
+                    h.update(chunk)
+        except OSError:
+            continue
+        entries.append(f"{rel}:{st.st_size}:{h.hexdigest()}")
+    if not entries:
+        return None
+    return hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()
+
+
 def _tag_edge_observations(messages: list[MessageObservation]) -> None:
     """Mark Edge-browser sightings with edge.* source labels (same ranks as desktop)."""
     for obs in messages:
@@ -338,7 +367,7 @@ def _ingest_profile(
         classes[key] = int(classes.get(key, 0)) + 1
         # Soft classes (tombstones / empty values) stay classified but do not
         # inflate the hard-error counter the same way as ValueError floods.
-        if key not in {"deleted_no_value", "empty"}:
+        if key not in {"deleted_no_value", "deleted_blob_missing", "empty"}:
             extras["hard_errors"] = int(extras.get("hard_errors", 0)) + 1
 
     # Snapshot + ingest under one try/finally so Edge raw IDB is always scrubbed,
@@ -469,114 +498,135 @@ def _ingest_profile(
                 )
 
         # Historical / inline IDB records (LevelDB + side-cars)
-        try:
-            backend = open_idb_backend(mirror)
-            hist_err = 0
-            hist_hard_err = 0
-            canvas_rows: list[Any] = []
-            for rec in backend.iter_records(include_deleted=True):
-                if rec.error:
-                    hist_err += 1
-                    soft = str(rec.error) in {"deleted_no_value", "empty"}
-                    if not soft:
-                        hist_hard_err += 1
-                    _bump_error_class("idb.historical", str(rec.error))
-                if rec.database.startswith("canvas") or (
-                    isinstance(rec.key, str) and rec.key.startswith("syncer.")
-                ):
-                    canvas_rows.append(rec)
-                if isinstance(rec.value, dict) and (
-                    "messages" in rec.value or "bootData" in rec.value
-                ):
-                    # Full Redux state found inline/historical — extract; always record sightings
-                    clean = sanitize(rec.value)
-                    assert isinstance(clean, dict)
-                    sha = _state_sha(clean)
-                    known = repo.has_state_generation(sha)
-                    if known:
-                        repo.touch_state_generation(sha, seen_at)
-                        skipped_known += 1
-                    ws, channels, users, files, messages, reactions, saved = redux.extract_all(
-                        clean
-                    )
-                    channels, messages = _filter_dms(
-                        channels, messages, capture_dms=settings.capture_dms
-                    )
-                    hist_base = (
-                        "idb.leveldb.historical"
-                        if rec.state == "deleted"
-                        else (rec.source or "idb.leveldb")
-                    )
-                    for obs in messages:
-                        obs.source = hist_base
-                        if edge_mode:
-                            obs.source = redux.edge_source_label(obs.source)
-                        obs.source_rank = redux.SOURCE_RANK.get(obs.source, obs.source_rank)
-                        if repo.ingest_observation(
-                            obs,
-                            device_id=device_id,
-                            snapshot_id=snapshot_id,
-                            state_sha256=sha,
-                            seen_at=seen_at,
-                            hlc=hlc.now(),
-                        ):
-                            messages_ingested += 1
-                            _bump(obs.source, messages=1)
-                    if not known:
-                        repo.insert_state_generation(
-                            sha,
-                            ws.workspace_key,
-                            ws.self_user_id,
-                            None,
-                            snapshot_id,
-                            seen_at,
-                            vault_path=None,
+        idb_fp = _idb_dir_fingerprint(mirror / "IndexedDB")
+        fp_key = f"idb_harvest_fp:{source_id}"
+        fp_tag = f"v2:{idb_fp}" if idb_fp else None
+        if fp_tag is not None and repo.get_meta(fp_key) == fp_tag:
+            _bump("idb.historical", errors=0)
+            yield_extras.setdefault("idb.historical", {})["skipped_unchanged"] = True
+        else:
+            try:
+                backend = open_idb_backend(mirror)
+                hist_err = 0
+                hist_hard_err = 0
+                canvas_rows: list[Any] = []
+                for rec in backend.iter_records(include_deleted=True):
+                    if rec.error:
+                        hist_err += 1
+                        soft = str(rec.error) in {
+                            "deleted_no_value",
+                            "deleted_blob_missing",
+                            "empty",
+                        }
+                        if not soft:
+                            hist_hard_err += 1
+                        _bump_error_class("idb.historical", str(rec.error))
+                    val_obj = rec.value
+                    if isinstance(val_obj, str) and val_obj.lstrip().startswith("{"):
+                        try:
+                            parsed = json.loads(val_obj)
+                            if isinstance(parsed, dict):
+                                val_obj = sanitize(parsed)
+                        except (json.JSONDecodeError, TypeError, ValueError):
+                            pass
+                    if rec.database.startswith("canvas") or (
+                        isinstance(rec.key, str) and rec.key.startswith("syncer.")
+                    ):
+                        canvas_rows.append(rec)
+                    if isinstance(val_obj, dict) and (
+                        "messages" in val_obj or "bootData" in val_obj
+                    ):
+                        # Full Redux state found inline/historical — extract; always record sightings
+                        clean = sanitize(val_obj)
+                        assert isinstance(clean, dict)
+                        sha = _state_sha(clean)
+                        known = repo.has_state_generation(sha)
+                        if known:
+                            repo.touch_state_generation(sha, seen_at)
+                            skipped_known += 1
+                        ws, channels, users, files, messages, reactions, saved = redux.extract_all(
+                            clean
                         )
-                        repo.upsert_workspace(ws, hlc.now(), seen_at, device_id=device_id)
-                        generations_new += 1
-                # Message-shaped single values from historical records
-                if isinstance(rec.value, dict) and redux.is_message(rec.value):
-                    cid = rec.value.get("channel")
-                    if cid:
-                        hist_src = "idb.leveldb.historical"
-                        if edge_mode:
-                            hist_src = redux.edge_source_label(hist_src)
-                        hist_obs = redux.observation_from_message(
-                            rec.value,
-                            channel_id=str(cid),
-                            workspace_key="unknown",
-                            source=hist_src,
+                        channels, messages = _filter_dms(
+                            channels, messages, capture_dms=settings.capture_dms
                         )
-                        if hist_obs is not None and repo.ingest_observation(
-                            hist_obs,
-                            device_id=device_id,
-                            snapshot_id=snapshot_id,
-                            state_sha256="idb-historical",
-                            seen_at=seen_at,
-                            hlc=hlc.now(),
-                        ):
-                            messages_ingested += 1
-                            _bump(hist_src, messages=1)
+                        hist_base = (
+                            "idb.leveldb.historical"
+                            if rec.state == "deleted"
+                            else (rec.source or "idb.leveldb")
+                        )
+                        for obs in messages:
+                            obs.source = hist_base
+                            if edge_mode:
+                                obs.source = redux.edge_source_label(obs.source)
+                            obs.source_rank = redux.SOURCE_RANK.get(obs.source, obs.source_rank)
+                            if repo.ingest_observation(
+                                obs,
+                                device_id=device_id,
+                                snapshot_id=snapshot_id,
+                                state_sha256=sha,
+                                seen_at=seen_at,
+                                hlc=hlc.now(),
+                            ):
+                                messages_ingested += 1
+                                _bump(obs.source, messages=1)
+                        if not known:
+                            repo.insert_state_generation(
+                                sha,
+                                ws.workspace_key,
+                                ws.self_user_id,
+                                None,
+                                snapshot_id,
+                                seen_at,
+                                vault_path=None,
+                            )
+                            repo.upsert_workspace(ws, hlc.now(), seen_at, device_id=device_id)
+                            generations_new += 1
+                    # Message-shaped single values from historical records
+                    if isinstance(val_obj, dict) and redux.is_message(val_obj):
+                        cid = val_obj.get("channel")
+                        if cid:
+                            hist_src = "idb.leveldb.historical"
+                            if edge_mode:
+                                hist_src = redux.edge_source_label(hist_src)
+                            hist_obs = redux.observation_from_message(
+                                val_obj,
+                                channel_id=str(cid),
+                                workspace_key="unknown",
+                                source=hist_src,
+                            )
+                            if hist_obs is not None and repo.ingest_observation(
+                                hist_obs,
+                                device_id=device_id,
+                                snapshot_id=snapshot_id,
+                                state_sha256="idb-historical",
+                                seen_at=seen_at,
+                                hlc=hlc.now(),
+                            ):
+                                messages_ingested += 1
+                                _bump(hist_src, messages=1)
 
-            # Group canvas records by database
-            by_db: dict[str, list[Any]] = {}
-            for rec in canvas_rows:
-                by_db.setdefault(rec.database, []).append(rec)
-            for db_name, rows in by_db.items():
-                for doc in canvas.extract_from_idb_records(rows, database=db_name):
-                    repo.upsert_canvas(doc, seen_at)
-                    _bump("canvas", canvases=1)
+                # Group canvas records by database
+                by_db: dict[str, list[Any]] = {}
+                for rec in canvas_rows:
+                    by_db.setdefault(rec.database, []).append(rec)
+                for db_name, rows in by_db.items():
+                    for doc in canvas.extract_from_idb_records(rows, database=db_name):
+                        repo.upsert_canvas(doc, seen_at)
+                        _bump("canvas", canvases=1)
 
-            # Note: message yields are already counted per-message under the concrete source
-            # bucket (e.g., "idb.leveldb.historical"). Keep the umbrella bucket for non-message
-            # aggregates like errors to avoid double-counting in yield reports.
-            # ``errors`` remains the total (incl. soft deleted/empty); hard_errors is separate.
-            _bump("idb.historical", errors=hist_err)
-            if hist_hard_err:
-                yield_extras.setdefault("idb.historical", {})["hard_errors"] = hist_hard_err
-        except Exception as exc:  # noqa: BLE001 — never fail the cycle on optional harvest
-            _bump("idb.historical", errors=1)
-            _bump_error_class("idb.historical", f"{type(exc).__name__}: {exc}")
+                # Note: message yields are already counted per-message under the concrete source
+                # bucket (e.g., "idb.leveldb.historical"). Keep the umbrella bucket for non-message
+                # aggregates like errors to avoid double-counting in yield reports.
+                # ``errors`` remains the total (incl. soft deleted/empty); hard_errors is separate.
+                _bump("idb.historical", errors=hist_err)
+                if hist_hard_err:
+                    yield_extras.setdefault("idb.historical", {})["hard_errors"] = hist_hard_err
+                if fp_tag is not None:
+                    repo.set_meta(fp_key, fp_tag)
+            except Exception as exc:  # noqa: BLE001 — never fail the cycle on optional harvest
+                _bump("idb.historical", errors=1)
+                _bump_error_class("idb.historical", f"{type(exc).__name__}: {exc}")
 
         # Session Storage scan (desktop only — Edge allowlist never copies it)
         if not edge_mode:
