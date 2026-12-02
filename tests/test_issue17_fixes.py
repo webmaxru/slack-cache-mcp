@@ -756,3 +756,302 @@ def test_p2_6_stats_as_of_and_channel_freshness(tmp_path: Path) -> None:
     assert ch["C_BEHIND_THREAD"]["newest_captured_ts"] == "1794000000.000100"
     assert ch["C_BEHIND_THREAD"]["newest_known_ts"] == "1795500000.000100"
     repo.close()
+
+
+# ---------------------------------------------------------------------------
+# Copilot review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_copilot_idb_external_blob_resolved_per_revision_and_db_scoped(tmp_path: Path) -> None:
+    from ccl_chromium_reader import ccl_chromium_indexeddb as ccl_idb
+
+    from slack_cache_mcp.desktop.chromium.idb_backend import open_idb_backend
+
+    def _varint(n: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                break
+        return bytes(out)
+
+    def _idb_string_key(text: str) -> bytes:
+        u16 = text.encode("utf-16-be")
+        return b"\x01" + _varint(len(text)) + u16
+
+    profile = tmp_path / "profile_rev"
+    idb_root = profile / "IndexedDB"
+    host = "https_app.slack.com_0"
+    idb_level = idb_root / f"{host}.indexeddb.leveldb"
+    idb_blob = idb_root / f"{host}.indexeddb.blob"
+    idb_level.mkdir(parents=True)
+    (idb_level / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+    (idb_level / "MANIFEST-000001").write_bytes(b"\x00")
+    (idb_blob / "1" / "00").mkdir(parents=True)
+
+    ser = V8Serializer()
+    rev1_blob = wrap_idb_snappy(wrap_blink_v21(ser.dumps({"messages": {"C1": {"1794000000.0001": {"ts": "1794000000.0001", "text": "rev1 msg"}}}})))
+    rev2_blob = wrap_idb_snappy(wrap_blink_v21(ser.dumps({"messages": {"C1": {"1794000000.0002": {"ts": "1794000000.0002", "text": "rev2 msg"}}}})))
+    (idb_blob / "1" / "00" / "5").write_bytes(rev1_blob)
+    (idb_blob / "1" / "00" / "6").write_bytes(rev2_blob)
+
+    raw_k = _idb_string_key("persist:state")
+    raw_k_db2 = _idb_string_key("persist:other_db")
+
+    entries = [
+        # Revision 1 in db=1: ObjectStoreData (seq=1) + BlobEntryKey blob=5 (seq=2)
+        (1, ccl_idb.IndexedDb.make_prefix(1, 1, 1) + raw_k, b"\x01\xff\x11\x01" + _varint(len(rev1_blob)) + _varint(0)),
+        (1, ccl_idb.IndexedDb.make_prefix(1, 1, 3) + raw_k, b"\x00" + _varint(5) + _varint(0) + _varint(len(rev1_blob))),
+        # Revision 2 in db=1: ObjectStoreData (seq=3) + BlobEntryKey blob=6 (seq=4)
+        (1, ccl_idb.IndexedDb.make_prefix(1, 1, 1) + raw_k, b"\x01\xff\x11\x01" + _varint(len(rev2_blob)) + _varint(0)),
+        (1, ccl_idb.IndexedDb.make_prefix(1, 1, 3) + raw_k, b"\x00" + _varint(6) + _varint(0) + _varint(len(rev2_blob))),
+        # db=2 references blob=5 which only exists in db=1 (missing in db=2)
+        (1, ccl_idb.IndexedDb.make_prefix(2, 1, 1) + raw_k_db2, b"\x01\xff\x11\x01" + _varint(len(rev1_blob)) + _varint(0)),
+        (1, ccl_idb.IndexedDb.make_prefix(2, 1, 3) + raw_k_db2, b"\x00" + _varint(5) + _varint(0) + _varint(len(rev1_blob))),
+    ]
+    _write_leveldb_log(idb_level / "000003.log", entries)
+
+    harvested = harvest_leveldb_dir(idb_level, blob_root=idb_blob)
+    db1_texts = {
+        next(iter(val["messages"]["C1"].values()))["text"]
+        for raw, val, err in harvested
+        if raw.db_id == 1 and err is None and isinstance(val, dict)
+    }
+    assert db1_texts == {"rev1 msg", "rev2 msg"}
+
+    db2_recs = [r for r in harvested if r[0].db_id == 2]
+    assert len(db2_recs) == 1
+    assert db2_recs[0][1] is None
+    assert db2_recs[0][2] is not None
+
+    # Also verify open_idb_backend keeps blob_root lookup DB-scoped (no cross-DB rglob fallback)
+    backend_recs = [r for r in open_idb_backend(profile).iter_records(include_deleted=True) if r.key == "persist:other_db"]
+    assert len(backend_recs) == 1
+    assert backend_recs[0].value is None
+    assert backend_recs[0].error is not None
+
+
+def test_copilot_idb_skip_fingerprint_respects_capture_dms(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from ccl_chromium_reader import ccl_chromium_indexeddb as ccl_idb
+
+    def _varint(n: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                break
+        return bytes(out)
+
+    profile = tmp_path / "profile_dms"
+    idb_level = profile / "IndexedDB" / "https_app.slack.com_0.indexeddb.leveldb"
+    idb_level.mkdir(parents=True)
+    (idb_level / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+    (idb_level / "MANIFEST-000001").write_bytes(b"\x00")
+    (profile / "local-settings.json").write_text("{}", encoding="utf-8")
+
+    ser = V8Serializer()
+    state = {
+        "bootData": {
+            "user_id": "U1",
+            "team_id": "T0SYNTH1001",
+            "enterprise_id": "E0SYNTH1001",
+        },
+        "teams": {
+            "T0SYNTH1001": {
+                "id": "T0SYNTH1001",
+                "name": "SYNTHWS",
+                "domain": "synthws",
+                "enterprise_id": "E0SYNTH1001",
+            }
+        },
+        "channels": {
+            "D0SYNTHDM1": {"id": "D0SYNTHDM1", "is_im": True, "user": "U2"},
+        },
+        "messages": {
+            "D0SYNTHDM1": {
+                "1794000000.000100": {
+                    "ts": "1794000000.000100",
+                    "user": "U2",
+                    "text": "dm message in idb",
+                }
+            }
+        },
+    }
+    inline_blob = wrap_idb_snappy(wrap_blink_v21(ser.dumps(state)))
+    raw_k = b"\x01" + _varint(len("persist:dm")) + "persist:dm".encode("utf-16-be")
+    _write_leveldb_log(
+        idb_level / "000003.log",
+        [(1, ccl_idb.IndexedDb.make_prefix(1, 1, 1) + raw_k, b"\x01" + inline_blob)],
+    )
+
+    data = tmp_path / "data_dms"
+    base_settings = load_settings(data_dir=data, source=profile)
+    s_no_dm = replace(base_settings, capture_dms=False)
+    run_snapshot_once(s_no_dm)
+    r1 = SqliteRepository(s_no_dm.archive_db, read_only=True)
+    assert r1.read_channel("D0SYNTHDM1", limit=10)["messages"] == []
+    r1.close()
+
+    # Flip capture_dms=True without modifying IndexedDB/ -> must not skip!
+    s_with_dm = replace(base_settings, capture_dms=True)
+    run_snapshot_once(s_with_dm)
+    r2 = SqliteRepository(s_with_dm.archive_db, read_only=True)
+    msgs = r2.read_channel("D0SYNTHDM1", limit=10)["messages"]
+    assert [m["text"] for m in msgs] == ["dm message in idb"]
+    r2.close()
+
+
+def test_copilot_sync_resolve_chained_alias_and_fold_export_raw(tmp_path: Path) -> None:
+    from slack_cache_mcp.sync.apply import apply_change_row
+
+    # 1) resolve_content_sha256 follows remap -> alias -> alias chain
+    repo = SqliteRepository(tmp_path / "alias_chain.db")
+    _seed_ws_and_channel(repo)
+    filed_obs = _obs(
+        "C0SYNTH1001",
+        "1794000000.000500",
+        "attached doc",
+        files=[{"id": "F1", "name": "doc.pdf"}],
+    )
+    repo.ingest_observation(
+        filed_obs,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-12-01T10:00:00Z",
+        hlc="1-0-dev1",
+    )
+    repo.record_content_sha_alias("C0SYNTH1001", "1794000000.000500", "unfiled_mid", "mid_hop")
+    repo.record_content_sha_alias("C0SYNTH1001", "1794000000.000500", "mid_hop", filed_obs.content_sha256)
+    resolved = repo.resolve_content_sha256(
+        "C0SYNTH1001",
+        "1794000000.000500",
+        "legacy_sha",
+        remap={("C0SYNTH1001", "1794000000.000500", "legacy_sha"): "unfiled_mid"},
+    )
+    assert resolved == filed_obs.content_sha256
+
+    # 2) Folding unfiled onto filed emits surviving filed raw in change_log
+    unfiled_obs = _obs("C0SYNTH1001", "1794000000.000500", "attached doc", source_rank=90)
+    repo.ingest_observation(
+        unfiled_obs,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at="2026-12-01T10:05:00Z",
+        hlc="2-0-dev1",
+        write_change_log=True,
+    )
+    cl_rows = repo._conn.execute(
+        """
+        SELECT seq, device_id, entity, entity_key, op, payload_json, payload_sha256, hlc
+        FROM change_log
+        WHERE entity='message_version' AND entity_key=?
+        ORDER BY seq DESC LIMIT 1
+        """,
+        (f"C0SYNTH1001|1794000000.000500|{filed_obs.content_sha256}",),
+    ).fetchone()
+    assert cl_rows is not None
+    exported_payload = json.loads(cl_rows["payload_json"])
+    assert exported_payload["content_sha256"] == filed_obs.content_sha256
+    assert content_sha256(exported_payload["raw"]) == filed_obs.content_sha256
+    assert exported_payload["raw"]["files"][0]["id"] == "F1"
+
+    # 3) Applying a legacy unfiled version + sighting onto a peer that already has filed_obs
+    peer = SqliteRepository(tmp_path / "peer.db")
+    _seed_ws_and_channel(peer)
+    peer.ingest_observation(
+        filed_obs,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-12-01T10:00:00Z",
+        hlc="1-0-dev1",
+    )
+    peer.upsert_device("dev2", "peer2")
+    remap: dict[tuple[str, str, str], str] = {}
+    legacy_ver_payload = {
+        "channel_id": "C0SYNTH1001",
+        "ts": "1794000000.000500",
+        "workspace_key": "E0SYNTH1001",
+        "content_sha256": "legacy_old_sha",
+        "text": "attached doc",
+        "search_text": "attached doc",
+        "raw": unfiled_obs.raw,
+        "source": "desktop.redux",
+        "source_rank": 60,
+        "first_seen": "2026-12-01T10:01:00Z",
+        "last_seen": "2026-12-01T10:01:00Z",
+    }
+    legacy_sight_payload = {
+        "channel_id": "C0SYNTH1001",
+        "ts": "1794000000.000500",
+        "content_sha256": "legacy_old_sha",
+        "device_id": "dev2",
+        "source": "desktop.redux",
+        "first_seen": "2026-12-01T10:01:00Z",
+        "last_seen": "2026-12-01T10:01:00Z",
+        "snapshot_id": "snap_dev2",
+        "state_sha256": "s_dev2",
+    }
+    apply_change_row(
+        peer,
+        {
+            "device_id": "dev2",
+            "entity": "message_version",
+            "entity_key": "C0SYNTH1001|1794000000.000500|legacy_old_sha",
+            "op": "upsert",
+            "hlc": "3-0-dev2",
+            "payload": legacy_ver_payload,
+        },
+        hash_remap=remap,
+    )
+    apply_change_row(
+        peer,
+        {
+            "device_id": "dev2",
+            "entity": "sighting",
+            "entity_key": "C0SYNTH1001|1794000000.000500|legacy_old_sha|dev2|desktop.redux",
+            "op": "upsert",
+            "hlc": "3-1-dev2",
+            "payload": legacy_sight_payload,
+        },
+        hash_remap=remap,
+    )
+    sights = peer._conn.execute(
+        "SELECT content_sha256, device_id FROM message_sightings WHERE channel_id='C0SYNTH1001' AND ts='1794000000.000500'"
+    ).fetchall()
+    assert {(r["device_id"], r["content_sha256"]) for r in sights} == {
+        ("dev1", filed_obs.content_sha256),
+        ("dev2", filed_obs.content_sha256),
+    }
+    # Also verify importing the folded export payload does not create a reverse alias
+    apply_change_row(
+        peer,
+        {
+            "device_id": "dev1",
+            "entity": "message_version",
+            "entity_key": cl_rows["entity_key"],
+            "op": "upsert",
+            "hlc": cl_rows["hlc"],
+            "payload": exported_payload,
+        },
+    )
+    rev_alias = peer._conn.execute(
+        "SELECT new_sha FROM content_sha_aliases WHERE channel_id='C0SYNTH1001' AND ts='1794000000.000500' AND old_sha=?",
+        (filed_obs.content_sha256,),
+    ).fetchone()
+    assert rev_alias is None
+    repo.close()
+    peer.close()

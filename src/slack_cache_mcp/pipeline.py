@@ -500,7 +500,11 @@ def _ingest_profile(
         # Historical / inline IDB records (LevelDB + side-cars)
         idb_fp = _idb_dir_fingerprint(mirror / "IndexedDB")
         fp_key = f"idb_harvest_fp:{source_id}"
-        fp_tag = f"v2:{idb_fp}" if idb_fp else None
+        fp_tag = (
+            f"v2:dms={1 if settings.capture_dms else 0}:{idb_fp}"
+            if idb_fp
+            else None
+        )
         if fp_tag is not None and repo.get_meta(fp_key) == fp_tag:
             _bump("idb.historical", errors=0)
             yield_extras.setdefault("idb.historical", {})["skipped_unchanged"] = True

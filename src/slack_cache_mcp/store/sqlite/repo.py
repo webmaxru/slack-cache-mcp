@@ -1993,31 +1993,39 @@ class SqliteRepository:
         Used by sync import/export so pre-v7 hashes converge with the v7
         content_sha256 algorithm instead of recreating duplicate versions.
         """
+        cur = incoming_sha
         if remap:
-            mapped = remap.get((channel_id, ts, incoming_sha))
+            mapped = remap.get((channel_id, ts, cur))
             if mapped:
-                return mapped
+                cur = mapped
         # Durable old→canonical map (survives across incremental sighting-only bundles).
         # Lookup-only: never write here (callers may be mid-transaction / pre-BEGIN).
         self._ensure_content_sha_aliases_table()
-        alias = self._conn.execute(
-            """
-            SELECT new_sha FROM content_sha_aliases
-            WHERE channel_id=? AND ts=? AND old_sha=?
-            """,
-            (channel_id, ts, incoming_sha),
-        ).fetchone()
-        if alias and alias["new_sha"]:
-            return str(alias["new_sha"])
+        seen: set[str] = {cur}
+        for _ in range(16):
+            alias = self._conn.execute(
+                """
+                SELECT new_sha FROM content_sha_aliases
+                WHERE channel_id=? AND ts=? AND old_sha=?
+                """,
+                (channel_id, ts, cur),
+            ).fetchone()
+            if not alias or not alias["new_sha"]:
+                break
+            nxt = str(alias["new_sha"])
+            if nxt in seen:
+                break
+            seen.add(nxt)
+            cur = nxt
         exists = self._conn.execute(
             """
             SELECT 1 FROM message_versions
             WHERE channel_id=? AND ts=? AND content_sha256=?
             """,
-            (channel_id, ts, incoming_sha),
+            (channel_id, ts, cur),
         ).fetchone()
-        if exists:
-            return incoming_sha
+        if exists or cur != incoming_sha:
+            return cur
         rows = self._conn.execute(
             """
             SELECT content_sha256, raw_json FROM message_versions
@@ -2026,21 +2034,21 @@ class SqliteRepository:
             (channel_id, ts),
         ).fetchall()
         if not rows:
-            return incoming_sha
+            return cur
         from slack_cache_mcp.ingest.hashing import content_sha256 as _content_sha256
 
-        # Prefer a version whose raw already canonicalizes to incoming_sha
+        # Prefer a version whose raw already canonicalizes to cur
         # (incoming was computed with the new algorithm against matching raw).
         for r in rows:
             try:
                 raw = json.loads(r["raw_json"] or "{}")
             except (TypeError, json.JSONDecodeError):
                 raw = {}
-            if isinstance(raw, dict) and _content_sha256(raw) == incoming_sha:
+            if isinstance(raw, dict) and _content_sha256(raw) == cur:
                 return str(r["content_sha256"])
         if len(rows) == 1:
             return str(rows[0]["content_sha256"])
-        return incoming_sha
+        return cur
 
     def _rewrite_change_log_content_hashes(self) -> None:
         """Rewrite queued message_version/sighting change_log rows to canonical hashes."""
@@ -4901,6 +4909,7 @@ class SqliteRepository:
         ).fetchone()
         raw = json.dumps(obs.raw, ensure_ascii=False)
         target_sha = obs.content_sha256
+        folded_row: sqlite3.Row | None = None
         inserted_new = existed is None
 
         if existed is None:
@@ -5035,6 +5044,16 @@ class SqliteRepository:
                         target_sha,
                     ),
                 )
+                folded_row = self._conn.execute(
+                    """
+                    SELECT edited_ts, is_deletion, is_partial, source_rank,
+                           user_id, thread_ts, subtype, text, search_text,
+                           raw_json, reply_count, latest_reply, first_seen, last_seen
+                    FROM message_versions
+                    WHERE channel_id=? AND ts=? AND content_sha256=?
+                    """,
+                    (obs.channel_id, obs.ts, target_sha),
+                ).fetchone()
                 inserted_new = False
             else:
                 self._conn.execute(
@@ -5126,28 +5145,63 @@ class SqliteRepository:
         if write_change_log:
             # Version content only (stable). Sightings are a separate outbox entity.
             # Include first_seen/last_seen so sync peers get real observation times.
-            version_payload = {
-                "channel_id": obs.channel_id,
-                "ts": obs.ts,
-                "workspace_key": obs.workspace_key,
-                "content_sha256": target_sha,
-                "edited_ts": obs.edited_ts,
-                "is_deletion": obs.is_deletion,
-                "is_partial": obs.is_partial,
-                "source_rank": obs.source_rank,
-                "user_id": obs.user_id,
-                "thread_ts": obs.thread_ts,
-                "subtype": obs.subtype,
-                "text": obs.text,
-                "search_text": obs.search_text,
-                "raw": obs.raw,
-                "source": obs.source,
-                "reply_count": obs.reply_count,
-                "latest_reply": obs.latest_reply,
-                "reply_users": obs.reply_users,
-                "first_seen": seen_at,
-                "last_seen": seen_at,
-            }
+            if folded_row is not None:
+                try:
+                    folded_raw = json.loads(folded_row["raw_json"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    folded_raw = {}
+                if not isinstance(folded_raw, dict):
+                    folded_raw = {}
+                folded_reply_users = (
+                    list(folded_raw["reply_users"])
+                    if isinstance(folded_raw.get("reply_users"), list)
+                    else obs.reply_users
+                )
+                version_payload = {
+                    "channel_id": obs.channel_id,
+                    "ts": obs.ts,
+                    "workspace_key": obs.workspace_key,
+                    "content_sha256": target_sha,
+                    "edited_ts": folded_row["edited_ts"],
+                    "is_deletion": bool(folded_row["is_deletion"]),
+                    "is_partial": bool(folded_row["is_partial"]),
+                    "source_rank": int(folded_row["source_rank"]),
+                    "user_id": folded_row["user_id"],
+                    "thread_ts": folded_row["thread_ts"],
+                    "subtype": folded_row["subtype"],
+                    "text": folded_row["text"],
+                    "search_text": folded_row["search_text"],
+                    "raw": folded_raw,
+                    "source": obs.source,
+                    "reply_count": folded_row["reply_count"],
+                    "latest_reply": folded_row["latest_reply"],
+                    "reply_users": folded_reply_users,
+                    "first_seen": folded_row["first_seen"],
+                    "last_seen": folded_row["last_seen"],
+                }
+            else:
+                version_payload = {
+                    "channel_id": obs.channel_id,
+                    "ts": obs.ts,
+                    "workspace_key": obs.workspace_key,
+                    "content_sha256": target_sha,
+                    "edited_ts": obs.edited_ts,
+                    "is_deletion": obs.is_deletion,
+                    "is_partial": obs.is_partial,
+                    "source_rank": obs.source_rank,
+                    "user_id": obs.user_id,
+                    "thread_ts": obs.thread_ts,
+                    "subtype": obs.subtype,
+                    "text": obs.text,
+                    "search_text": obs.search_text,
+                    "raw": obs.raw,
+                    "source": obs.source,
+                    "reply_count": obs.reply_count,
+                    "latest_reply": obs.latest_reply,
+                    "reply_users": obs.reply_users,
+                    "first_seen": seen_at,
+                    "last_seen": seen_at,
+                }
             entity_key = f"{obs.channel_id}|{obs.ts}|{target_sha}"
             self.append_entity_change(
                 hlc=hlc,

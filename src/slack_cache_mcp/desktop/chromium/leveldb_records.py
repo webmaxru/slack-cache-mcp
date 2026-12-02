@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+from bisect import bisect_left
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -91,13 +92,15 @@ def _parse_chromium_idb_metadata(
 ) -> tuple[
     dict[int, str],
     dict[tuple[int, int], str],
-    dict[tuple[int, int, bytes, int], int],
+    dict[tuple[int, int, bytes], list[tuple[int, dict[int, int]]]],
+    dict[tuple[int, int, bytes], list[int]],
 ]:
-    """Extract database names, object store names, and external blob numbers."""
+    """Extract database names, object store names, and per-revision external blob maps."""
     # Global metadata: key prefix 00 00 00 00 c9 -> db_id
     db_name_recs: dict[bytes, RawLevelRecord] = {}
     store_meta_recs: dict[tuple[int, int], RawLevelRecord] = {}
     ext_recs: list[tuple[int, int, bytes, int, bytes]] = []
+    data_seqs_raw: dict[tuple[int, int, bytes], set[int]] = {}
 
     for r in raw_records:
         if r.user_key.startswith(b"\x00\x00\x00\x00\xc9") and r.state == "live":
@@ -125,6 +128,8 @@ def _parse_chromium_idb_metadata(
                             store_meta_recs[k_meta] = r
         elif db_id >= 1 and store_id >= 1 and index_id == 3 and r.value:
             ext_recs.append((db_id, store_id, tail, r.seq, r.value))
+        elif db_id >= 1 and store_id >= 1 and index_id == 1 and r.value:
+            data_seqs_raw.setdefault((db_id, store_id, tail), set()).add(r.seq)
 
     db_names: dict[int, str] = {}
     for rec in db_name_recs.values():
@@ -148,19 +153,70 @@ def _parse_chromium_idb_metadata(
         with contextlib.suppress(Exception):
             store_names[(db_id, obj_store_id)] = rec.value.decode("utf-16-be", errors="replace")
 
-    ext_blobs: dict[tuple[int, int, bytes, int], int] = {}
+    ext_revs: dict[tuple[int, int, bytes], list[tuple[int, dict[int, int]]]] = {}
     ext_recs.sort(key=lambda item: item[3])
-    for db_id, store_id, raw_key, _seq, val_bytes in ext_recs:
+    for db_id, store_id, raw_key, seq, val_bytes in ext_recs:
         with contextlib.suppress(Exception):
             buff = io.BytesIO(val_bytes)
             idx = 0
+            mapping: dict[int, int] = {}
             while buff.tell() < len(val_bytes):
                 info = ccl_idb.IndexedDBExternalObject.from_stream(buff)
                 if info.blob_number is not None:
-                    ext_blobs[(db_id, store_id, raw_key, idx)] = int(info.blob_number)
+                    mapping[idx] = int(info.blob_number)
                 idx += 1
+            if mapping:
+                ext_revs.setdefault((db_id, store_id, raw_key), []).append((seq, mapping))
 
-    return db_names, store_names, ext_blobs
+    data_seqs = {k: sorted(v) for k, v in data_seqs_raw.items()}
+    return db_names, store_names, ext_revs, data_seqs
+
+
+def _resolve_ext_blob_number(
+    ext_revs: dict[tuple[int, int, bytes], list[tuple[int, dict[int, int]]]],
+    data_seqs: dict[tuple[int, int, bytes], list[int]],
+    *,
+    db_id: int,
+    store_id: int,
+    raw_key: bytes,
+    data_seq: int,
+    ext_idx: int,
+) -> int | None:
+    """Resolve the external blob number for the ObjectStoreData revision at ``data_seq``."""
+    revs = ext_revs.get((db_id, store_id, raw_key))
+    if not revs:
+        return None
+    if len(revs) == 1:
+        return revs[0][1].get(ext_idx)
+    d_list = data_seqs.get((db_id, store_id, raw_key)) or [data_seq]
+    pos = bisect_left(d_list, data_seq)
+    prev_d = d_list[pos - 1] if pos > 0 else None
+    next_d = d_list[pos + 1] if pos + 1 < len(d_list) else None
+
+    if revs[0][0] >= d_list[0]:
+        # Standard Chromium WriteBatch order: ObjectStoreData precedes BlobEntryKey.
+        in_win = [
+            mapping
+            for seq, mapping in revs
+            if seq >= data_seq and (next_d is None or seq < next_d) and ext_idx in mapping
+        ]
+        if in_win:
+            return in_win[-1][ext_idx]
+    else:
+        # Reverse order (e.g. BlobEntryKey written before ObjectStoreData in batch).
+        in_win = [
+            mapping
+            for seq, mapping in revs
+            if (prev_d is None or seq > prev_d) and seq <= data_seq and ext_idx in mapping
+        ]
+        if in_win:
+            return in_win[-1][ext_idx]
+
+    candidates = [(abs(seq - data_seq), seq, mapping) for seq, mapping in revs if ext_idx in mapping]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], -item[1]))
+    return candidates[0][2][ext_idx]
 
 
 def _decode_idb_key_str(raw_key: bytes) -> str:
@@ -195,13 +251,12 @@ def _read_chromium_blob_file(
     db_id: int,
     blob_number: int,
 ) -> bytes | None:
-    for db_dir in (f"{db_id:x}", str(db_id)):
-        p = blob_root / db_dir / f"{blob_number >> 8:02x}" / f"{blob_number:x}"
-        if p.is_file():
-            try:
-                return p.read_bytes()
-            except OSError:
-                return None
+    p = blob_root / f"{db_id:x}" / f"{blob_number >> 8:02x}" / f"{blob_number:x}"
+    if p.is_file():
+        try:
+            return p.read_bytes()
+        except OSError:
+            return None
     return None
 
 
@@ -214,7 +269,9 @@ def harvest_leveldb_dir(
 ) -> list[tuple[RawLevelRecord, Any | None, str | None]]:
     """Return [(raw, decoded_or_None, error_or_None), ...]."""
     raw_records = list(iter_raw_records(leveldb_dir))
-    is_chromium_idb = any(r.user_key.startswith(b"\x00\x00\x00\x00") for r in raw_records)
+    is_chromium_idb = leveldb_dir.name.endswith(".indexeddb.leveldb") or any(
+        r.user_key.startswith(b"\x00\x00\x00\x00") for r in raw_records
+    )
     out: list[tuple[RawLevelRecord, Any | None, str | None]] = []
 
     if not is_chromium_idb:
@@ -228,7 +285,7 @@ def harvest_leveldb_dir(
             out.append((raw, val, err))
         return out
 
-    db_names, store_names, ext_blobs = _parse_chromium_idb_metadata(raw_records)
+    db_names, store_names, ext_revs, data_seqs = _parse_chromium_idb_metadata(raw_records)
     for raw in raw_records:
         try:
             db_id, store_id, index_id, prefix_len = ccl_idb.IndexedDb.read_prefix(
@@ -272,19 +329,26 @@ def harvest_leveldb_dir(
             _db_id: int = db_id,
             _store_id: int = store_id,
             _raw_key: bytes = raw_key,
+            _data_seq: int = raw.seq,
         ) -> bytes | None:
-            blob_number = ext_blobs.get((_db_id, _store_id, _raw_key, int(ext_idx)))
-            if blob_number is not None and blob_root is not None:
-                data = _read_chromium_blob_file(
+            blob_number = _resolve_ext_blob_number(
+                ext_revs,
+                data_seqs,
+                db_id=_db_id,
+                store_id=_store_id,
+                raw_key=_raw_key,
+                data_seq=_data_seq,
+                ext_idx=int(ext_idx),
+            )
+            if blob_root is not None:
+                if blob_number is None:
+                    return None
+                return _read_chromium_blob_file(
                     blob_root, db_id=_db_id, blob_number=blob_number
                 )
-                if data is not None:
-                    return data
-            if blob_lookup is not None and blob_number is not None:
-                data = blob_lookup(blob_number)
-                if data is not None:
-                    return data
-            if blob_lookup is not None and blob_number is None:
+            if blob_lookup is not None:
+                if blob_number is not None:
+                    return blob_lookup(blob_number)
                 return blob_lookup(ext_idx)
             return None
 
