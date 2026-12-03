@@ -216,6 +216,9 @@ CREATE TABLE IF NOT EXISTS thread_observations (
   reply_users_json TEXT,
   observed_at TEXT NOT NULL,
   source TEXT NOT NULL,
+  first_seen TEXT NOT NULL DEFAULT '',
+  last_seen TEXT NOT NULL DEFAULT '',
+  sightings INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (channel_id, thread_ts, observed_at, source)
 ) STRICT;
 

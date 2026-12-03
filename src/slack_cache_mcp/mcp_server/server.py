@@ -113,10 +113,20 @@ def build_server(
                 return _time_error(exc)
 
     @mcp.tool(annotations=_ANNOT)
-    def get_thread(channel: str, thread_ts: str, limit: int = 200) -> dict[str, Any]:
+    def get_thread(
+        channel: str,
+        thread_ts: str,
+        limit: int = 200,
+        max_observations: int = 20,
+    ) -> dict[str, Any]:
         """Get a thread root and replies (includes coverage_state / observations)."""
         with repo.read_txn():
-            return repo.get_thread(channel, thread_ts, limit=min(limit, 200))
+            return repo.get_thread(
+                channel,
+                thread_ts,
+                limit=min(limit, 200),
+                max_observations=max(0, min(max_observations, 1000)),
+            )
 
     @mcp.tool(annotations=_ANNOT)
     def get_context(channel: str, ts: str, before: int = 5, after: int = 5) -> dict[str, Any]:
@@ -292,6 +302,7 @@ def build_server(
         active_after: str | None = None,
         tz: str | None = None,
         limit: int = 50,
+        max_observations: int = 20,
     ) -> dict[str, Any]:
         """List known threads with capture completeness and coverage_state."""
         with repo.read_txn():
@@ -305,6 +316,7 @@ def build_server(
                         tz=tz,
                         include_observations=True,
                         limit=min(limit, 200),
+                        max_observations=max(0, min(max_observations, 1000)),
                     )
                 }
             except ValueError as exc:

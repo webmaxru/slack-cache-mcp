@@ -495,16 +495,21 @@ def _ingest_profile(
                 )
 
         # Historical / inline IDB records (LevelDB + side-cars)
+        hist_source = (
+            redux.edge_source_label("idb.leveldb.historical")
+            if edge_mode
+            else "idb.leveldb.historical"
+        )
         idb_fp = _idb_dir_fingerprint(mirror / "IndexedDB")
         fp_key = f"idb_harvest_fp:{source_id}"
         fp_tag = (
-            f"v2:dms={1 if settings.capture_dms else 0}:{idb_fp}"
+            f"v3:dms={1 if settings.capture_dms else 0}:{idb_fp}"
             if idb_fp
             else None
         )
         if fp_tag is not None and repo.get_meta(fp_key) == fp_tag:
-            _bump("idb.historical", errors=0)
-            yield_extras.setdefault("idb.historical", {})["skipped_unchanged"] = True
+            _bump(hist_source, errors=0)
+            yield_extras.setdefault(hist_source, {})["skipped_unchanged"] = True
         else:
             try:
                 backend = open_idb_backend(mirror)
@@ -521,7 +526,7 @@ def _ingest_profile(
                         }
                         if not soft:
                             hist_hard_err += 1
-                        _bump_error_class("idb.historical", str(rec.error))
+                        _bump_error_class(hist_source, str(rec.error))
                     val_obj = rec.value
                     if isinstance(val_obj, str) and val_obj.lstrip().startswith("{"):
                         try:
@@ -618,39 +623,53 @@ def _ingest_profile(
                             if edge_mode:
                                 obs.source = redux.edge_source_label(obs.source)
                             obs.source_rank = redux.SOURCE_RANK.get(obs.source, obs.source_rank)
-                            if repo.ingest_observation(
+                            existed_msg = repo.has_message(obs.channel_id, obs.ts)
+                            is_new_ver = repo.ingest_observation(
                                 obs,
                                 device_id=device_id,
                                 snapshot_id=snapshot_id,
                                 state_sha256=sha,
                                 seen_at=seen_at,
                                 hlc=hlc.now(),
-                            ):
+                            )
+                            _bump(obs.source, messages=1)
+                            ext = yield_extras.setdefault(obs.source, {})
+                            if existed_msg:
+                                ext["messages_matched"] = int(ext.get("messages_matched", 0)) + 1
+                            else:
+                                ext["messages_new"] = int(ext.get("messages_new", 0)) + 1
+                            if is_new_ver:
                                 messages_ingested += 1
-                                _bump(obs.source, messages=1)
+                                ext["versions_new"] = int(ext.get("versions_new", 0)) + 1
                     # Message-shaped single values from historical records
                     if isinstance(val_obj, dict) and redux.is_message(val_obj):
                         cid = val_obj.get("channel")
                         if cid:
-                            hist_src = "idb.leveldb.historical"
-                            if edge_mode:
-                                hist_src = redux.edge_source_label(hist_src)
                             hist_obs = redux.observation_from_message(
                                 val_obj,
                                 channel_id=str(cid),
                                 workspace_key="unknown",
-                                source=hist_src,
+                                source=hist_source,
                             )
-                            if hist_obs is not None and repo.ingest_observation(
-                                hist_obs,
-                                device_id=device_id,
-                                snapshot_id=snapshot_id,
-                                state_sha256="idb-historical",
-                                seen_at=seen_at,
-                                hlc=hlc.now(),
-                            ):
-                                messages_ingested += 1
-                                _bump(hist_src, messages=1)
+                            if hist_obs is not None:
+                                existed_msg = repo.has_message(hist_obs.channel_id, hist_obs.ts)
+                                is_new_ver = repo.ingest_observation(
+                                    hist_obs,
+                                    device_id=device_id,
+                                    snapshot_id=snapshot_id,
+                                    state_sha256="idb-historical",
+                                    seen_at=seen_at,
+                                    hlc=hlc.now(),
+                                )
+                                _bump(hist_source, messages=1)
+                                ext = yield_extras.setdefault(hist_source, {})
+                                if existed_msg:
+                                    ext["messages_matched"] = int(ext.get("messages_matched", 0)) + 1
+                                else:
+                                    ext["messages_new"] = int(ext.get("messages_new", 0)) + 1
+                                if is_new_ver:
+                                    messages_ingested += 1
+                                    ext["versions_new"] = int(ext.get("versions_new", 0)) + 1
 
                 # Group canvas records by database
                 by_db: dict[str, list[Any]] = {}
@@ -661,18 +680,17 @@ def _ingest_profile(
                         repo.upsert_canvas(doc, seen_at)
                         _bump("canvas", canvases=1)
 
-                # Note: message yields are already counted per-message under the concrete source
-                # bucket (e.g., "idb.leveldb.historical"). Keep the umbrella bucket for non-message
-                # aggregates like errors to avoid double-counting in yield reports.
+                # Keep messages and errors on the same canonical historical bucket
+                # so yield reports don't split 0-message error buckets from message rows.
                 # ``errors`` remains the total (incl. soft deleted/empty); hard_errors is separate.
-                _bump("idb.historical", errors=hist_err)
+                _bump(hist_source, errors=hist_err)
                 if hist_hard_err:
-                    yield_extras.setdefault("idb.historical", {})["hard_errors"] = hist_hard_err
+                    yield_extras.setdefault(hist_source, {})["hard_errors"] = hist_hard_err
                 if fp_tag is not None:
                     repo.set_meta(fp_key, fp_tag)
             except Exception as exc:  # noqa: BLE001 — never fail the cycle on optional harvest
-                _bump("idb.historical", errors=1)
-                _bump_error_class("idb.historical", f"{type(exc).__name__}: {exc}")
+                _bump(hist_source, errors=1)
+                _bump_error_class(hist_source, f"{type(exc).__name__}: {exc}")
 
         # Session Storage scan (desktop only — Edge allowlist never copies it)
         if not edge_mode:
