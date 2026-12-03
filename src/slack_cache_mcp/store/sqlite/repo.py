@@ -1315,6 +1315,27 @@ class SqliteRepository:
                 (channel_id, thread_ts, source, run_oa, sighting_at, count),
             )
 
+        def _ensure_run_seeded(r: sqlite3.Row) -> None:
+            run_oa = str(r["observed_at"])
+            has_child = self._conn.execute(
+                """
+                SELECT 1 FROM thread_observation_sightings
+                WHERE channel_id=? AND thread_ts=? AND source=? AND run_observed_at=?
+                LIMIT 1
+                """,
+                (channel_id, thread_ts, source, run_oa),
+            ).fetchone()
+            if has_child is not None:
+                return
+            fs = str(r["first_seen"] or run_oa)
+            ls = str(r["last_seen"] or run_oa)
+            sg = max(1, int(r["sightings"] or 1))
+            if ls > fs and sg >= 2:
+                _record_sighting(run_oa, fs, sg - 1)
+                _record_sighting(run_oa, ls, 1)
+            else:
+                _record_sighting(run_oa, run_oa, sg)
+
         def _load_sightings(r: sqlite3.Row) -> list[tuple[str, int]]:
             run_oa = str(r["observed_at"])
             rows = self._conn.execute(
@@ -1528,6 +1549,7 @@ class SqliteRepository:
             cov_sig = _row_sig(covering)
             cov_oa = str(covering["observed_at"])
             if cov_sig == sig:
+                _ensure_run_seeded(covering)
                 self._conn.execute(
                     """
                     UPDATE thread_observations
@@ -1590,6 +1612,7 @@ class SqliteRepository:
                 succ = r
 
         if pred is not None and _row_sig(pred) == sig:
+            _ensure_run_seeded(pred)
             keeper_oa = str(pred["observed_at"])
             self._conn.execute(
                 """
@@ -1603,6 +1626,7 @@ class SqliteRepository:
             _record_sighting(keeper_oa, observed_at, 1)
             return keeper_oa
         if succ is not None and _row_sig(succ) == sig:
+            _ensure_run_seeded(succ)
             keeper_oa = str(succ["observed_at"])
             self._conn.execute(
                 """

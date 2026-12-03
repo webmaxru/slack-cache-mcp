@@ -1356,3 +1356,53 @@ def test_copilot_readonly_legacy_zero_with_reply_evidence_normalized(
     assert listed[0]["count_verified"] is False
     assert listed[0]["observations"][0]["reply_count"] is None
     ro.close()
+
+
+def test_copilot_raw_inserted_run_extended_then_split_preserves_initial_sighting(
+    tmp_path: Path,
+) -> None:
+    """Raw-inserted run without child sightings preserves earlier sightings if extended then split."""
+    repo = SqliteRepository(tmp_path / "raw-extend-split.db")
+    _setup(repo)
+    tts = "1794849000.000100"
+    src = "redux.messages"
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO thread_observations(
+          channel_id, thread_ts, reply_count, latest_reply, reply_users_json, observed_at, source
+        ) VALUES ('C09J9G50PSQ', ?, 2, NULL, '["U1"]', '2026-11-20T01:00:00Z', ?)
+        """,
+        (tts, src),
+    )
+    repo._conn.commit()  # noqa: SLF001
+
+    # Extend at 03:00 with identical signature.
+    repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        reply_count=2,
+        latest_reply=None,
+        reply_users_json='["U1"]',
+        observed_at="2026-11-20T03:00:00Z",
+        source=src,
+    )
+    # Delayed change at 02:00 splits the extended run into 01:00, 02:00, 03:00.
+    repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        reply_count=3,
+        latest_reply="1794849003.000100",
+        reply_users_json='["U1","U2"]',
+        observed_at="2026-11-20T02:00:00Z",
+        source=src,
+    )
+    obs = sorted(
+        repo.get_thread("C09J9G50PSQ", tts)["observations"],
+        key=lambda o: o["first_seen"],
+    )
+    assert [(o["first_seen"], o["reply_count"], o["sightings"]) for o in obs] == [
+        ("2026-11-20T01:00:00Z", 2, 1),
+        ("2026-11-20T02:00:00Z", 3, 1),
+        ("2026-11-20T03:00:00Z", 2, 1),
+    ]
+    repo.close()
