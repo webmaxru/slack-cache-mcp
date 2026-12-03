@@ -643,12 +643,12 @@ def test_p2_5_chromium_idb_leveldb_blobs_and_unchanged_skip(tmp_path: Path) -> N
 
     res2 = run_snapshot_once(settings)
     sy2 = res2["sources"][0]["source_yield"]
-    assert sy2.get("idb.historical", {}).get("errors", 0) == 0
+    assert sy2.get("idb.leveldb.historical", {}).get("errors", 0) == 0
     repo2 = SqliteRepository(settings.archive_db, read_only=True)
     last_sy = repo2._conn.execute(
         """
         SELECT extras_json FROM source_yield
-        WHERE source_name='idb.historical'
+        WHERE source_name='idb.leveldb.historical'
         ORDER BY snapshot_id DESC LIMIT 1
         """
     ).fetchone()

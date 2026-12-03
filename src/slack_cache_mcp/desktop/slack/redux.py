@@ -396,6 +396,23 @@ def observation_from_message(
         bp = clean["bot_profile"]
         if isinstance(bp.get("name"), str) and bp["name"]:
             username = str(bp["name"])
+    reply_count_val = (
+        int(clean["reply_count"])
+        if isinstance(clean.get("reply_count"), (int, float))
+        else None
+    )
+    latest_reply_val = (
+        normalize_ts(clean.get("latest_reply")) if clean.get("latest_reply") else None
+    )
+    if reply_count_val == 0:
+        has_later_reply = False
+        if latest_reply_val:
+            try:
+                has_later_reply = float(latest_reply_val) > float(ts)
+            except ValueError:
+                has_later_reply = False
+        if reply_users_list or has_later_reply:
+            reply_count_val = None
     return MessageObservation(
         channel_id=channel_id,
         ts=ts,
@@ -412,14 +429,8 @@ def observation_from_message(
         source=source,
         source_rank=SOURCE_RANK.get(source, 50),
         raw=clean,
-        reply_count=(
-            int(clean["reply_count"])
-            if isinstance(clean.get("reply_count"), (int, float))
-            else None
-        ),
-        latest_reply=(
-            normalize_ts(clean.get("latest_reply")) if clean.get("latest_reply") else None
-        ),
+        reply_count=reply_count_val,
+        latest_reply=latest_reply_val,
         reply_users=reply_users_list,
         file_ids=file_ids,
         bot_id=bot_id,

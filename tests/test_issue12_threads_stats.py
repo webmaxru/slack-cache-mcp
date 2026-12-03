@@ -576,7 +576,14 @@ def test_reply_count_zero_with_users_ignored(tmp_path: Path) -> None:
     )
     thr = repo.get_thread("C09J9G50PSQ", root_ts)
     assert thr["reply_count_reported"] == 6
-    assert any(o["reply_count"] == 0 for o in thr["observations"])
+    assert any(
+        o["reply_count"] is None and o["reply_users_json"]
+        for o in thr["observations"]
+    )
+    assert not any(
+        o["reply_count"] == 0 and o["reply_users_json"]
+        for o in thr["observations"]
+    )
     repo.close()
 
 

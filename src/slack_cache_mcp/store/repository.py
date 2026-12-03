@@ -119,6 +119,7 @@ class ArchiveRepository(Protocol):
         thread_ts: str,
         *,
         limit: int = 200,
+        max_observations: int = 20,
     ) -> dict[str, Any]: ...
 
     def get_context(
