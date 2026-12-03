@@ -1165,3 +1165,194 @@ def test_copilot_pre_v8_backfill_does_not_double_count_child_sightings(
         ("2026-11-20T02:00:00Z", 3, 2),
     ]
     repo.close()
+
+
+def test_copilot_split_merges_adjacent_matching_runs_and_remaps_provenance(
+    tmp_path: Path,
+) -> None:
+    """Correcting/splitting a run merges newly matching neighbors and remaps provenance."""
+    repo = SqliteRepository(tmp_path / "merge-neighbors.db")
+    _setup(repo)
+    tts = "1794847000.000100"
+    src = "redux.messages"
+    repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        reply_count=3,
+        latest_reply=None,
+        reply_users_json=None,
+        observed_at="2026-11-20T01:00:00Z",
+        source=src,
+    )
+    repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        reply_count=4,
+        latest_reply=None,
+        reply_users_json=None,
+        observed_at="2026-11-20T02:00:00Z",
+        source=src,
+    )
+    repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        reply_count=3,
+        latest_reply=None,
+        reply_users_json=None,
+        observed_at="2026-11-20T03:00:00Z",
+        source=src,
+    )
+    # Seed threads row pointing provenance at the 03:00 run (which will merge into 01:00).
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT OR REPLACE INTO threads(
+          channel_id, thread_ts, reply_count_reported, replies_captured,
+          updated_hlc, coverage_state, reply_count_reported_source, count_source
+        ) VALUES ('C09J9G50PSQ', ?, 3, 0, '1-0-dev1', 'never_opened', ?, 'observation')
+        """,
+        (tts, json.dumps({"source": src, "observed_at": "2026-11-20T03:00:00Z"}, separators=(",", ":"))),
+    )
+    repo._conn.commit()  # noqa: SLF001
+
+    # Correct 02:00 to rc=3 -> all 3 runs must merge into one 01:00..03:00 run with 4 sightings.
+    keeper_oa = repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        reply_count=3,
+        latest_reply=None,
+        reply_users_json=None,
+        observed_at="2026-11-20T02:00:00Z",
+        source=src,
+        max_merge_on_conflict=False,
+    )
+    assert keeper_oa == "2026-11-20T01:00:00Z"
+    obs = repo.get_thread("C09J9G50PSQ", tts)["observations"]
+    assert len(obs) == 1
+    assert obs[0]["reply_count"] == 3
+    assert obs[0]["first_seen"] == "2026-11-20T01:00:00Z"
+    assert obs[0]["last_seen"] == "2026-11-20T03:00:00Z"
+    assert obs[0]["sightings"] == 4
+
+    prov = repo.get_thread("C09J9G50PSQ", tts)["reply_count_reported_source"]
+    assert json.loads(prov) == {"source": src, "observed_at": "2026-11-20T01:00:00Z"}
+
+    # Verify child sightings belong to survivor and sum to 4.
+    child_rows = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT run_observed_at, SUM(sighting_count) AS total
+        FROM thread_observation_sightings
+        WHERE channel_id='C09J9G50PSQ' AND thread_ts=?
+        GROUP BY run_observed_at
+        """,
+        (tts,),
+    ).fetchall()
+    assert [(r["run_observed_at"], r["total"]) for r in child_rows] == [
+        ("2026-11-20T01:00:00Z", 4)
+    ]
+
+    # Also test splitting tail of a run so the split tail merges with a matching successor.
+    tts2 = "1794847001.000100"
+    for oa, rc in [
+        ("2026-11-20T01:00:00Z", 4),
+        ("2026-11-20T02:00:00Z", 4),
+        ("2026-11-20T03:00:00Z", 3),
+    ]:
+        repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
+            channel_id="C09J9G50PSQ",
+            thread_ts=tts2,
+            reply_count=rc,
+            latest_reply=None,
+            reply_users_json=None,
+            observed_at=oa,
+            source=src,
+        )
+    oa2 = repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts2,
+        reply_count=3,
+        latest_reply=None,
+        reply_users_json=None,
+        observed_at="2026-11-20T02:00:00Z",
+        source=src,
+        max_merge_on_conflict=False,
+    )
+    assert oa2 == "2026-11-20T02:00:00Z"
+    obs2 = sorted(
+        repo.get_thread("C09J9G50PSQ", tts2)["observations"],
+        key=lambda o: o["first_seen"],
+    )
+    assert [
+        (o["first_seen"], o["last_seen"], o["reply_count"], o["sightings"])
+        for o in obs2
+    ] == [
+        ("2026-11-20T01:00:00Z", "2026-11-20T01:00:00Z", 4, 1),
+        ("2026-11-20T02:00:00Z", "2026-11-20T03:00:00Z", 3, 3),
+    ]
+    repo.close()
+
+
+def test_copilot_readonly_legacy_zero_with_reply_evidence_normalized(
+    tmp_path: Path,
+) -> None:
+    """Read-only open of legacy v8 DB normalizes reply_count=0 with reply evidence to None."""
+    db_path = tmp_path / "legacy-v8-zero.db"
+    repo = SqliteRepository(db_path)
+    _setup(repo)
+    tts = "1794848000.000100"
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", tts, "root", reply_count=1, reply_users=["U1"]),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="sv8zero",
+        seen_at="2026-11-20T01:00:00Z",
+        hlc="1-0-dev1",
+    )
+    repo.close()
+
+    conn = sqlite3.connect(db_path)
+    conn.execute("DROP TABLE thread_observations")
+    conn.execute(
+        """
+        CREATE TABLE thread_observations (
+          channel_id TEXT NOT NULL,
+          thread_ts TEXT NOT NULL,
+          reply_count INTEGER,
+          latest_reply TEXT,
+          reply_users_json TEXT,
+          observed_at TEXT NOT NULL,
+          source TEXT NOT NULL,
+          PRIMARY KEY (channel_id, thread_ts, observed_at, source)
+        ) STRICT
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO thread_observations(
+          channel_id, thread_ts, reply_count, latest_reply, reply_users_json, observed_at, source
+        ) VALUES ('C09J9G50PSQ', ?, 0, NULL, '["U1"]', '2026-11-20T01:00:00Z', 'redux.messages')
+        """,
+        (tts,),
+    )
+    conn.execute(
+        """
+        UPDATE threads
+        SET reply_count_reported=0, count_source=NULL, reply_users_json='["U1"]'
+        WHERE channel_id='C09J9G50PSQ' AND thread_ts=?
+        """,
+        (tts,),
+    )
+    conn.execute("UPDATE meta SET value='8' WHERE key='schema_version'")
+    conn.commit()
+    conn.close()
+
+    ro = SqliteRepository(db_path, read_only=True)
+    thr = ro.get_thread("C09J9G50PSQ", tts)
+    assert thr["count_verified"] is False
+    assert len(thr["observations"]) == 1
+    assert thr["observations"][0]["reply_count"] is None
+
+    listed = ro.list_threads(channel="C09J9G50PSQ", include_observations=True)
+    assert len(listed) == 1
+    assert listed[0]["count_verified"] is False
+    assert listed[0]["observations"][0]["reply_count"] is None
+    ro.close()

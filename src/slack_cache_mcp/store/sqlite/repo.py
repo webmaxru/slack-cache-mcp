@@ -1394,6 +1394,113 @@ class SqliteRepository:
                 _record_sighting(oa, sa, cnt)
             return oa
 
+        def _merge_adjacent_runs() -> dict[str, str]:
+            runs = self._conn.execute(
+                """
+                SELECT reply_count, latest_reply, reply_users_json, observed_at,
+                       COALESCE(NULLIF(first_seen, ''), observed_at) AS first_seen,
+                       COALESCE(NULLIF(last_seen, ''), observed_at) AS last_seen,
+                       COALESCE(sightings, 1) AS sightings
+                FROM thread_observations
+                WHERE channel_id=? AND thread_ts=? AND source=?
+                ORDER BY COALESCE(NULLIF(first_seen, ''), observed_at) ASC, observed_at ASC
+                """,
+                (channel_id, thread_ts, source),
+            ).fetchall()
+            remap: dict[str, str] = {}
+            keeper: dict[str, Any] | None = None
+
+            def _flush(k: dict[str, Any] | None) -> None:
+                if k is not None and k["dirty"]:
+                    self._conn.execute(
+                        """
+                        UPDATE thread_observations
+                        SET first_seen=?, last_seen=?, sightings=?
+                        WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
+                        """,
+                        (
+                            k["first_seen"],
+                            k["last_seen"],
+                            k["sightings"],
+                            channel_id,
+                            thread_ts,
+                            k["observed_at"],
+                            source,
+                        ),
+                    )
+
+            for r in runs:
+                r_sig = _row_sig(r)
+                r_oa = str(r["observed_at"])
+                r_fs = str(r["first_seen"] or r_oa)
+                r_ls = str(r["last_seen"] or r_oa)
+                r_sg = max(1, int(r["sightings"] or 1))
+                if keeper is None or r_sig != keeper["sig"]:
+                    _flush(keeper)
+                    keeper = {
+                        "observed_at": r_oa,
+                        "first_seen": r_fs,
+                        "last_seen": r_ls,
+                        "sightings": r_sg,
+                        "sig": r_sig,
+                        "dirty": False,
+                    }
+                    continue
+                for sa, cnt in _load_sightings(r):
+                    _record_sighting(keeper["observed_at"], sa, cnt)
+                self._conn.execute(
+                    """
+                    DELETE FROM thread_observation_sightings
+                    WHERE channel_id=? AND thread_ts=? AND source=? AND run_observed_at=?
+                    """,
+                    (channel_id, thread_ts, source, r_oa),
+                )
+                self._conn.execute(
+                    """
+                    DELETE FROM thread_observations
+                    WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
+                    """,
+                    (channel_id, thread_ts, r_oa, source),
+                )
+                if r_fs < keeper["first_seen"]:
+                    keeper["first_seen"] = r_fs
+                if r_ls > keeper["last_seen"]:
+                    keeper["last_seen"] = r_ls
+                keeper["sightings"] += r_sg
+                keeper["dirty"] = True
+                remap[r_oa] = keeper["observed_at"]
+            _flush(keeper)
+            return remap
+
+        def _remap_thread_provenance(remap: dict[str, str]) -> None:
+            if not remap:
+                return
+            tr = self._conn.execute(
+                """
+                SELECT reply_count_reported_source FROM threads
+                WHERE channel_id=? AND thread_ts=?
+                """,
+                (channel_id, thread_ts),
+            ).fetchone()
+            if not tr or not tr["reply_count_reported_source"]:
+                return
+            with contextlib.suppress(TypeError, json.JSONDecodeError):
+                parsed = json.loads(str(tr["reply_count_reported_source"]))
+                if isinstance(parsed, dict) and str(parsed.get("source") or "") == source:
+                    old_oa = str(parsed.get("observed_at") or "")
+                    if old_oa in remap:
+                        new_src = json.dumps(
+                            {"source": source, "observed_at": remap[old_oa]},
+                            separators=(",", ":"),
+                        )
+                        self._conn.execute(
+                            """
+                            UPDATE threads SET reply_count_reported_source=?
+                            WHERE channel_id=? AND thread_ts=?
+                            """,
+                            (new_src, channel_id, thread_ts),
+                        )
+
         sig = _norm_sig(reply_count, latest_reply, reply_users_json)
         existing = self._conn.execute(
             """
@@ -1456,10 +1563,22 @@ class SqliteRepository:
             if left_pairs:
                 _insert_run(cov_sig, left_pairs)
             mid_sig = _merge_sigs(cov_sig, sig) if same_count > 0 else sig
-            _insert_run(mid_sig, [(observed_at, same_count + 1)])
+            mid_oa = _insert_run(mid_sig, [(observed_at, same_count + 1)])
             if right_pairs:
                 _insert_run(cov_sig, right_pairs)
-            return observed_at
+            remap = _merge_adjacent_runs()
+            surviving_cov = self._conn.execute(
+                """
+                SELECT 1 FROM thread_observations
+                WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
+                """,
+                (channel_id, thread_ts, cov_oa, source),
+            ).fetchone()
+            final_mid = remap.get(mid_oa, mid_oa)
+            if surviving_cov is None and cov_oa not in remap:
+                remap[cov_oa] = final_mid
+            _remap_thread_provenance(remap)
+            return final_mid
 
         # Strictly between existing runs: coalesce only with an adjacent identical run in O(1).
         pred: sqlite3.Row | None = None
@@ -6448,10 +6567,19 @@ class SqliteRepository:
                 ORDER BY observed_at DESC
                 LIMIT ?
             """
-        return [
+        rows = [
             dict(r)
             for r in self._conn.execute(sql, (channel_id, thread_ts, limit)).fetchall()
         ]
+        for row in rows:
+            if row.get("reply_count") == 0 and _reply_count_is_unknown(
+                0,
+                thread_ts=thread_ts,
+                latest_reply=row.get("latest_reply"),
+                reply_users_json=row.get("reply_users_json"),
+            ):
+                row["reply_count"] = None
+        return rows
 
     def get_thread(
         self,
