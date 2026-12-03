@@ -88,7 +88,42 @@ def _scenarios() -> dict[str, dict[str, Any]]:
         _proc(401, 400, "uv.exe", f"uv.exe run --frozen --no-sync --directory {REPO} slackcache sync pull"),
         _proc(402, 4, "powershell.exe", f'powershell.exe -File "{SCRIPTS_DIR}\\other.ps1"'),
     ]
+    other_install = [
+        _proc(
+            500,
+            4,
+            "wscript.exe",
+            r'"wscript.exe" //nologo //B "C:\Users\other\AppData\Local\slackcache\scripts\daemon-silent.vbs"',
+        ),
+        _proc(501, 500, "powershell.exe", "powershell.exe -NoProfile -EncodedCommand BBBB"),
+        _proc(
+            510,
+            4,
+            "uv.exe",
+            rf"uv.exe run --frozen --no-sync --directory {REPO}-other slackcache daemon",
+        ),
+        _proc(511, 510, "python.exe", "python.exe"),
+        _proc(520, 4, "uv.exe", f"uv.exe run --directory {REPO} python worker.py"),
+        _proc(521, 520, "python.exe", "python.exe worker.py"),
+        _proc(
+            530,
+            4,
+            "powershell.exe",
+            f'powershell.exe -File "C:\\elsewhere\\sync-pull.ps1" "{SCRIPTS_DIR}"',
+        ),
+    ]
+    stale_child = _daemon_tree() + [
+        _proc(600, 102, "notepad.exe", "notepad.exe", created="2026-12-03T09:00:00"),
+    ]
     return {
+        "other_install": {"procs": other_install + _unrelated()},
+        "stale_child": {"procs": stale_child},
+        "exact_dir_forms": {
+            "procs": [
+                _proc(700, 4, "uv.exe", f'uv.exe run --directory "{REPO}\\" slackcache sync pull'),
+                _proc(710, 4, "uv.exe", f"uv.exe run --frozen --directory={REPO} slackcache daemon"),
+            ]
+        },
         "daemon": {"procs": _daemon_tree() + _unrelated()},
         "mcp_live": {"procs": _daemon_tree() + _mcp_tree() + _unrelated()},
         "mcp_live_included": {
@@ -117,6 +152,11 @@ foreach ($prop in $in.PSObject.Properties) {
   $k = @(Get-SlackcacheKillList @args2)
   $out[$prop.Name] = @($k | ForEach-Object { [int]$_.ProcessId })
 }
+$self = [Diagnostics.Process]::GetCurrentProcess()
+$out['identity_wrong'] = Stop-VerifiedProcess -Target ([pscustomobject]@{
+  ProcessId = $PID; CreationDate = $self.StartTime.AddMinutes(-30) })
+$out['identity_gone'] = Stop-VerifiedProcess -Target ([pscustomobject]@{
+  ProcessId = 2147483000; CreationDate = $self.StartTime })
 $out['uv_line'] = Get-SilentUvArgumentLine -Repo 'C:\a b\repo' -SlackcacheArgs @('slackcache','sync','pull')
 ConvertTo-Json -Compress -Depth 5 $out
 """
@@ -127,7 +167,7 @@ $ErrorActionPreference = 'Stop'
 $t = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine,CreationDate)
 $k = @(Get-SlackcacheKillList -Processes $t -Repo '__LIVE_REPO__' -ScriptsDir '__LIVE_SCRIPTS__' `
   -ProtectedPids (Get-SelfAndAncestorPids $t))
-$k | ForEach-Object { $_.ProcessId }
+$k | ForEach-Object { '{0}:{1}' -f $_.ProcessId, (Stop-VerifiedProcess -Target $_) }
 """
 
 
@@ -182,8 +222,16 @@ def _run_live_orphan_check() -> dict[str, Any]:
                 LIVE_REPO=str(repo),
                 LIVE_SCRIPTS=str(SCRIPTS),
             )
-            found = {int(x) for x in _ps(script).split()}
-            return {"orphan": orphan.pid, "bystander": bystander.pid, "found": found}
+            results = dict(x.split(":") for x in _ps(script).split())
+            orphan.wait(timeout=10)
+            found = {int(k) for k in results}
+            return {
+                "orphan": orphan.pid,
+                "bystander": bystander.pid,
+                "found": found,
+                "results": results,
+                "bystander_alive": bystander.poll() is None,
+            }
         finally:
             orphan.kill()
             bystander.kill()
@@ -217,6 +265,30 @@ def test_daemon_tree_is_selected_leaf_first_and_unrelated_untouched() -> None:
 
 
 @needs_ps
+def test_other_installations_and_similar_paths_are_not_selected() -> None:
+    assert _ids("other_install") == []
+
+
+@needs_ps
+def test_stale_parent_pid_child_is_not_added_to_tree() -> None:
+    ids = set(_ids("stale_child"))
+    assert 600 not in ids
+    assert {100, 101, 102, 103, 104, 105} <= ids
+
+
+@needs_ps
+def test_uv_directory_forms_are_matched_exactly() -> None:
+    assert set(_ids("exact_dir_forms")) == {700, 710}
+
+
+@needs_ps
+def test_identity_check_refuses_changed_or_missing_process() -> None:
+    assert _BATCH_ERROR is None, _BATCH_ERROR
+    assert _BATCH["identity_wrong"] == "changed"
+    assert _BATCH["identity_gone"] == "gone"
+
+
+@needs_ps
 def test_live_mcp_tree_is_kept_unless_requested() -> None:
     assert not set(_ids("mcp_live")) & {200, 201, 202}
     assert {200, 201, 202} <= set(_ids("mcp_live_included"))
@@ -247,6 +319,8 @@ def test_live_orphan_process_is_found_and_unrelated_survives() -> None:
     assert _BATCH_ERROR is None, _BATCH_ERROR
     assert _LIVE["orphan"] in _LIVE["found"]
     assert _LIVE["bystander"] not in _LIVE["found"]
+    assert _LIVE["results"][str(_LIVE["orphan"])] == "stopped"
+    assert _LIVE["bystander_alive"]
 
 
 @needs_ps
@@ -276,5 +350,6 @@ def test_every_uv_run_in_scripts_is_frozen_and_no_sync() -> None:
 def test_stop_all_sweeps_orphans_after_stopping_tasks() -> None:
     text = (SCRIPTS / "stop-all.ps1").read_text(encoding="utf-8")
     assert text.index("Stop-ScheduledTask") < text.index("Get-SlackcacheKillList")
-    assert "Stop-Process" in text
+    assert "Stop-VerifiedProcess" in text
+    assert "Stop-Process" not in text.replace("handle-verified", "")
     assert "taskkill" not in text.lower()

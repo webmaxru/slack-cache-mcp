@@ -20,6 +20,62 @@ function Resolve-SlackcacheRepo {
   throw 'Cannot resolve slackcache repo: pass -Repo, set SLACKCACHE_REPO, or write repo-path.txt next to the scripts.'
 }
 
+function ConvertTo-NormalizedPath {
+  param([string]$Path)
+  if ($null -eq $Path) { return '' }
+  return $Path.Trim().Trim('"').Replace('/', '\').TrimEnd('\').ToLowerInvariant()
+}
+
+function Split-WindowsCommandLine {
+  # Quote-aware split of a Windows command line into tokens (quotes removed).
+  param([string]$CommandLine)
+  if (-not $CommandLine) { return @() }
+  $out = New-Object System.Collections.ArrayList
+  foreach ($m in [regex]::Matches($CommandLine, '"([^"]*)"|(\S+)')) {
+    if ($m.Groups[1].Success) { [void]$out.Add($m.Groups[1].Value) } else { [void]$out.Add($m.Groups[2].Value) }
+  }
+  return @($out)
+}
+
+function Test-UvRunsSlackcache {
+  # True only for `uv run [flags] --directory <exact repo> [flags] slackcache ...`.
+  param([string[]]$Tokens, [string]$RepoNorm)
+  $dirIdx = -1
+  $dirValue = ''
+  for ($i = 0; $i -lt $Tokens.Count; $i++) {
+    if ($Tokens[$i] -eq '--directory' -and ($i + 1) -lt $Tokens.Count) { $dirIdx = $i + 1; $dirValue = $Tokens[$i + 1]; break }
+    if ($Tokens[$i].StartsWith('--directory=')) { $dirIdx = $i; $dirValue = $Tokens[$i].Substring(12); break }
+  }
+  if ($dirIdx -lt 0 -or (ConvertTo-NormalizedPath $dirValue) -ne $RepoNorm) { return $false }
+  if (-not ($Tokens -contains 'run')) { return $false }
+  for ($j = $dirIdx + 1; $j -lt $Tokens.Count; $j++) {
+    if ($Tokens[$j].StartsWith('-')) { continue }
+    return ($Tokens[$j] -eq 'slackcache' -or $Tokens[$j] -eq 'slackcache.exe')
+  }
+  return $false
+}
+
+function Stop-VerifiedProcess {
+  # Kill the exact process instance seen in the snapshot: hold a handle (the pid cannot be
+  # reused while it is open) and compare its start time with the snapshot creation time.
+  param($Target)
+  $proc = $null
+  try { $proc = [System.Diagnostics.Process]::GetProcessById([int]$Target.ProcessId) } catch { return 'gone' }
+  try {
+    if ($Target.CreationDate) {
+      $snap = [datetime]$Target.CreationDate
+      if ([math]::Abs(($proc.StartTime - $snap).TotalSeconds) -gt 2) { return 'changed' }
+    }
+    $proc.Kill()
+    return 'stopped'
+  } catch {
+    if ($proc.HasExited) { return 'gone' }
+    throw
+  } finally {
+    $proc.Dispose()
+  }
+}
+
 function Test-ProcessAlive {
   # A parent pid only counts if that process is older than the child (guards pid reuse).
   param($ByPid, $Child)
@@ -47,16 +103,18 @@ function Get-SlackcacheKillList {
   param(
     [Parameter(Mandatory = $true)] $Processes,
     [Parameter(Mandatory = $true)][string]$Repo,
-    [string]$ScriptsDir = '',
+    [string[]]$ScriptsDir = @(),
     [int[]]$ProtectedPids = @(),
     [switch]$IncludeMcp
   )
 
   $Processes = @($Processes | ForEach-Object { $_ })
-  $repoNorm = $Repo.TrimEnd('\').ToLowerInvariant()
+  $repoNorm = ConvertTo-NormalizedPath $Repo
   $venvScripts = "$repoNorm\.venv\scripts\slackcache"
   $scriptNames = @('sync-pull.ps1', 'evening-snapshot-push.ps1', 'weekly-pull-note.ps1', 'daemon-run.ps1')
-  $scriptsNorm = if ($ScriptsDir) { $ScriptsDir.TrimEnd('\').ToLowerInvariant() } else { '' }
+  $scriptsNorm = @($ScriptsDir | Where-Object { $_ } | ForEach-Object { ConvertTo-NormalizedPath $_ })
+  $vbsPaths = @($scriptsNorm | ForEach-Object { "$_\daemon-silent.vbs" })
+  $knownScripts = @($scriptsNorm | ForEach-Object { $d = $_; $scriptNames | ForEach-Object { "$d\$_" } })
 
   $byPid = @{}
   foreach ($p in $Processes) { $byPid[[int]$p.ProcessId] = $p }
@@ -69,14 +127,18 @@ function Get-SlackcacheKillList {
 
   $matched = @{}
   foreach ($p in $Processes) {
-    $cmd = if ($p.CommandLine) { ([string]$p.CommandLine).ToLowerInvariant() } else { '' }
     $name = if ($p.Name) { ([string]$p.Name).ToLowerInvariant() } else { '' }
+    $tokens = @(Split-WindowsCommandLine ([string]$p.CommandLine) | ForEach-Object { ConvertTo-NormalizedPath $_ })
     $hit = $false
-    if ($cmd.Contains($venvScripts)) { $hit = $true }
-    elseif ($name -eq 'wscript.exe' -and $cmd.Contains('daemon-silent.vbs')) { $hit = $true }
-    elseif ($name -eq 'uv.exe' -and $cmd.Contains($repoNorm) -and $cmd -match '\bslackcache\b') { $hit = $true }
-    elseif ($scriptsNorm -and ($name -eq 'powershell.exe' -or $name -eq 'pwsh.exe') -and $cmd.Contains($scriptsNorm)) {
-      foreach ($s in $scriptNames) { if ($cmd.Contains($s)) { $hit = $true; break } }
+    foreach ($t in $tokens) {
+      if ($t -eq $venvScripts -or $t -eq "$venvScripts.exe") { $hit = $true; break }
+    }
+    if (-not $hit -and $name -eq 'wscript.exe') {
+      foreach ($v in $vbsPaths) { if ($tokens -contains $v) { $hit = $true; break } }
+    }
+    if (-not $hit -and $name -eq 'uv.exe' -and (Test-UvRunsSlackcache $tokens $repoNorm)) { $hit = $true }
+    if (-not $hit -and $knownScripts.Count -gt 0 -and ($name -eq 'powershell.exe' -or $name -eq 'pwsh.exe')) {
+      foreach ($s in $knownScripts) { if ($tokens -contains $s) { $hit = $true; break } }
     }
     if ($hit) { $matched[[int]$p.ProcessId] = $true }
   }
@@ -98,7 +160,7 @@ function Get-SlackcacheKillList {
       [void]$tree.Add($cur)
       if ($children.ContainsKey([int]$cur.ProcessId)) {
         foreach ($c in $children[[int]$cur.ProcessId]) {
-          if ([int]$c.ProcessId -ne [int]$cur.ProcessId) { $queue.Enqueue($c) }
+          if ([int]$c.ProcessId -ne [int]$cur.ProcessId -and (Test-ProcessAlive $byPid $c)) { $queue.Enqueue($c) }
         }
       }
     }

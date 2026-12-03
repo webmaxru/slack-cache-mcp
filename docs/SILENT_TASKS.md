@@ -27,15 +27,18 @@ and keep running detached, still holding the archive and `.venv` open.
 
 The sweep (`stop-orphans.ps1`) only targets this product:
 
-- command lines containing this checkout's `.venv\Scripts\slackcache*`;
-- `uv.exe` launches of `slackcache` with `--directory <repo>`;
-- `wscript.exe` running `daemon-silent.vbs`;
-- `powershell.exe` running one of the known scripts from the scripts directory;
-- plus every descendant of those (the VBS-spawned hidden PowerShell carries only an encoded command).
+- command-line tokens equal to this checkout's `.venv\Scripts\slackcache[.exe]` (exact path);
+- `uv.exe` launches whose `--directory` is exactly this checkout and whose command is `slackcache`;
+- `wscript.exe` running `daemon-silent.vbs` from the exact scripts directory (the checkout's
+  `packaging\scripts` or `%LOCALAPPDATA%\slackcache\scripts`), so another installation's launcher is ignored;
+- `powershell.exe` running one of the known scripts by exact path from those directories;
+- plus descendants, each edge checked against creation times so a reused parent PID cannot pull
+  in unrelated processes (the VBS-spawned hidden PowerShell carries only an encoded command).
 
 It never touches unrelated Python, itself, or its own ancestors. Processes are stopped
-leaf-first with `Stop-Process`, outcomes are logged to `%LOCALAPPDATA%\slackcache\logs\ops-control.log`,
-and the exit code is `2` if anything survives.
+leaf-first. Each kill holds a process handle and compares the start time with the snapshot, so a
+PID reused during shutdown is skipped (`changed`) instead of killed. Outcomes are logged to
+`%LOCALAPPDATA%\slackcache\logs\ops-control.log`, and the exit code is `2` if anything survives.
 
 `slackcache mcp` trees belong to the MCP client (Cursor) and are kept by default. They are
 stopped only with `-IncludeMcp`, or when the tree is truly orphaned (its parent process is gone or

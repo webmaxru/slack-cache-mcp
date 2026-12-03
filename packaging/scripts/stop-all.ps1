@@ -1,5 +1,5 @@
 # Stop all slackcache scheduled tasks, then reap this product's leftover processes.
-# Silent-safe: only ScheduledTask cmdlets, CIM queries and Stop-Process (no child consoles).
+# Silent-safe: only ScheduledTask cmdlets, CIM queries and a handle-verified process kill (no child consoles).
 #
 #   -IncludeMcp  also stop `slackcache mcp` trees that a live MCP client (Cursor) still owns
 #   -DryRun      log and print what would be stopped without stopping it
@@ -69,9 +69,10 @@ if (-not $DryRun) {
 $exitCode = 0
 try {
   $repoPath = Resolve-SlackcacheRepo -Repo $Repo
+  $scriptsDirs = @($PSScriptRoot, (Join-Path $env:LOCALAPPDATA 'slackcache\scripts'))
   $table = @(Get-ProcessTable)
   $protectedPids = Get-SelfAndAncestorPids -Processes $table
-  $targets = @(Get-SlackcacheKillList -Processes $table -Repo $repoPath -ScriptsDir $PSScriptRoot `
+  $targets = @(Get-SlackcacheKillList -Processes $table -Repo $repoPath -ScriptsDir $scriptsDirs `
       -ProtectedPids $protectedPids -IncludeMcp:$IncludeMcp)
   if ($targets.Count -eq 0) {
     Write-OpLog 'no leftover slackcache processes'
@@ -82,15 +83,15 @@ try {
     } else {
       foreach ($t in $targets) {
         try {
-          Stop-Process -Id ([int]$t.ProcessId) -Force -ErrorAction Stop
-          Write-OpLog "stopped $($t.ProcessId) $($t.Name)"
+          $result = Stop-VerifiedProcess -Target $t
+          Write-OpLog "$result $($t.ProcessId) $($t.Name)"
         } catch {
           Write-OpLog "stop $($t.ProcessId) $($t.Name) error: $($_.Exception.Message)"
         }
       }
       Start-Sleep -Milliseconds 500
       $after = @(Get-ProcessTable)
-      $left = @(Get-SlackcacheKillList -Processes $after -Repo $repoPath -ScriptsDir $PSScriptRoot `
+      $left = @(Get-SlackcacheKillList -Processes $after -Repo $repoPath -ScriptsDir $scriptsDirs `
           -ProtectedPids $protectedPids -IncludeMcp:$IncludeMcp)
       if ($left.Count -gt 0) {
         Write-OpLog ("survivors: " + (($left | ForEach-Object { "$($_.ProcessId):$($_.Name)" }) -join ','))
