@@ -1355,3 +1355,362 @@ def test_copilot_r2_bounded_window_missing_last_reply_and_workspace_channel_filt
     same_ws = repo.stats("wsone", channel="C0WS1")
     assert "C0WS1" in same_ws["channels"]
     repo.close()
+
+
+def test_copilot_r3_captured_floor_does_not_hide_higher_reported_reply_count(tmp_path: Path) -> None:
+    repo = SqliteRepository(tmp_path / "floor_vs_reported.db")
+    _seed_ws_and_channel(repo)
+
+    root_ts = "1794000000.000100"
+    # Order 1: replies arrive before root metadata.
+    for r_ts in ("1794000000.000300", "1794000000.000310"):
+        repo.ingest_observation(
+            _obs("C0SYNTH1001", r_ts, f"reply {r_ts}", thread_ts=root_ts),
+            device_id="dev1",
+            snapshot_id="snap1",
+            state_sha256="s1",
+            seen_at="2026-12-01T10:00:00Z",
+            hlc="1-0-dev1",
+        )
+    repo.ingest_observation(
+        _obs(
+            "C0SYNTH1001",
+            root_ts,
+            "thread root",
+            reply_count=10,
+            latest_reply="1794000000.000305",
+        ),
+        device_id="dev1",
+        snapshot_id="snap2",
+        state_sha256="s2",
+        seen_at="2026-12-01T10:05:00Z",
+        hlc="2-0-dev1",
+    )
+
+    row = repo._conn.execute(
+        "SELECT reply_count_reported, replies_captured, coverage_state, last_reply_ts "
+        "FROM threads WHERE channel_id=? AND thread_ts=?",
+        ("C0SYNTH1001", root_ts),
+    ).fetchone()
+    assert row is not None
+    assert row["reply_count_reported"] == 10
+    assert row["replies_captured"] == 2
+    assert row["coverage_state"] == "partial"
+    assert row["last_reply_ts"] == "1794000000.000310"
+
+    # Order 2: root arrives first, then replies arrive (captured_floor written after real obs).
+    root_ts2 = "1794000000.000200"
+    repo.ingest_observation(
+        _obs(
+            "C0SYNTH1001",
+            root_ts2,
+            "thread root 2",
+            reply_count=10,
+            latest_reply="1794000000.000305",
+        ),
+        device_id="dev1",
+        snapshot_id="snap3",
+        state_sha256="s3",
+        seen_at="2026-12-01T10:06:00Z",
+        hlc="3-0-dev1",
+    )
+    for r_ts in ("1794000000.000300", "1794000000.000310"):
+        repo.ingest_observation(
+            _obs("C0SYNTH1001", r_ts, f"reply2 {r_ts}", thread_ts=root_ts2),
+            device_id="dev1",
+            snapshot_id="snap4",
+            state_sha256="s4",
+            seen_at="2026-12-01T10:07:00Z",
+            hlc="4-0-dev1",
+        )
+    row2 = repo._conn.execute(
+        "SELECT reply_count_reported, replies_captured, coverage_state, last_reply_ts "
+        "FROM threads WHERE channel_id=? AND thread_ts=?",
+        ("C0SYNTH1001", root_ts2),
+    ).fetchone()
+    assert row2 is not None
+    assert row2["reply_count_reported"] == 10
+    assert row2["replies_captured"] == 2
+    assert row2["coverage_state"] == "partial"
+    assert row2["last_reply_ts"] == "1794000000.000310"
+
+    # Floor still applies when captured > reported.
+    root_ts3 = "1794000000.000400"
+    repo.ingest_observation(
+        _obs(
+            "C0SYNTH1001",
+            root_ts3,
+            "thread root 3",
+            reply_count=1,
+            latest_reply="1794000000.000405",
+        ),
+        device_id="dev1",
+        snapshot_id="snap5",
+        state_sha256="s5",
+        seen_at="2026-12-01T10:08:00Z",
+        hlc="5-0-dev1",
+    )
+    for r_ts in ("1794000000.000405", "1794000000.000410"):
+        repo.ingest_observation(
+            _obs("C0SYNTH1001", r_ts, f"reply3 {r_ts}", thread_ts=root_ts3),
+            device_id="dev1",
+            snapshot_id="snap6",
+            state_sha256="s6",
+            seen_at="2026-12-01T10:09:00Z",
+            hlc="6-0-dev1",
+        )
+    row3 = repo._conn.execute(
+        "SELECT reply_count_reported, replies_captured, coverage_state, last_reply_ts "
+        "FROM threads WHERE channel_id=? AND thread_ts=?",
+        ("C0SYNTH1001", root_ts3),
+    ).fetchone()
+    assert row3 is not None
+    assert row3["reply_count_reported"] == 2
+    assert row3["replies_captured"] == 2
+    assert row3["coverage_state"] == "complete"
+    assert row3["last_reply_ts"] == "1794000000.000410"
+    repo.close()
+
+
+def test_copilot_r3_historical_idb_does_not_overwrite_authoritative_directory_or_flags(
+    tmp_path: Path,
+) -> None:
+    from ccl_chromium_reader import ccl_chromium_indexeddb as ccl_idb
+
+    def _varint(n: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                break
+        return bytes(out)
+
+    def _idb_key(name: str) -> bytes:
+        return ccl_idb.IndexedDb.make_prefix(1, 1, 1) + b"\x01" + _varint(len(name)) + name.encode("utf-16-be")
+
+    def _idb_val(state: dict[str, object]) -> bytes:
+        return b"\x01" + wrap_idb_snappy(wrap_blink_v21(V8Serializer().dumps(state)))
+
+    # 1. Live .blob holds current directory + flags; historical live/deleted keys in LevelDB hold stale names & inverted flags.
+    profile = tmp_path / "profile_hist_guard"
+    idb_level = profile / "IndexedDB" / "https_app.slack.com_0.indexeddb.leveldb"
+    idb_blob = profile / "IndexedDB" / "https_app.slack.com_0.indexeddb.blob" / "1" / "00"
+    idb_level.mkdir(parents=True)
+    idb_blob.mkdir(parents=True)
+    (idb_level / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+    (idb_level / "MANIFEST-000001").write_bytes(b"\x00")
+    (profile / "local-settings.json").write_text("{}", encoding="utf-8")
+
+    current_blob_state = {
+        "bootData": {
+            "user_id": "U0HIST1",
+            "team_id": "T0HIST1",
+        },
+        "teams": {
+            "T0HIST1": {
+                "id": "T0HIST1",
+                "name": "CURRENTWS",
+                "domain": "currentws",
+            }
+        },
+        "channels": {
+            "C0HIST1": {
+                "id": "C0HIST1",
+                "name": "current-chan",
+                "is_channel": True,
+                "is_archived": False,
+                "is_member": True,
+                "is_ext_shared": False,
+                "topic": {"value": "Current topic"},
+            }
+        },
+        "members": {
+            "U0HIST1": {
+                "id": "U0HIST1",
+                "team_id": "T0HIST1",
+                "name": "curuser",
+                "real_name": "Current User",
+                "deleted": False,
+                "is_restricted": False,
+                "profile": {
+                    "display_name": "Cur",
+                },
+            }
+        },
+        "messages": {
+            "C0HIST1": {
+                "1794000000.000100": {
+                    "ts": "1794000000.000100",
+                    "user": "U0HIST1",
+                    "text": "hello",
+                }
+            }
+        },
+    }
+    (idb_blob / "9").write_bytes(wrap_idb_snappy(wrap_blink_v21(V8Serializer().dumps(current_blob_state))))
+
+    stale_deleted_state = {
+        "bootData": {"user_id": "U0HIST1", "team_id": "T0HIST1"},
+        "teams": {"T0HIST1": {"id": "T0HIST1", "name": "OLDDELETEDWS", "domain": "olddeleted"}},
+        "channels": {
+            "C0HIST1": {
+                "id": "C0HIST1",
+                "name": "old-deleted-chan",
+                "is_channel": True,
+                "is_archived": True,
+                "is_member": False,
+                "is_ext_shared": True,
+                "topic": {"value": "Old topic"},
+                "purpose": {"value": "Backfilled purpose"},
+            }
+        },
+        "members": {
+            "U0HIST1": {
+                "id": "U0HIST1",
+                "team_id": "T0HIST1",
+                "name": "olddeluser",
+                "real_name": "Old Del User",
+                "deleted": True,
+                "is_restricted": True,
+                "profile": {"display_name": "OldDel", "title": "Backfilled Title"},
+            }
+        },
+    }
+    stale_live_state = {
+        "bootData": {"user_id": "U0HIST1", "team_id": "T0HIST1"},
+        "teams": {"T0HIST1": {"id": "T0HIST1", "name": "OLDLIVEWS", "domain": "oldlive"}},
+        "channels": {
+            "C0HIST1": {
+                "id": "C0HIST1",
+                "name": "old-live-chan",
+                "is_channel": True,
+                "is_archived": True,
+                "is_member": False,
+                "is_ext_shared": True,
+                "topic": {"value": "Old live topic"},
+            }
+        },
+        "members": {
+            "U0HIST1": {
+                "id": "U0HIST1",
+                "team_id": "T0HIST1",
+                "name": "oldliveuser",
+                "real_name": "Old Live User",
+                "deleted": True,
+                "is_restricted": True,
+                "profile": {"display_name": "OldLive"},
+            }
+        },
+    }
+    _write_leveldb_log(
+        idb_level / "000003.log",
+        [
+            (1, _idb_key("persist:stale_deleted"), _idb_val(stale_deleted_state)),
+            (0, _idb_key("persist:stale_deleted"), b""),
+            (1, _idb_key("persist:stale_live"), _idb_val(stale_live_state)),
+        ],
+    )
+
+    settings = load_settings(data_dir=tmp_path / "data_hist_guard", source=profile)
+    run_snapshot_once(settings)
+
+    repo = SqliteRepository(settings.archive_db, read_only=True)
+    ws = repo._conn.execute("SELECT name, domain, self_is_guest FROM workspaces WHERE workspace_key='T0HIST1'").fetchone()
+    assert ws is not None
+    assert ws["name"] == "CURRENTWS"
+    assert ws["domain"] == "currentws"
+    assert ws["self_is_guest"] == 0
+
+    ch = repo._conn.execute(
+        "SELECT name, is_archived, is_member, is_ext_shared, topic, purpose FROM channels WHERE channel_id='C0HIST1'"
+    ).fetchone()
+    assert ch is not None
+    assert ch["name"] == "current-chan"
+    assert ch["is_archived"] == 0
+    assert ch["is_member"] == 1
+    assert ch["is_ext_shared"] == 0
+    assert ch["topic"] == "Current topic"
+    assert ch["purpose"] == "Backfilled purpose"
+
+    u = repo._conn.execute(
+        "SELECT name, real_name, display_name, title, is_deleted, is_restricted FROM users WHERE user_id='U0HIST1'"
+    ).fetchone()
+    assert u is not None
+    assert u["name"] == "curuser"
+    assert u["real_name"] == "Current User"
+    assert u["display_name"] == "Cur"
+    assert u["title"] == "Backfilled Title"
+    assert u["is_deleted"] == 0
+    assert u["is_restricted"] == 0
+    repo.close()
+
+    # 2. Inline-only DB (no live .blob): live state beats deleted even with lower seq,
+    #    and higher seq live revision beats lower seq live revision on names & flags.
+    profile2 = tmp_path / "profile_hist_rev"
+    idb_level2 = profile2 / "IndexedDB" / "https_app.slack.com_0.indexeddb.leveldb"
+    idb_level2.mkdir(parents=True)
+    (idb_level2 / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+    (idb_level2 / "MANIFEST-000001").write_bytes(b"\x00")
+    (profile2 / "local-settings.json").write_text("{}", encoding="utf-8")
+
+    older_live = {
+        "bootData": {"user_id": "U0REV1", "team_id": "T0REV1"},
+        "teams": {"T0REV1": {"id": "T0REV1", "name": "OLDREV", "domain": "oldrev"}},
+        "channels": {
+            "C0REV1": {"id": "C0REV1", "name": "old-rev-chan", "is_channel": True, "is_archived": True, "is_member": False}
+        },
+        "members": {"U0REV1": {"id": "U0REV1", "team_id": "T0REV1", "name": "oldrev", "deleted": True, "is_restricted": True}},
+    }
+    newer_live = {
+        "bootData": {"user_id": "U0REV1", "team_id": "T0REV1"},
+        "teams": {"T0REV1": {"id": "T0REV1", "name": "NEWREV", "domain": "newrev"}},
+        "channels": {
+            "C0REV1": {"id": "C0REV1", "name": "new-rev-chan", "is_channel": True, "is_archived": False, "is_member": True}
+        },
+        "members": {"U0REV1": {"id": "U0REV1", "team_id": "T0REV1", "name": "newrev", "deleted": False, "is_restricted": False}},
+    }
+    higher_seq_deleted = {
+        "bootData": {"user_id": "U0REV1", "team_id": "T0REV1"},
+        "teams": {"T0REV1": {"id": "T0REV1", "name": "DELREV", "domain": "delrev"}},
+        "channels": {
+            "C0REV1": {"id": "C0REV1", "name": "del-rev-chan", "is_channel": True, "is_archived": True, "is_member": False}
+        },
+        "members": {"U0REV1": {"id": "U0REV1", "team_id": "T0REV1", "name": "delrev", "deleted": True, "is_restricted": True}},
+    }
+    _write_leveldb_log(
+        idb_level2 / "000003.log",
+        [
+            # Put newer_live at seq=2 and older_live at seq=1, then higher_seq_deleted deleted at seq=3-4.
+            # Also key ordering tests reverse arrival: "persist:b_older" vs "persist:a_newer".
+            (1, _idb_key("persist:b_older"), _idb_val(older_live)),
+            (1, _idb_key("persist:a_newer"), _idb_val(newer_live)),
+            (1, _idb_key("persist:c_deleted"), _idb_val(higher_seq_deleted)),
+            (0, _idb_key("persist:c_deleted"), b""),
+        ],
+    )
+
+    settings2 = load_settings(data_dir=tmp_path / "data_hist_rev", source=profile2)
+    run_snapshot_once(settings2)
+
+    repo2 = SqliteRepository(settings2.archive_db, read_only=True)
+    ws2 = repo2._conn.execute("SELECT name, self_is_guest FROM workspaces WHERE workspace_key='T0REV1'").fetchone()
+    assert ws2 is not None
+    assert ws2["name"] == "NEWREV"
+    assert ws2["self_is_guest"] == 0
+
+    ch2 = repo2._conn.execute("SELECT name, is_archived, is_member FROM channels WHERE channel_id='C0REV1'").fetchone()
+    assert ch2 is not None
+    assert ch2["name"] == "new-rev-chan"
+    assert ch2["is_archived"] == 0
+    assert ch2["is_member"] == 1
+
+    u2 = repo2._conn.execute("SELECT name, is_deleted FROM users WHERE user_id='U0REV1'").fetchone()
+    assert u2 is not None
+    assert u2["name"] == "newrev"
+    assert u2["is_deleted"] == 0
+    repo2.close()
+

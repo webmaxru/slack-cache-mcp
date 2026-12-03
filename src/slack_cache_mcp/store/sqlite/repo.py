@@ -1735,6 +1735,7 @@ class SqliteRepository:
                         best = max(
                             matching_obs,
                             key=lambda o: (
+                                0 if str(o["source"]) == "captured_floor" else 1,
                                 _ts_num(str(o["latest_reply"] or "")),
                                 str(o["observed_at"] or ""),
                             ),
@@ -3556,6 +3557,7 @@ class SqliteRepository:
         incoming_field_hlcs: dict[str, str] | None = None,
         force_fields: bool = False,
         fill_nulls_only: bool = False,
+        historical: bool = False,
     ) -> None:
         raw = json.dumps(ws.raw, ensure_ascii=False)
         _ = hlc_lww  # always maintain per-field clocks
@@ -3576,6 +3578,8 @@ class SqliteRepository:
                     continue
                 if incoming_field_hlcs is not None:
                     field_hlcs[key] = incoming_field_hlcs.get(key, _UNKNOWN_FIELD_HLC)
+                elif fill_nulls_only:
+                    field_hlcs[key] = _UNKNOWN_FIELD_HLC
                 else:
                     field_hlcs[key] = hlc
             if incoming_field_hlcs and incoming_field_hlcs.get(_REPAIR_HLC_KEY):
@@ -3605,9 +3609,12 @@ class SqliteRepository:
             )
         else:
             field_hlcs = _load_field_hlcs(existing["field_hlcs_json"])
+            effective_fill_nulls = fill_nulls_only or (
+                historical and not str(existing["updated_hlc"] or "").startswith("0-")
+            )
 
             def _take(field: str, current: Any, incoming: Any) -> Any:
-                if fill_nulls_only:
+                if effective_fill_nulls:
                     if current is not None or incoming is None:
                         return current
                     field_hlcs[field] = _UNKNOWN_FIELD_HLC
@@ -3665,11 +3672,15 @@ class SqliteRepository:
             name = _take("name", existing["name"], ws.name)
             domain = _take("domain", existing["domain"], ws.domain)
             self_user_id = _take("self_user_id", existing["self_user_id"], ws.self_user_id)
-            if force_fields and incoming_field_hlcs:
+            if force_fields and not effective_fill_nulls and incoming_field_hlcs:
                 repair_hlc = incoming_field_hlcs.get(_REPAIR_HLC_KEY)
                 if repair_hlc:
                     field_hlcs[_REPAIR_HLC_KEY] = repair_hlc
-            row_wins = _hlc_dominates(hlc, existing["updated_hlc"])
+            row_wins = (
+                False
+                if effective_fill_nulls
+                else _hlc_dominates(hlc, existing["updated_hlc"])
+            )
             self_is_guest = (
                 (1 if ws.self_is_guest else 0) if row_wins else existing["self_is_guest"]
             )
@@ -3746,6 +3757,7 @@ class SqliteRepository:
         force_fields: bool = False,
         fill_nulls_only: bool = False,
         associate_workspace: bool = True,
+        historical: bool = False,
     ) -> None:
         # Redux stub placeholders must never create/overwrite directory rows or
         # channel_workspaces associations (defense in depth vs extract filter).
@@ -3764,6 +3776,8 @@ class SqliteRepository:
                             "workspace_key", _UNKNOWN_FIELD_HLC
                         )
                     }
+                elif fill_nulls_only:
+                    field_hlcs = {"workspace_key": _UNKNOWN_FIELD_HLC}
                 else:
                     field_hlcs = {"workspace_key": hlc}
                 for key, val in (
@@ -3777,6 +3791,8 @@ class SqliteRepository:
                         continue
                     if incoming_field_hlcs is not None:
                         field_hlcs[key] = incoming_field_hlcs.get(key, _UNKNOWN_FIELD_HLC)
+                    elif fill_nulls_only:
+                        field_hlcs[key] = _UNKNOWN_FIELD_HLC
                     else:
                         field_hlcs[key] = hlc
                 if incoming_field_hlcs and incoming_field_hlcs.get(_REPAIR_HLC_KEY):
@@ -3810,9 +3826,12 @@ class SqliteRepository:
                 )
             else:
                 field_hlcs = _load_field_hlcs(existing["field_hlcs_json"])
+                effective_fill_nulls = fill_nulls_only or (
+                    historical and not str(existing["updated_hlc"] or "").startswith("0-")
+                )
 
                 def _take(field: str, current: Any, incoming: Any) -> Any:
-                    if fill_nulls_only:
+                    if effective_fill_nulls:
                         if current is not None or incoming is None:
                             return current
                         field_hlcs[field] = _UNKNOWN_FIELD_HLC
@@ -3880,14 +3899,18 @@ class SqliteRepository:
                 context_team_id = _take(
                     "context_team_id", existing["context_team_id"], ch.context_team_id
                 )
-                if force_fields and incoming_field_hlcs:
+                if force_fields and not effective_fill_nulls and incoming_field_hlcs:
                     repair_hlc = incoming_field_hlcs.get(_REPAIR_HLC_KEY)
                     if repair_hlc:
                         field_hlcs[_REPAIR_HLC_KEY] = repair_hlc
                 # Normal LWW for kind/raw/flags. force_fields may only override when the
                 # stored raw is still an isNonExistent stub (do not rewind newer real rows).
-                row_wins = _hlc_dominates(hlc, existing["updated_hlc"])
-                if force_fields and not row_wins:
+                row_wins = (
+                    False
+                    if effective_fill_nulls
+                    else _hlc_dominates(hlc, existing["updated_hlc"])
+                )
+                if force_fields and not effective_fill_nulls and not row_wins:
                     try:
                         existing_raw = json.loads(existing["raw_json"] or "{}")
                     except json.JSONDecodeError:
@@ -4097,6 +4120,7 @@ class SqliteRepository:
         incoming_field_hlcs: dict[str, str] | None = None,
         force_fields: bool = False,
         fill_nulls_only: bool = False,
+        historical: bool = False,
     ) -> None:
         raw = json.dumps(user.raw, ensure_ascii=False)
         assoc_keys = list(workspace_keys or [])
@@ -4121,6 +4145,8 @@ class SqliteRepository:
                         continue
                     if incoming_field_hlcs is not None:
                         field_hlcs[key] = incoming_field_hlcs.get(key, _UNKNOWN_FIELD_HLC)
+                    elif fill_nulls_only:
+                        field_hlcs[key] = _UNKNOWN_FIELD_HLC
                     else:
                         field_hlcs[key] = hlc
                 if incoming_field_hlcs and incoming_field_hlcs.get(_REPAIR_HLC_KEY):
@@ -4156,9 +4182,12 @@ class SqliteRepository:
                 )
             else:
                 field_hlcs = _load_field_hlcs(existing["field_hlcs_json"])
+                effective_fill_nulls = fill_nulls_only or (
+                    historical and not str(existing["updated_hlc"] or "").startswith("0-")
+                )
 
                 def _take(field: str, current: Any, incoming: Any) -> Any:
-                    if fill_nulls_only:
+                    if effective_fill_nulls:
                         if current is not None or incoming is None:
                             return current
                         field_hlcs[field] = _UNKNOWN_FIELD_HLC
@@ -4222,11 +4251,15 @@ class SqliteRepository:
                 title = _take("title", existing["title"], user.title)
                 tz = _take("tz", existing["tz"], user.tz)
                 team_id = _take("team_id", existing["team_id"], user.team_id)
-                if force_fields and incoming_field_hlcs:
+                if force_fields and not effective_fill_nulls and incoming_field_hlcs:
                     repair_hlc = incoming_field_hlcs.get(_REPAIR_HLC_KEY)
                     if repair_hlc:
                         field_hlcs[_REPAIR_HLC_KEY] = repair_hlc
-                row_wins = _hlc_dominates(hlc, existing["updated_hlc"])
+                row_wins = (
+                    False
+                    if effective_fill_nulls
+                    else _hlc_dominates(hlc, existing["updated_hlc"])
+                )
                 flags = {
                     "is_bot": (1 if user.is_bot else 0) if row_wins else existing["is_bot"],
                     "is_deleted": (
@@ -4702,6 +4735,8 @@ class SqliteRepository:
                 max_latest = lr
             if o["reply_count"] is None:
                 continue
+            if str(o["source"]) == "captured_floor":
+                continue
             oa = o["observed_at"]
             if oa and oa != _EPOCH_SEEN_AT and (last_seen is None or str(oa) > last_seen):
                 last_seen = str(oa)
@@ -4758,6 +4793,7 @@ class SqliteRepository:
                 best_m = max(
                     matching_obs,
                     key=lambda o: (
+                        0 if str(o["source"]) == "captured_floor" else 1,
                         _ts_num(str(o["latest_reply"] or "")),
                         str(o["observed_at"] or ""),
                     ),

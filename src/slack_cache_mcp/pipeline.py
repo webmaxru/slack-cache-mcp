@@ -570,11 +570,38 @@ def _ingest_profile(
                                 vault_path=None,
                             )
                             generations_new += 1
-                        repo.upsert_workspace(ws, hlc.now(), seen_at, device_id=device_id)
+                        is_live_idb = rec.state == "live"
+                        rev_rank = (
+                            (1_000_000_000_000 if is_live_idb else 0)
+                            + max(0, int(rec.seq or 0))
+                        )
+                        hist_dir_hlc = f"0-{rev_rank}-{device_id}"
+                        repo.upsert_workspace(
+                            ws,
+                            hist_dir_hlc,
+                            seen_at,
+                            device_id=device_id,
+                            fill_nulls_only=not is_live_idb,
+                            historical=True,
+                        )
                         for ch in channels:
-                            repo.upsert_channel(ch, hlc.now(), seen_at, device_id=device_id)
+                            repo.upsert_channel(
+                                ch,
+                                hist_dir_hlc,
+                                seen_at,
+                                device_id=device_id,
+                                fill_nulls_only=not is_live_idb,
+                                historical=True,
+                            )
                         for u in users:
-                            repo.upsert_user(u, hlc.now(), seen_at, device_id=device_id)
+                            repo.upsert_user(
+                                u,
+                                hist_dir_hlc,
+                                seen_at,
+                                device_id=device_id,
+                                fill_nulls_only=not is_live_idb,
+                                historical=True,
+                            )
                         for f in files:
                             repo.upsert_file(f, hlc.now(), seen_at)
                         for rx in reactions:

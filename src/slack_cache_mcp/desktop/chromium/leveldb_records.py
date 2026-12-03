@@ -294,9 +294,15 @@ def harvest_leveldb_dir(
         # skip metadata (db_id == 0 / store_id == 0), blob tables (index_id == 3), and indexes.
         if db_id < 1 or store_id < 1 or index_id != 1:
             continue
-        if not include_deleted and raw.state == "deleted":
-            continue
         raw_key = raw.user_key[prefix_len:]
+        max_data_seq = data_seqs.get((db_id, store_id, raw_key), [-1])[-1]
+        is_deleted_key = (
+            raw.state == "deleted"
+            or deleted_at_seq.get((db_id, store_id, raw_key), -1) > raw.seq
+            or max_data_seq > raw.seq
+        )
+        if not include_deleted and is_deleted_key:
+            continue
         annotated = replace(
             raw,
             db_id=db_id,
@@ -304,8 +310,9 @@ def harvest_leveldb_dir(
             database_name=db_names.get(db_id),
             store_name=store_names.get((db_id, store_id)),
             decoded_key=_decode_idb_key_str(raw_key),
+            state="deleted" if is_deleted_key else raw.state,
         )
-        if annotated.state == "deleted" and not annotated.value:
+        if raw.state == "deleted" and not annotated.value:
             out.append((annotated, None, "deleted_no_value"))
             continue
 
@@ -315,7 +322,7 @@ def harvest_leveldb_dir(
                 (
                     annotated,
                     None,
-                    "deleted_no_value" if annotated.state == "deleted" else "empty",
+                    "deleted_no_value" if raw.state == "deleted" else "empty",
                 )
             )
             continue
@@ -355,9 +362,6 @@ def harvest_leveldb_dir(
             val2, err2 = decode_record_value(annotated.value, blob_lookup=_rec_blob_lookup)
             if err2 is None:
                 val, err = val2, None
-        is_deleted_key = annotated.state == "deleted" or (
-            deleted_at_seq.get((db_id, store_id, raw_key), -1) > annotated.seq
-        )
         if err is not None and is_deleted_key and (
             err.startswith("FileNotFoundError:")
             or "blob_ref requires blob_lookup" in err
