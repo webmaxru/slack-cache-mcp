@@ -186,11 +186,13 @@ def _is_count_verified(
     replies_captured: int,
 ) -> bool:
     """True when reply_count_reported came from an authoritative observation rather than a floor."""
-    if count_source == "captured_floor":
+    if not count_source or count_source == "captured_floor":
         return False
-    if replies_captured > int(reply_count_reported or 0):
+    if reply_count_reported is None:
         return False
-    return not (coverage_state == "never_opened" and int(reply_count_reported or 0) <= 0)
+    if replies_captured > int(reply_count_reported):
+        return False
+    return not (coverage_state == "never_opened" and int(reply_count_reported) <= 0)
 
 
 # Sentinel field clock for migrated values with unknown provenance. Stable across
@@ -1207,20 +1209,56 @@ class SqliteRepository:
         source: str,
         max_merge_on_conflict: bool = False,
     ) -> str:
-        """Coalesce consecutive identical observations in place or insert a new run row."""
-        norm_latest = latest_reply if latest_reply else None
-        norm_users = (
-            None if reply_users_json in (None, "", "[]") else reply_users_json
-        )
-        norm_rc = reply_count
-        if norm_rc == 0 and _reply_count_is_unknown(
-            0,
-            thread_ts=thread_ts,
-            latest_reply=norm_latest,
-            reply_users_json=norm_users,
-        ):
-            norm_rc = None
+        """Coalesce adjacent identical observations or split runs on delayed changes."""
 
+        def _norm_sig(
+            rc: int | None, lr: str | None, ru: str | None
+        ) -> tuple[int | None, str | None, str | None]:
+            nlr = lr if lr else None
+            nru = None if ru in (None, "", "[]") else ru
+            nrc = (
+                None
+                if rc == 0
+                and _reply_count_is_unknown(
+                    0,
+                    thread_ts=thread_ts,
+                    latest_reply=nlr,
+                    reply_users_json=nru,
+                )
+                else rc
+            )
+            return (nrc, nlr, nru)
+
+        def _row_sig(r: sqlite3.Row) -> tuple[int | None, str | None, str | None]:
+            return _norm_sig(r["reply_count"], r["latest_reply"], r["reply_users_json"])
+
+        def _merge_sigs(
+            old_sig: tuple[int | None, str | None, str | None],
+            new_sig: tuple[int | None, str | None, str | None],
+        ) -> tuple[int | None, str | None, str | None]:
+            o_rc, o_lr, o_ru = old_sig
+            n_rc, n_lr, n_ru = new_sig
+            if max_merge_on_conflict:
+                if o_rc is None:
+                    m_rc = n_rc
+                elif n_rc is None:
+                    m_rc = o_rc
+                else:
+                    m_rc = max(o_rc, n_rc)
+                if not o_lr:
+                    m_lr = n_lr
+                elif not n_lr:
+                    m_lr = o_lr
+                else:
+                    m_lr = n_lr if _ts_num(n_lr) > _ts_num(o_lr) else o_lr
+                m_ru = n_ru or o_ru
+            else:
+                m_rc = n_rc if n_rc is not None else o_rc
+                m_lr = n_lr if n_lr is not None else o_lr
+                m_ru = n_ru if n_ru is not None else o_ru
+            return _norm_sig(m_rc, m_lr, m_ru)
+
+        sig = _norm_sig(reply_count, latest_reply, reply_users_json)
         existing = self._conn.execute(
             """
             SELECT reply_count, latest_reply, reply_users_json, observed_at,
@@ -1234,15 +1272,10 @@ class SqliteRepository:
             (channel_id, thread_ts, source),
         ).fetchall()
 
-        def _row_sig(r: sqlite3.Row) -> tuple[int | None, str | None, str | None]:
-            lr = r["latest_reply"] if r["latest_reply"] else None
-            ru = None if r["reply_users_json"] in (None, "", "[]") else r["reply_users_json"]
-            return (r["reply_count"], lr, ru)
-
-        sig = (norm_rc, norm_latest, norm_users)
         exact = next((r for r in existing if str(r["observed_at"]) == observed_at), None)
         if exact is not None:
-            if _row_sig(exact) == sig:
+            old_sig = _row_sig(exact)
+            if old_sig == sig:
                 self._conn.execute(
                     """
                     UPDATE thread_observations
@@ -1253,100 +1286,248 @@ class SqliteRepository:
                     """,
                     (observed_at, observed_at, channel_id, thread_ts, observed_at, source),
                 )
-            elif max_merge_on_conflict:
+                return observed_at
+
+            merged_sig = _merge_sigs(old_sig, sig)
+            ex_fs = str(exact["first_seen"])
+            ex_ls = str(exact["last_seen"])
+            ex_sightings = max(1, int(exact["sightings"] or 1))
+            if ex_ls > observed_at or ex_fs < observed_at or ex_sightings > 1:
+                # Preserve non-overlapping endpoints of a coalesced run before updating exact.
+                rem = max(1, ex_sightings - 1)
+                if ex_fs < observed_at:
+                    self._conn.execute(
+                        """
+                        INSERT INTO thread_observations(
+                          channel_id, thread_ts, reply_count, latest_reply,
+                          reply_users_json, observed_at, source,
+                          first_seen, last_seen, sightings
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                        """,
+                        (
+                            channel_id,
+                            thread_ts,
+                            old_sig[0],
+                            old_sig[1],
+                            old_sig[2],
+                            ex_fs,
+                            source,
+                            ex_fs,
+                            ex_fs,
+                        ),
+                    )
+                    rem = max(1, rem - 1)
+                if ex_ls > observed_at:
+                    self._conn.execute(
+                        """
+                        INSERT INTO thread_observations(
+                          channel_id, thread_ts, reply_count, latest_reply,
+                          reply_users_json, observed_at, source,
+                          first_seen, last_seen, sightings
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            channel_id,
+                            thread_ts,
+                            old_sig[0],
+                            old_sig[1],
+                            old_sig[2],
+                            ex_ls,
+                            source,
+                            ex_ls,
+                            ex_ls,
+                            rem,
+                        ),
+                    )
                 self._conn.execute(
                     """
-                    INSERT INTO thread_observations(
-                      channel_id, thread_ts, reply_count, latest_reply,
-                      reply_users_json, observed_at, source,
-                      first_seen, last_seen, sightings
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-                    ON CONFLICT(channel_id, thread_ts, observed_at, source) DO UPDATE SET
-                      reply_count=CASE
-                        WHEN excluded.reply_count IS NULL THEN thread_observations.reply_count
-                        WHEN thread_observations.reply_count IS NULL THEN excluded.reply_count
-                        ELSE MAX(thread_observations.reply_count, excluded.reply_count)
-                      END,
-                      latest_reply=CASE
-                        WHEN excluded.latest_reply IS NULL OR excluded.latest_reply=''
-                          THEN thread_observations.latest_reply
-                        WHEN thread_observations.latest_reply IS NULL OR thread_observations.latest_reply=''
-                          THEN excluded.latest_reply
-                        WHEN CAST(excluded.latest_reply AS REAL)
-                           > CAST(thread_observations.latest_reply AS REAL)
-                          THEN excluded.latest_reply
-                        ELSE thread_observations.latest_reply
-                      END,
-                      reply_users_json=COALESCE(
-                        NULLIF(excluded.reply_users_json, ''),
-                        thread_observations.reply_users_json
-                      ),
-                      first_seen=MIN(COALESCE(NULLIF(thread_observations.first_seen, ''), thread_observations.observed_at), excluded.first_seen),
-                      last_seen=MAX(COALESCE(NULLIF(thread_observations.last_seen, ''), thread_observations.observed_at), excluded.last_seen),
-                      sightings=COALESCE(thread_observations.sightings, 1) + 1
+                    UPDATE thread_observations
+                    SET reply_count=?, latest_reply=?, reply_users_json=?,
+                        first_seen=?, last_seen=?, sightings=1
+                    WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
                     """,
                     (
+                        merged_sig[0],
+                        merged_sig[1],
+                        merged_sig[2],
+                        observed_at,
+                        observed_at,
                         channel_id,
                         thread_ts,
-                        norm_rc,
-                        norm_latest,
-                        norm_users,
                         observed_at,
                         source,
-                        observed_at,
-                        observed_at,
                     ),
                 )
             else:
                 self._conn.execute(
                     """
-                    INSERT INTO thread_observations(
-                      channel_id, thread_ts, reply_count, latest_reply,
-                      reply_users_json, observed_at, source,
-                      first_seen, last_seen, sightings
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-                    ON CONFLICT(channel_id, thread_ts, observed_at, source) DO UPDATE SET
-                      reply_count=COALESCE(excluded.reply_count, thread_observations.reply_count),
-                      latest_reply=COALESCE(excluded.latest_reply, thread_observations.latest_reply),
-                      reply_users_json=COALESCE(
-                        excluded.reply_users_json, thread_observations.reply_users_json
-                      ),
-                      first_seen=MIN(COALESCE(NULLIF(thread_observations.first_seen, ''), thread_observations.observed_at), excluded.first_seen),
-                      last_seen=MAX(COALESCE(NULLIF(thread_observations.last_seen, ''), thread_observations.observed_at), excluded.last_seen),
-                      sightings=COALESCE(thread_observations.sightings, 1) + 1
+                    UPDATE thread_observations
+                    SET reply_count=?, latest_reply=?, reply_users_json=?,
+                        first_seen=?, last_seen=?, sightings=COALESCE(sightings, 1) + 1
+                    WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
                     """,
                     (
+                        merged_sig[0],
+                        merged_sig[1],
+                        merged_sig[2],
+                        observed_at,
+                        observed_at,
                         channel_id,
                         thread_ts,
-                        norm_rc,
-                        norm_latest,
-                        norm_users,
                         observed_at,
                         source,
-                        observed_at,
-                        observed_at,
                     ),
                 )
             return observed_at
 
-        pred: sqlite3.Row | None = None
-        for r in existing:
-            if str(r["first_seen"]) <= observed_at:
-                pred = r
+        # Check if observed_at falls within [first_seen, last_seen] of an existing run.
+        covering = next(
+            (
+                r
+                for r in existing
+                if str(r["first_seen"]) <= observed_at <= str(r["last_seen"])
+            ),
+            None,
+        )
+        if covering is not None:
+            cov_sig = _row_sig(covering)
+            cov_oa = str(covering["observed_at"])
+            if cov_sig == sig:
+                self._conn.execute(
+                    """
+                    UPDATE thread_observations
+                    SET sightings=COALESCE(sightings, 1) + 1
+                    WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
+                    """,
+                    (channel_id, thread_ts, cov_oa, source),
+                )
+                return cov_oa
+
+            # Split covering run around observed_at so intervals never overlap.
+            cov_fs = str(covering["first_seen"])
+            cov_ls = str(covering["last_seen"])
+            cov_sightings = max(1, int(covering["sightings"] or 1))
+            if observed_at < cov_oa:
+                if cov_fs < observed_at:
+                    self._conn.execute(
+                        """
+                        INSERT INTO thread_observations(
+                          channel_id, thread_ts, reply_count, latest_reply,
+                          reply_users_json, observed_at, source,
+                          first_seen, last_seen, sightings
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                        """,
+                        (
+                            channel_id,
+                            thread_ts,
+                            cov_sig[0],
+                            cov_sig[1],
+                            cov_sig[2],
+                            cov_fs,
+                            source,
+                            cov_fs,
+                            cov_fs,
+                        ),
+                    )
+                self._conn.execute(
+                    """
+                    UPDATE thread_observations
+                    SET first_seen=?, sightings=?
+                    WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
+                    """,
+                    (
+                        cov_oa,
+                        max(1, cov_sightings - (1 if cov_fs < observed_at else 0)),
+                        channel_id,
+                        thread_ts,
+                        cov_oa,
+                        source,
+                    ),
+                )
             else:
-                break
-        target = pred if pred is not None else (existing[0] if existing else None)
-        if target is not None and _row_sig(target) == sig:
-            keeper_oa = str(target["observed_at"])
+                self._conn.execute(
+                    """
+                    UPDATE thread_observations
+                    SET last_seen=?, sightings=1
+                    WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
+                    """,
+                    (cov_oa, channel_id, thread_ts, cov_oa, source),
+                )
+                if cov_ls > observed_at:
+                    self._conn.execute(
+                        """
+                        INSERT INTO thread_observations(
+                          channel_id, thread_ts, reply_count, latest_reply,
+                          reply_users_json, observed_at, source,
+                          first_seen, last_seen, sightings
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            channel_id,
+                            thread_ts,
+                            cov_sig[0],
+                            cov_sig[1],
+                            cov_sig[2],
+                            cov_ls,
+                            source,
+                            cov_ls,
+                            cov_ls,
+                            max(1, cov_sightings - 1),
+                        ),
+                    )
+            self._conn.execute(
+                """
+                INSERT INTO thread_observations(
+                  channel_id, thread_ts, reply_count, latest_reply,
+                  reply_users_json, observed_at, source,
+                  first_seen, last_seen, sightings
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                """,
+                (
+                    channel_id,
+                    thread_ts,
+                    sig[0],
+                    sig[1],
+                    sig[2],
+                    observed_at,
+                    source,
+                    observed_at,
+                    observed_at,
+                ),
+            )
+            return observed_at
+
+        # Strictly between existing runs: coalesce only with an adjacent identical run.
+        pred: sqlite3.Row | None = None
+        succ: sqlite3.Row | None = None
+        for r in existing:
+            if str(r["last_seen"]) < observed_at:
+                pred = r
+            elif succ is None and str(r["first_seen"]) > observed_at:
+                succ = r
+
+        if pred is not None and _row_sig(pred) == sig:
+            keeper_oa = str(pred["observed_at"])
+            self._conn.execute(
+                """
+                UPDATE thread_observations
+                SET last_seen=MAX(COALESCE(NULLIF(last_seen, ''), observed_at), ?),
+                    sightings=COALESCE(sightings, 1) + 1
+                WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
+                """,
+                (observed_at, channel_id, thread_ts, keeper_oa, source),
+            )
+            return keeper_oa
+        if succ is not None and _row_sig(succ) == sig:
+            keeper_oa = str(succ["observed_at"])
             self._conn.execute(
                 """
                 UPDATE thread_observations
                 SET first_seen=MIN(COALESCE(NULLIF(first_seen, ''), observed_at), ?),
-                    last_seen=MAX(COALESCE(NULLIF(last_seen, ''), observed_at), ?),
                     sightings=COALESCE(sightings, 1) + 1
                 WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
                 """,
-                (observed_at, observed_at, channel_id, thread_ts, keeper_oa, source),
+                (observed_at, channel_id, thread_ts, keeper_oa, source),
             )
             return keeper_oa
 
@@ -1361,9 +1542,9 @@ class SqliteRepository:
             (
                 channel_id,
                 thread_ts,
-                norm_rc,
-                norm_latest,
-                norm_users,
+                sig[0],
+                sig[1],
+                sig[2],
                 observed_at,
                 source,
                 observed_at,
@@ -6272,6 +6453,48 @@ class SqliteRepository:
             "resolved": resolved_bounds_dict(since=since_b, until=until_b, tz=tz),
         }
 
+    def _fetch_thread_observations(
+        self, channel_id: str, thread_ts: str, *, limit: int
+    ) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        cols = {
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(thread_observations)").fetchall()
+        }
+        if not cols:
+            return []
+        if {"first_seen", "last_seen", "sightings"} <= cols:
+            sql = """
+                SELECT reply_count, latest_reply, reply_users_json, observed_at,
+                       COALESCE(NULLIF(first_seen, ''), observed_at) AS first_seen,
+                       COALESCE(NULLIF(last_seen, ''), observed_at) AS last_seen,
+                       COALESCE(sightings, 1) AS sightings,
+                       source
+                FROM thread_observations
+                WHERE channel_id=? AND thread_ts=?
+                ORDER BY COALESCE(NULLIF(last_seen, ''), observed_at) DESC,
+                         observed_at DESC
+                LIMIT ?
+            """
+        else:
+            # Schema-compatible fallback for unmigrated v8 (or older) read-only DBs.
+            sql = """
+                SELECT reply_count, latest_reply, reply_users_json, observed_at,
+                       observed_at AS first_seen,
+                       observed_at AS last_seen,
+                       1 AS sightings,
+                       source
+                FROM thread_observations
+                WHERE channel_id=? AND thread_ts=?
+                ORDER BY observed_at DESC
+                LIMIT ?
+            """
+        return [
+            dict(r)
+            for r in self._conn.execute(sql, (channel_id, thread_ts, limit)).fetchall()
+        ]
+
     def get_thread(
         self,
         channel: str,
@@ -6319,27 +6542,8 @@ class SqliteRepository:
             (channel, thread_ts),
         ).fetchone()
         obs_lim = max(0, int(max_observations))
-        observations = (
-            [
-                dict(r)
-                for r in self._conn.execute(
-                    """
-                    SELECT reply_count, latest_reply, reply_users_json, observed_at,
-                           COALESCE(NULLIF(first_seen, ''), observed_at) AS first_seen,
-                           COALESCE(NULLIF(last_seen, ''), observed_at) AS last_seen,
-                           COALESCE(sightings, 1) AS sightings,
-                           source
-                    FROM thread_observations
-                    WHERE channel_id=? AND thread_ts=?
-                    ORDER BY COALESCE(NULLIF(last_seen, ''), observed_at) DESC,
-                             observed_at DESC
-                    LIMIT ?
-                    """,
-                    (channel, thread_ts, obs_lim),
-                ).fetchall()
-            ]
-            if obs_lim > 0
-            else []
+        observations = self._fetch_thread_observations(
+            channel, thread_ts, limit=obs_lim
         )
         reported = meta["reply_count_reported"] if meta else None
         count_source = meta["count_source"] if meta else None
@@ -8130,27 +8334,8 @@ class SqliteRepository:
                 replies_captured=captured,
             )
             if include_observations:
-                d["observations"] = (
-                    [
-                        dict(o)
-                        for o in self._conn.execute(
-                            """
-                            SELECT reply_count, latest_reply, reply_users_json, observed_at,
-                                   COALESCE(NULLIF(first_seen, ''), observed_at) AS first_seen,
-                                   COALESCE(NULLIF(last_seen, ''), observed_at) AS last_seen,
-                                   COALESCE(sightings, 1) AS sightings,
-                                   source
-                            FROM thread_observations
-                            WHERE channel_id=? AND thread_ts=?
-                            ORDER BY COALESCE(NULLIF(last_seen, ''), observed_at) DESC,
-                                     observed_at DESC
-                            LIMIT ?
-                            """,
-                            (d["channel_id"], d["thread_ts"], obs_lim),
-                        ).fetchall()
-                    ]
-                    if obs_lim > 0
-                    else []
+                d["observations"] = self._fetch_thread_observations(
+                    str(d["channel_id"]), str(d["thread_ts"]), limit=obs_lim
                 )
             out.append(d)
         return out
@@ -8487,6 +8672,7 @@ class SqliteRepository:
             f"""
             SELECT t.channel_id, t.thread_ts, t.coverage_state, t.count_source,
                    t.last_reply_ts, t.reply_users_json,
+                   t.reply_count_reported AS reported_raw,
                    COALESCE(t.reply_count_reported, 0) AS reported,
                    (
                      SELECT COUNT(*) FROM messages r
@@ -8586,7 +8772,7 @@ class SqliteRepository:
         missing_detail: list[dict[str, Any]] = []
         for r in started_rows:
             state = r["coverage_state"] or _compute_coverage_state(
-                r["reported"],
+                r["reported_raw"],
                 r["captured"],
                 last_reply_ts=r["last_reply_ts"],
                 reply_users=_parse_reply_users_json(r["reply_users_json"]),
@@ -8603,7 +8789,7 @@ class SqliteRepository:
             verified = _is_count_verified(
                 coverage_state=state,
                 count_source=r["count_source"],
-                reply_count_reported=reported_n,
+                reply_count_reported=r["reported_raw"],
                 replies_captured=captured_n,
             )
             if state == "complete" and not verified:
@@ -8698,6 +8884,7 @@ class SqliteRepository:
                 f"""
                 SELECT t.channel_id, t.thread_ts, t.coverage_state, t.count_source,
                        t.last_reply_ts, t.reply_users_json,
+                       t.reply_count_reported AS reported_raw,
                        COALESCE(t.reply_count_reported, 0) AS reported,
                        (
                          SELECT COUNT(*) FROM messages r
@@ -8729,7 +8916,7 @@ class SqliteRepository:
                 captured_n = int(r["captured"] or 0)
                 captured_win_n = int(r["captured_in_window"] or 0)
                 state = r["coverage_state"] or _compute_coverage_state(
-                    reported_n,
+                    r["reported_raw"],
                     captured_n,
                     last_reply_ts=r["last_reply_ts"],
                     reply_users=_parse_reply_users_json(r["reply_users_json"]),
@@ -8737,7 +8924,7 @@ class SqliteRepository:
                 verified = _is_count_verified(
                     coverage_state=state,
                     count_source=r["count_source"],
-                    reply_count_reported=reported_n,
+                    reply_count_reported=r["reported_raw"],
                     replies_captured=captured_n,
                 )
                 miss = max(0, reported_n - captured_n)

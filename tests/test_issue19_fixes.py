@@ -747,3 +747,221 @@ def test_v8_to_v9_raw_sqlite_table_without_columns_migrates(tmp_path: Path) -> N
     assert thr["observations"][0]["first_seen"] == "2026-11-20T01:00:00Z"
     assert thr["observations"][0]["last_seen"] == "2026-11-20T02:00:00Z"
     reopened.close()
+
+
+def test_copilot_delayed_observation_splits_coalesced_run(tmp_path: Path) -> None:
+    """Delayed out-of-order observations split coalesced runs without losing sightings or overlapping."""
+    repo = SqliteRepository(tmp_path / "split.db")
+    _setup(repo)
+    tts = "1794842000.000100"
+
+    # Run 1: [01:00, 03:00] with reply_count=3, sightings=2
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", tts, "root", reply_count=3, reply_users=["U1"]),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-11-20T01:00:00Z",
+        hlc="1-0-dev1",
+    )
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", tts, "root", reply_count=3, reply_users=["U1"]),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-11-20T03:00:00Z",
+        hlc="2-0-dev1",
+    )
+    # Delayed observation arrives at exact PK 01:00 with reply_count=2
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", tts, "root", reply_count=2, reply_users=["U1"]),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s0",
+        seen_at="2026-11-20T01:00:00Z",
+        hlc="3-0-dev1",
+    )
+
+    obs1 = sorted(
+        repo.get_thread("C09J9G50PSQ", tts)["observations"],
+        key=lambda o: o["first_seen"],
+    )
+    assert [(o["first_seen"], o["last_seen"], o["reply_count"], o["sightings"]) for o in obs1] == [
+        ("2026-11-20T01:00:00Z", "2026-11-20T01:00:00Z", 2, 1),
+        ("2026-11-20T03:00:00Z", "2026-11-20T03:00:00Z", 3, 1),
+    ]
+
+    # Run 2: [05:00, 07:00] with reply_count=4, sightings=2
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", tts, "root", reply_count=4, reply_users=["U1"]),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s4",
+        seen_at="2026-11-20T05:00:00Z",
+        hlc="4-0-dev1",
+    )
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", tts, "root", reply_count=4, reply_users=["U1"]),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s4",
+        seen_at="2026-11-20T07:00:00Z",
+        hlc="5-0-dev1",
+    )
+    # Delayed observation arrives strictly inside [05:00, 07:00] at 06:00 with reply_count=5
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", tts, "root", reply_count=5, reply_users=["U1"]),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s5",
+        seen_at="2026-11-20T06:00:00Z",
+        hlc="6-0-dev1",
+    )
+
+    obs2 = sorted(
+        repo.get_thread("C09J9G50PSQ", tts)["observations"],
+        key=lambda o: o["first_seen"],
+    )
+    assert [(o["first_seen"], o["last_seen"], o["reply_count"], o["sightings"]) for o in obs2] == [
+        ("2026-11-20T01:00:00Z", "2026-11-20T01:00:00Z", 2, 1),
+        ("2026-11-20T03:00:00Z", "2026-11-20T03:00:00Z", 3, 1),
+        ("2026-11-20T05:00:00Z", "2026-11-20T05:00:00Z", 4, 1),
+        ("2026-11-20T06:00:00Z", "2026-11-20T06:00:00Z", 5, 1),
+        ("2026-11-20T07:00:00Z", "2026-11-20T07:00:00Z", 4, 1),
+    ]
+    repo.close()
+
+
+def test_copilot_readonly_unmigrated_v8_db_reads_cleanly(tmp_path: Path) -> None:
+    """Read-only server/repository reads unmigrated v8 DBs without failing on missing columns."""
+    srv_dir = tmp_path / "srv"
+    settings = load_settings(data_dir=srv_dir)
+    settings.archive_db.parent.mkdir(parents=True, exist_ok=True)
+    repo = SqliteRepository(settings.archive_db)
+    _setup(repo)
+    tts = "1794843000.000100"
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", tts, "root", reply_count=1, reply_users=["U1"]),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="sv8ro",
+        seen_at="2026-11-20T01:00:00Z",
+        hlc="1-0-dev1",
+    )
+    repo.close()
+
+    conn = sqlite3.connect(settings.archive_db)
+    conn.execute("DROP TABLE thread_observations")
+    conn.execute(
+        """
+        CREATE TABLE thread_observations (
+          channel_id TEXT NOT NULL,
+          thread_ts TEXT NOT NULL,
+          reply_count INTEGER,
+          latest_reply TEXT,
+          reply_users_json TEXT,
+          observed_at TEXT NOT NULL,
+          source TEXT NOT NULL,
+          PRIMARY KEY (channel_id, thread_ts, observed_at, source)
+        ) STRICT
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO thread_observations(
+          channel_id, thread_ts, reply_count, latest_reply, reply_users_json, observed_at, source
+        ) VALUES ('C09J9G50PSQ', ?, 1, NULL, '["U1"]', '2026-11-20T01:00:00Z', 'redux.messages')
+        """,
+        (tts,),
+    )
+    conn.execute("UPDATE meta SET value='8' WHERE key='schema_version'")
+    conn.commit()
+    conn.close()
+
+    ro = SqliteRepository(settings.archive_db, read_only=True)
+    thr = ro.get_thread("C09J9G50PSQ", tts)
+    assert len(thr["observations"]) == 1
+    assert thr["observations"][0]["sightings"] == 1
+    assert thr["observations"][0]["first_seen"] == "2026-11-20T01:00:00Z"
+    listed = ro.list_threads(channel="C09J9G50PSQ", include_observations=True)
+    assert len(listed) == 1
+    assert len(listed[0]["observations"]) == 1
+    ro.close()
+
+    mcp = build_server(settings)
+    assert callable(mcp.tool)
+
+
+def test_copilot_undated_seed_without_count_source_is_unverified(tmp_path: Path) -> None:
+    """Threads with reply_count_reported>0 and count_source=None must expose count_verified=False."""
+    repo = SqliteRepository(tmp_path / "seed.db")
+    _setup(repo)
+    tts = "1794844000.000100"
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", tts, "seed root"),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="ss0",
+        seen_at="2026-11-20T00:00:00Z",
+        hlc="1-0-dev1",
+    )
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", "1794844001.000100", "reply 1", thread_ts=tts),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="ss1",
+        seen_at="2026-11-20T00:05:00Z",
+        hlc="2-0-dev1",
+    )
+    repo._conn.execute(  # noqa: SLF001
+        """
+        UPDATE threads
+        SET reply_count_reported=1, count_source=NULL, coverage_state='complete'
+        WHERE channel_id=? AND thread_ts=?
+        """,
+        ("C09J9G50PSQ", tts),
+    )
+    repo._conn.commit()  # noqa: SLF001
+
+    assert repo.get_thread("C09J9G50PSQ", tts)["count_verified"] is False
+    listed = repo.list_threads(channel="C09J9G50PSQ")
+    assert listed[0]["count_verified"] is False
+    st = repo.stats("legora", detail=True)
+    assert st["threads_started"]["complete_unverified"] == 1
+    assert st["missing_replies"]["detail"][0]["count_verified"] is False
+    repo.close()
+
+
+def test_copilot_zero_with_users_conflict_merge_normalized(tmp_path: Path) -> None:
+    """Merging 0 (no users) with 0+users at same timestamp/source normalizes merged count to None."""
+    repo = SqliteRepository(tmp_path / "merge-zero.db")
+    _setup(repo)
+    for idx, max_merge in enumerate((False, True)):
+        tts = f"179484500{idx}.000100"
+        repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
+            channel_id="C09J9G50PSQ",
+            thread_ts=tts,
+            reply_count=0,
+            latest_reply=None,
+            reply_users_json=None,
+            observed_at="2026-11-20T01:00:00Z",
+            source="redux.messages",
+            max_merge_on_conflict=max_merge,
+        )
+        repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
+            channel_id="C09J9G50PSQ",
+            thread_ts=tts,
+            reply_count=0,
+            latest_reply=None,
+            reply_users_json='["U2"]',
+            observed_at="2026-11-20T01:00:00Z",
+            source="redux.messages",
+            max_merge_on_conflict=max_merge,
+        )
+        row = repo._conn.execute(  # noqa: SLF001
+            "SELECT reply_count, reply_users_json FROM thread_observations WHERE thread_ts=?",
+            (tts,),
+        ).fetchone()
+        assert row["reply_count"] is None
+        assert row["reply_users_json"] == '["U2"]'
+    repo.close()
