@@ -87,10 +87,10 @@ def _blocks_visible_text(blocks: Any) -> str:
                 if isinstance(url, str) and url:
                     parts.append(url)
                 # Still walk sibling keys other than the nested text object.
-                for k, v in node.items():
+                for k in sorted(node):
                     if k == "text":
                         continue
-                    walk(v)
+                    walk(node[k])
                 return
             if isinstance(t, str) and t:
                 parts.append(t)
@@ -104,8 +104,8 @@ def _blocks_visible_text(blocks: Any) -> str:
             cid = node.get("channel_id")
             if isinstance(cid, str) and cid:
                 parts.append(f"#{cid}")
-            for v in node.values():
-                walk(v)
+            for k in sorted(node):
+                walk(node[k])
         elif isinstance(node, list):
             for v in node:
                 walk(v)
@@ -200,7 +200,7 @@ def _edited_ts_only(msg: Mapping[str, Any]) -> str | None:
 
 
 def _canonical_message_fields(msg: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalized user-visible content for content_sha256 (issue #15 P1-6).
+    """Normalized user-visible content for content_sha256 (issue #15 P1-6 / #17 P1-2).
 
     Hash only fields that reflect real content changes: text, visible blocks,
     attachment visible text (no fallback), file ids, edited_ts, plus subtype /
@@ -209,19 +209,21 @@ def _canonical_message_fields(msg: Mapping[str, Any]) -> dict[str, Any]:
     """
     out: dict[str, Any] = {}
     text = msg.get("text")
-    if isinstance(text, str):
-        out["text"] = text
+    out["text"] = text if isinstance(text, str) else ""
     blocks_text = _blocks_visible_text(msg.get("blocks"))
-    if blocks_text:
+    if blocks_text and blocks_text != out["text"]:
         out["blocks_text"] = blocks_text
     att_text = _attachment_visible_text(msg.get("attachments"))
     if att_text:
         out["attachments_text"] = att_text
     for key in ("subtype", "user", "bot_id"):
-        if key in msg and msg[key] is not None:
-            out[key] = msg[key]
-    if msg.get("thread_ts") is not None:
-        out["thread_ts"] = normalize_ts(msg.get("thread_ts"))
+        val = msg.get(key)
+        if val is not None and val != "":
+            out[key] = val
+    tts = normalize_ts(msg.get("thread_ts"))
+    msg_ts = normalize_ts(msg.get("ts"))
+    if tts and tts != msg_ts:
+        out["thread_ts"] = tts
     edited_ts = _edited_ts_only(msg)
     if edited_ts:
         out["edited_ts"] = edited_ts
@@ -233,6 +235,14 @@ def _canonical_message_fields(msg: Mapping[str, Any]) -> dict[str, Any]:
 
 def content_sha256(msg: Mapping[str, Any]) -> str:
     payload = _canonical_message_fields(msg)
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def content_sha256_without_files(msg: Mapping[str, Any]) -> str:
+    """Canonical hash ignoring file linkage (used for unfiled→filed enrichment)."""
+    payload = _canonical_message_fields(msg)
+    payload.pop("files", None)
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 

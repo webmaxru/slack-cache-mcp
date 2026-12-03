@@ -304,11 +304,12 @@ def _apply_message_version(
         commit=False,
         reproject=False,
     )
+    target_sha = repo.resolve_content_sha256(obs.channel_id, obs.ts, obs.content_sha256)
     if first_seen or last_seen:
         repo.merge_version_sighting_times(
             channel_id=obs.channel_id,
             ts=obs.ts,
-            content_sha256=obs.content_sha256,
+            content_sha256=target_sha,
             first_seen=first_seen or seen_at,
             last_seen=last_seen or seen_at,
             commit=False,
@@ -318,7 +319,7 @@ def _apply_message_version(
     repo.reconcile_version_times_from_sightings(
         channel_id=obs.channel_id,
         ts=obs.ts,
-        content_sha256=obs.content_sha256,
+        content_sha256=target_sha,
         commit=False,
     )
     # Never stamp thread observations from a prior sighting time: content hash

@@ -101,13 +101,19 @@ class LevelDbIdbBackend:
         for raw, val, err in harvest_leveldb_dir(
             self._leveldb,
             blob_lookup=self._blob_lookup,
+            blob_root=self._blob_root if self._blob_root.is_dir() else None,
             include_deleted=include_deleted,
         ):
-            key_s = raw.user_key.decode("utf-8", errors="replace")
-            # Heuristic: Redux persist keys appear as UTF-8 substrings
-            db_name = "reduxPersistence"
-            store_name = "reduxPersistenceStore"
-            if "canvas" in key_s.lower() or key_s.startswith("syncer."):
+            key_s = (
+                raw.decoded_key
+                if raw.decoded_key is not None
+                else raw.user_key.decode("utf-8", errors="replace")
+            )
+            db_name = raw.database_name or "reduxPersistence"
+            store_name = raw.store_name or "reduxPersistenceStore"
+            if raw.database_name is None and (
+                "canvas" in key_s.lower() or key_s.startswith("syncer.")
+            ):
                 db_name = "canvas"
                 store_name = "canvas"
             if database is not None and db_name != database and database not in key_s:
