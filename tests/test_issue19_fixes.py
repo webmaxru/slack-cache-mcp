@@ -1068,4 +1068,38 @@ def test_copilot_multi_profile_cycle_aggregates_last_run_and_errors(tmp_path: Pa
         "corrupt_blob": 1,
         "truncated_record": 1,
     }
+
+    # Mid-cycle: Profile A finishes cycle-2 and Profile B begins cycle-2 (not finished yet).
+    # Cycle membership persisted at begin_snapshot ensures Profile A is not dropped.
+    repo.begin_snapshot("snap-a2", "src-a", "manual", cycle_id="cycle-2")
+    repo.record_source_yield(
+        "snap-a2",
+        "idb.leveldb.historical",
+        messages=3,
+        errors=2,
+        extras={
+            "messages_new": 2,
+            "messages_matched": 1,
+            "hard_errors": 0,
+            "error_classes": {"deleted_no_value": 2},
+        },
+    )
+    repo.finish_snapshot(
+        "snap-a2",
+        files_copied=1,
+        bytes_copied=10,
+        states_decoded=1,
+        decode_errors=2,
+        stats_json=json.dumps({"cycle_id": "cycle-2"}),
+    )
+    repo.begin_snapshot("snap-b2", "src-b", "manual", cycle_id="cycle-2")
+
+    mid_report = {r["source_name"]: r for r in repo.source_yield_report()}
+    assert mid_report["idb.leveldb.historical"]["messages_last_run"] == 3
+    assert mid_report["idb.leveldb.historical"]["errors_last_run"] == 2
+    mid_status = repo.cache_status()
+    assert mid_status["historical_metrics"]["errors_last_run"] == 2
+    assert mid_status["historical_error_classes_last_run"] == [
+        {"class": "deleted_no_value", "count": 2}
+    ]
     repo.close()

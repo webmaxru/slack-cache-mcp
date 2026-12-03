@@ -219,8 +219,17 @@ CREATE TABLE IF NOT EXISTS thread_observations (
   first_seen TEXT NOT NULL DEFAULT '',
   last_seen TEXT NOT NULL DEFAULT '',
   sightings INTEGER NOT NULL DEFAULT 1,
-  sighting_times_json TEXT NOT NULL DEFAULT '[]',
   PRIMARY KEY (channel_id, thread_ts, observed_at, source)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS thread_observation_sightings (
+  channel_id TEXT NOT NULL,
+  thread_ts TEXT NOT NULL,
+  source TEXT NOT NULL,
+  run_observed_at TEXT NOT NULL,
+  sighting_at TEXT NOT NULL,
+  sighting_count INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY (channel_id, thread_ts, source, run_observed_at, sighting_at)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS content_sha_aliases (

@@ -386,7 +386,7 @@ def _ingest_profile(
             redact_path(profile.path),
             None,
         )
-        repo.begin_snapshot(snapshot_id, source_id, trigger)
+        repo.begin_snapshot(snapshot_id, source_id, trigger, cycle_id=cycle_id)
 
         teams = localstate.load_local_config_teams(mirror)
         root_ws = rootstate.load_root_workspaces(mirror)

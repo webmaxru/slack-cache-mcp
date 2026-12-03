@@ -651,10 +651,19 @@ class SqliteRepository:
                 self._conn.execute(
                     "ALTER TABLE thread_observations ADD COLUMN sightings INTEGER NOT NULL DEFAULT 1"
                 )
-            if "sighting_times_json" not in obs_cols:
-                self._conn.execute(
-                    "ALTER TABLE thread_observations ADD COLUMN sighting_times_json TEXT NOT NULL DEFAULT '[]'"
-                )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS thread_observation_sightings (
+              channel_id TEXT NOT NULL,
+              thread_ts TEXT NOT NULL,
+              source TEXT NOT NULL,
+              run_observed_at TEXT NOT NULL,
+              sighting_at TEXT NOT NULL,
+              sighting_count INTEGER NOT NULL DEFAULT 1,
+              PRIMARY KEY (channel_id, thread_ts, source, run_observed_at, sighting_at)
+            ) STRICT
+            """
+        )
         thr_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(threads)").fetchall()}
         if thr_cols:
             if "coverage_state" not in thr_cols:
@@ -791,25 +800,43 @@ class SqliteRepository:
         keeper: dict[str, Any] | None = None
 
         def _flush_keeper(k: dict[str, Any] | None) -> None:
-            if k is None or not k["dirty"]:
+            if k is None:
                 return
-            self._conn.execute(
-                """
-                UPDATE thread_observations
-                SET first_seen=?, last_seen=?, sightings=?, sighting_times_json=?
-                WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
-                """,
-                (
-                    k["first_seen"],
-                    k["last_seen"],
-                    k["sightings"],
-                    json.dumps(sorted(k["times"]), separators=(",", ":")),
-                    k["channel_id"],
-                    k["thread_ts"],
-                    k["observed_at"],
-                    k["source"],
-                ),
-            )
+            if k["dirty"]:
+                self._conn.execute(
+                    """
+                    UPDATE thread_observations
+                    SET first_seen=?, last_seen=?, sightings=?
+                    WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
+                    """,
+                    (
+                        k["first_seen"],
+                        k["last_seen"],
+                        k["sightings"],
+                        k["channel_id"],
+                        k["thread_ts"],
+                        k["observed_at"],
+                        k["source"],
+                    ),
+                )
+            for sa, cnt in k["times"]:
+                self._conn.execute(
+                    """
+                    INSERT INTO thread_observation_sightings(
+                      channel_id, thread_ts, source, run_observed_at, sighting_at, sighting_count
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(channel_id, thread_ts, source, run_observed_at, sighting_at)
+                    DO UPDATE SET sighting_count = sighting_count + excluded.sighting_count
+                    """,
+                    (
+                        k["channel_id"],
+                        k["thread_ts"],
+                        k["source"],
+                        k["observed_at"],
+                        sa,
+                        cnt,
+                    ),
+                )
 
         for r in rows:
             grp = (str(r["channel_id"]), str(r["thread_ts"]), str(r["source"]))
@@ -817,7 +844,11 @@ class SqliteRepository:
             fs = str(r["first_seen"] or r["observed_at"])
             ls = str(r["last_seen"] or r["observed_at"])
             sg = max(1, int(r["sightings"] or 1))
-            r_times = [fs] + ([ls] * max(0, sg - 1)) if ls > fs else [str(r["observed_at"])] * sg
+            r_times = (
+                [(fs, max(1, sg - 1)), (ls, 1)]
+                if ls > fs and sg >= 2
+                else [(str(r["observed_at"]), sg)]
+            )
             if grp != cur_group or keeper is None or sig != keeper["sig"]:
                 _flush_keeper(keeper)
                 cur_group = grp
@@ -831,7 +862,7 @@ class SqliteRepository:
                     "sightings": sg,
                     "times": r_times,
                     "sig": sig,
-                    "dirty": True,
+                    "dirty": False,
                 }
                 continue
             # Consecutive identical observation in same (channel_id, thread_ts, source): coalesce.
@@ -1217,7 +1248,7 @@ class SqliteRepository:
         source: str,
         max_merge_on_conflict: bool = False,
     ) -> str:
-        """Coalesce adjacent identical observations or split runs losslessly on delayed changes."""
+        """Coalesce adjacent identical observations in O(1) or split runs losslessly."""
 
         def _norm_sig(
             rc: int | None, lr: str | None, ru: str | None
@@ -1240,19 +1271,37 @@ class SqliteRepository:
         def _row_sig(r: sqlite3.Row) -> tuple[int | None, str | None, str | None]:
             return _norm_sig(r["reply_count"], r["latest_reply"], r["reply_users_json"])
 
-        def _row_times(r: sqlite3.Row) -> list[str]:
-            raw_json = r["sighting_times_json"]
-            if raw_json and raw_json != "[]":
-                with contextlib.suppress(TypeError, json.JSONDecodeError):
-                    parsed = json.loads(str(raw_json))
-                    if isinstance(parsed, list) and parsed:
-                        return sorted(str(t) for t in parsed)
-            fs = str(r["first_seen"] or r["observed_at"])
-            ls = str(r["last_seen"] or r["observed_at"])
+        def _record_sighting(run_oa: str, sighting_at: str, count: int = 1) -> None:
+            self._conn.execute(
+                """
+                INSERT INTO thread_observation_sightings(
+                  channel_id, thread_ts, source, run_observed_at, sighting_at, sighting_count
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(channel_id, thread_ts, source, run_observed_at, sighting_at)
+                DO UPDATE SET sighting_count = sighting_count + excluded.sighting_count
+                """,
+                (channel_id, thread_ts, source, run_oa, sighting_at, count),
+            )
+
+        def _load_sightings(r: sqlite3.Row) -> list[tuple[str, int]]:
+            run_oa = str(r["observed_at"])
+            rows = self._conn.execute(
+                """
+                SELECT sighting_at, sighting_count
+                FROM thread_observation_sightings
+                WHERE channel_id=? AND thread_ts=? AND source=? AND run_observed_at=?
+                ORDER BY sighting_at ASC
+                """,
+                (channel_id, thread_ts, source, run_oa),
+            ).fetchall()
+            if rows:
+                return [(str(s["sighting_at"]), max(1, int(s["sighting_count"] or 1))) for s in rows]
+            fs = str(r["first_seen"] or run_oa)
+            ls = str(r["last_seen"] or run_oa)
             sg = max(1, int(r["sightings"] or 1))
             if ls > fs and sg >= 2:
-                return sorted([fs] + ([fs] * (sg - 2)) + [ls])
-            return [str(r["observed_at"])] * sg
+                return [(fs, sg - 1), (ls, 1)]
+            return [(run_oa, sg)]
 
         def _merge_sigs(
             old_sig: tuple[int | None, str | None, str | None],
@@ -1282,17 +1331,19 @@ class SqliteRepository:
 
         def _insert_run(
             run_sig: tuple[int | None, str | None, str | None],
-            times: list[str],
+            pairs: list[tuple[str, int]],
         ) -> str:
-            ordered = sorted(times)
-            oa = ordered[0]
+            ordered = sorted(pairs, key=lambda p: p[0])
+            oa = ordered[0][0]
+            last = ordered[-1][0]
+            total_sg = sum(c for _, c in ordered)
             self._conn.execute(
                 """
                 INSERT INTO thread_observations(
                   channel_id, thread_ts, reply_count, latest_reply,
                   reply_users_json, observed_at, source,
-                  first_seen, last_seen, sightings, sighting_times_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  first_seen, last_seen, sightings
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     channel_id,
@@ -1302,12 +1353,13 @@ class SqliteRepository:
                     run_sig[2],
                     oa,
                     source,
-                    ordered[0],
-                    ordered[-1],
-                    len(ordered),
-                    json.dumps(ordered, separators=(",", ":")),
+                    oa,
+                    last,
+                    total_sg,
                 ),
             )
+            for sa, cnt in ordered:
+                _record_sighting(oa, sa, cnt)
             return oa
 
         sig = _norm_sig(reply_count, latest_reply, reply_users_json)
@@ -1316,8 +1368,7 @@ class SqliteRepository:
             SELECT reply_count, latest_reply, reply_users_json, observed_at,
                    COALESCE(NULLIF(first_seen, ''), observed_at) AS first_seen,
                    COALESCE(NULLIF(last_seen, ''), observed_at) AS last_seen,
-                   COALESCE(sightings, 1) AS sightings,
-                   COALESCE(NULLIF(sighting_times_json, ''), '[]') AS sighting_times_json
+                   COALESCE(sightings, 1) AS sightings
             FROM thread_observations
             WHERE channel_id=? AND thread_ts=? AND source=?
             ORDER BY COALESCE(NULLIF(first_seen, ''), observed_at) ASC, observed_at ASC
@@ -1337,33 +1388,32 @@ class SqliteRepository:
         if covering is not None:
             cov_sig = _row_sig(covering)
             cov_oa = str(covering["observed_at"])
-            times = _row_times(covering)
             if cov_sig == sig:
-                times.append(observed_at)
-                times.sort()
                 self._conn.execute(
                     """
                     UPDATE thread_observations
-                    SET first_seen=?, last_seen=?, sightings=?, sighting_times_json=?
+                    SET first_seen=MIN(COALESCE(NULLIF(first_seen, ''), observed_at), ?),
+                        last_seen=MAX(COALESCE(NULLIF(last_seen, ''), observed_at), ?),
+                        sightings=COALESCE(sightings, 1) + 1
                     WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
                     """,
-                    (
-                        times[0],
-                        times[-1],
-                        len(times),
-                        json.dumps(times, separators=(",", ":")),
-                        channel_id,
-                        thread_ts,
-                        cov_oa,
-                        source,
-                    ),
+                    (observed_at, observed_at, channel_id, thread_ts, cov_oa, source),
                 )
+                _record_sighting(cov_oa, observed_at, 1)
                 return cov_oa
 
-            # Lossless split of covering run around observed_at using per-sighting times.
-            left_times = [t for t in times if t < observed_at]
-            same_times = [t for t in times if t == observed_at]
-            right_times = [t for t in times if t > observed_at]
+            # Rare delayed change inside/at covering run: split using child sighting table.
+            pairs = _load_sightings(covering)
+            left_pairs = [(sa, cnt) for sa, cnt in pairs if sa < observed_at]
+            same_count = sum(cnt for sa, cnt in pairs if sa == observed_at)
+            right_pairs = [(sa, cnt) for sa, cnt in pairs if sa > observed_at]
+            self._conn.execute(
+                """
+                DELETE FROM thread_observation_sightings
+                WHERE channel_id=? AND thread_ts=? AND source=? AND run_observed_at=?
+                """,
+                (channel_id, thread_ts, source, cov_oa),
+            )
             self._conn.execute(
                 """
                 DELETE FROM thread_observations
@@ -1371,16 +1421,15 @@ class SqliteRepository:
                 """,
                 (channel_id, thread_ts, cov_oa, source),
             )
-            if left_times:
-                _insert_run(cov_sig, left_times)
-            mid_sig = _merge_sigs(cov_sig, sig) if same_times else sig
-            mid_times = same_times + [observed_at]
-            _insert_run(mid_sig, mid_times)
-            if right_times:
-                _insert_run(cov_sig, right_times)
+            if left_pairs:
+                _insert_run(cov_sig, left_pairs)
+            mid_sig = _merge_sigs(cov_sig, sig) if same_count > 0 else sig
+            _insert_run(mid_sig, [(observed_at, same_count + 1)])
+            if right_pairs:
+                _insert_run(cov_sig, right_pairs)
             return observed_at
 
-        # Strictly between existing runs: coalesce only with an adjacent identical run.
+        # Strictly between existing runs: coalesce only with an adjacent identical run in O(1).
         pred: sqlite3.Row | None = None
         succ: sqlite3.Row | None = None
         for r in existing:
@@ -1391,52 +1440,32 @@ class SqliteRepository:
 
         if pred is not None and _row_sig(pred) == sig:
             keeper_oa = str(pred["observed_at"])
-            times = _row_times(pred)
-            times.append(observed_at)
-            times.sort()
             self._conn.execute(
                 """
                 UPDATE thread_observations
-                SET first_seen=?, last_seen=?, sightings=?, sighting_times_json=?
+                SET last_seen=MAX(COALESCE(NULLIF(last_seen, ''), observed_at), ?),
+                    sightings=COALESCE(sightings, 1) + 1
                 WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
                 """,
-                (
-                    times[0],
-                    times[-1],
-                    len(times),
-                    json.dumps(times, separators=(",", ":")),
-                    channel_id,
-                    thread_ts,
-                    keeper_oa,
-                    source,
-                ),
+                (observed_at, channel_id, thread_ts, keeper_oa, source),
             )
+            _record_sighting(keeper_oa, observed_at, 1)
             return keeper_oa
         if succ is not None and _row_sig(succ) == sig:
             keeper_oa = str(succ["observed_at"])
-            times = _row_times(succ)
-            times.append(observed_at)
-            times.sort()
             self._conn.execute(
                 """
                 UPDATE thread_observations
-                SET first_seen=?, last_seen=?, sightings=?, sighting_times_json=?
+                SET first_seen=MIN(COALESCE(NULLIF(first_seen, ''), observed_at), ?),
+                    sightings=COALESCE(sightings, 1) + 1
                 WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
                 """,
-                (
-                    times[0],
-                    times[-1],
-                    len(times),
-                    json.dumps(times, separators=(",", ":")),
-                    channel_id,
-                    thread_ts,
-                    keeper_oa,
-                    source,
-                ),
+                (observed_at, channel_id, thread_ts, keeper_oa, source),
             )
+            _record_sighting(keeper_oa, observed_at, 1)
             return keeper_oa
 
-        return _insert_run(sig, [observed_at])
+        return _insert_run(sig, [(observed_at, 1)])
 
     def _upsert_synthetic_thread_observation(
         self,
@@ -3675,13 +3704,25 @@ class SqliteRepository:
         )
         self._conn.commit()
 
-    def begin_snapshot(self, snapshot_id: str, source_id: str, trigger: str) -> None:
+    def begin_snapshot(
+        self,
+        snapshot_id: str,
+        source_id: str,
+        trigger: str,
+        *,
+        cycle_id: str | None = None,
+    ) -> None:
+        stats_init = (
+            json.dumps({"cycle_id": cycle_id}, separators=(",", ":"))
+            if cycle_id
+            else "{}"
+        )
         self._conn.execute(
             """
             INSERT INTO snapshots(snapshot_id, source_id, started_at, trigger, stats_json)
-            VALUES (?, ?, ?, ?, '{}')
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (snapshot_id, source_id, _utc_now(), trigger),
+            (snapshot_id, source_id, _utc_now(), trigger, stats_init),
         )
         self._conn.commit()
 
