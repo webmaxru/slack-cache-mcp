@@ -799,6 +799,58 @@ class SqliteRepository:
         cur_group: tuple[str, str, str] | None = None
         keeper: dict[str, Any] | None = None
 
+        def _seed_missing_child_sightings(
+            cid: str, tts: str, src: str, run_oa: str, target_oa: str,
+            fs: str, ls: str, sg: int,
+        ) -> None:
+            existing_children = self._conn.execute(
+                """
+                SELECT sighting_at, sighting_count
+                FROM thread_observation_sightings
+                WHERE channel_id=? AND thread_ts=? AND source=? AND run_observed_at=?
+                """,
+                (cid, tts, src, run_oa),
+            ).fetchall()
+            if existing_children:
+                if run_oa != target_oa:
+                    for ch in existing_children:
+                        self._conn.execute(
+                            """
+                            INSERT INTO thread_observation_sightings(
+                              channel_id, thread_ts, source, run_observed_at,
+                              sighting_at, sighting_count
+                            ) VALUES (?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(channel_id, thread_ts, source, run_observed_at, sighting_at)
+                            DO UPDATE SET sighting_count = sighting_count + excluded.sighting_count
+                            """,
+                            (cid, tts, src, target_oa, ch["sighting_at"], ch["sighting_count"]),
+                        )
+                    self._conn.execute(
+                        """
+                        DELETE FROM thread_observation_sightings
+                        WHERE channel_id=? AND thread_ts=? AND source=? AND run_observed_at=?
+                        """,
+                        (cid, tts, src, run_oa),
+                    )
+                return
+            pairs = (
+                [(fs, max(1, sg - 1)), (ls, 1)]
+                if ls > fs and sg >= 2
+                else [(run_oa, sg)]
+            )
+            for sa, cnt in pairs:
+                self._conn.execute(
+                    """
+                    INSERT INTO thread_observation_sightings(
+                      channel_id, thread_ts, source, run_observed_at,
+                      sighting_at, sighting_count
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(channel_id, thread_ts, source, run_observed_at, sighting_at)
+                    DO UPDATE SET sighting_count = sighting_count + excluded.sighting_count
+                    """,
+                    (cid, tts, src, target_oa, sa, cnt),
+                )
+
         def _flush_keeper(k: dict[str, Any] | None) -> None:
             if k is None:
                 return
@@ -819,36 +871,14 @@ class SqliteRepository:
                         k["source"],
                     ),
                 )
-            for sa, cnt in k["times"]:
-                self._conn.execute(
-                    """
-                    INSERT INTO thread_observation_sightings(
-                      channel_id, thread_ts, source, run_observed_at, sighting_at, sighting_count
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(channel_id, thread_ts, source, run_observed_at, sighting_at)
-                    DO UPDATE SET sighting_count = sighting_count + excluded.sighting_count
-                    """,
-                    (
-                        k["channel_id"],
-                        k["thread_ts"],
-                        k["source"],
-                        k["observed_at"],
-                        sa,
-                        cnt,
-                    ),
-                )
 
         for r in rows:
             grp = (str(r["channel_id"]), str(r["thread_ts"]), str(r["source"]))
             sig = (r["reply_count"], r["latest_reply"], r["reply_users_json"])
-            fs = str(r["first_seen"] or r["observed_at"])
-            ls = str(r["last_seen"] or r["observed_at"])
+            oa = str(r["observed_at"])
+            fs = str(r["first_seen"] or oa)
+            ls = str(r["last_seen"] or oa)
             sg = max(1, int(r["sightings"] or 1))
-            r_times = (
-                [(fs, max(1, sg - 1)), (ls, 1)]
-                if ls > fs and sg >= 2
-                else [(str(r["observed_at"]), sg)]
-            )
             if grp != cur_group or keeper is None or sig != keeper["sig"]:
                 _flush_keeper(keeper)
                 cur_group = grp
@@ -856,24 +886,26 @@ class SqliteRepository:
                     "channel_id": grp[0],
                     "thread_ts": grp[1],
                     "source": grp[2],
-                    "observed_at": str(r["observed_at"]),
+                    "observed_at": oa,
                     "first_seen": fs,
                     "last_seen": ls,
                     "sightings": sg,
-                    "times": r_times,
                     "sig": sig,
                     "dirty": False,
                 }
+                _seed_missing_child_sightings(grp[0], grp[1], grp[2], oa, oa, fs, ls, sg)
                 continue
             # Consecutive identical observation in same (channel_id, thread_ts, source): coalesce.
+            _seed_missing_child_sightings(
+                grp[0], grp[1], grp[2], oa, keeper["observed_at"], fs, ls, sg
+            )
             if fs < keeper["first_seen"]:
                 keeper["first_seen"] = fs
             if ls > keeper["last_seen"]:
                 keeper["last_seen"] = ls
             keeper["sightings"] += sg
-            keeper["times"].extend(r_times)
             keeper["dirty"] = True
-            remap[(grp[0], grp[1], grp[2], str(r["observed_at"]))] = keeper["observed_at"]
+            remap[(grp[0], grp[1], grp[2], oa)] = keeper["observed_at"]
             self._conn.execute(
                 """
                 DELETE FROM thread_observations
@@ -6815,17 +6847,16 @@ class SqliteRepository:
 
     def _latest_cycle_snapshot_ids(self) -> set[str]:
         """Return all snapshot_ids belonging to the most recent snapshot cycle."""
-        snaps = self._conn.execute(
+        latest = self._conn.execute(
             """
             SELECT snapshot_id, stats_json
             FROM snapshots
             ORDER BY COALESCE(started_at, '') DESC, rowid DESC
-            LIMIT 50
+            LIMIT 1
             """
-        ).fetchall()
-        if not snaps:
+        ).fetchone()
+        if latest is None:
             return set()
-        latest = snaps[0]
         latest_id = str(latest["snapshot_id"])
         latest_cycle: str | None = None
         with contextlib.suppress(TypeError, json.JSONDecodeError):
@@ -6834,13 +6865,16 @@ class SqliteRepository:
                 latest_cycle = str(parsed["cycle_id"])
         if not latest_cycle:
             return {latest_id}
-        out: set[str] = set()
-        for r in snaps:
-            with contextlib.suppress(TypeError, json.JSONDecodeError):
-                parsed = json.loads(str(r["stats_json"] or "{}"))
-                if isinstance(parsed, dict) and str(parsed.get("cycle_id") or "") == latest_cycle:
-                    out.add(str(r["snapshot_id"]))
-        return out or {latest_id}
+        rows = self._conn.execute(
+            """
+            SELECT snapshot_id
+            FROM snapshots
+            WHERE json_valid(stats_json)
+              AND json_extract(stats_json, '$.cycle_id') = ?
+            """,
+            (latest_cycle,),
+        ).fetchall()
+        return {str(r["snapshot_id"]) for r in rows} or {latest_id}
 
     def _historical_error_classes(self, *, limit: int = 10) -> list[dict[str, Any]]:
         """Top decode-error classes from source_yield extras (lifetime)."""
@@ -7673,88 +7707,142 @@ class SqliteRepository:
         return source_name
 
     def source_yield_report(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        latest_cycle_snaps = self._latest_cycle_snapshot_ids()
-        rows = self._conn.execute(
-            """
-            SELECT sy.snapshot_id, sy.source_name, sy.messages, sy.files, sy.canvases,
-                   sy.reactions, sy.saved_items, sy.drafts, sy.cache_entries, sy.errors,
-                   sy.extras_json
+        canon_expr = """
+            CASE
+              WHEN sy.source_name IN ('idb.historical', 'idb.leveldb.historical')
+                THEN 'idb.leveldb.historical'
+              WHEN sy.source_name = 'edge.idb.historical'
+                THEN 'edge.idb.leveldb.historical'
+              ELSE sy.source_name
+            END
+        """
+        agg_rows = self._conn.execute(
+            f"""
+            SELECT
+              {canon_expr} AS canon,
+              SUM(sy.messages) AS messages,
+              SUM(
+                CASE WHEN json_valid(sy.extras_json)
+                  THEN COALESCE(CAST(json_extract(sy.extras_json, '$.messages_new') AS INTEGER), 0)
+                  ELSE 0
+                END
+              ) AS messages_new,
+              SUM(
+                CASE WHEN json_valid(sy.extras_json)
+                  THEN COALESCE(CAST(json_extract(sy.extras_json, '$.messages_matched') AS INTEGER), 0)
+                  ELSE 0
+                END
+              ) AS messages_matched,
+              SUM(sy.files) AS files,
+              SUM(sy.canvases) AS canvases,
+              SUM(sy.reactions) AS reactions,
+              SUM(sy.saved_items) AS saved_items,
+              SUM(sy.drafts) AS drafts,
+              SUM(sy.cache_entries) AS cache_entries,
+              SUM(sy.errors) AS errors,
+              SUM(
+                CASE WHEN json_valid(sy.extras_json)
+                  THEN COALESCE(CAST(json_extract(sy.extras_json, '$.hard_errors') AS INTEGER), 0)
+                  ELSE 0
+                END
+              ) AS hard_errors_lifetime
             FROM source_yield sy
-            LEFT JOIN snapshots s ON s.snapshot_id = sy.snapshot_id
-            ORDER BY COALESCE(s.started_at, '') DESC, s.rowid DESC, sy.rowid DESC
-            """
+            GROUP BY canon
+            ORDER BY messages DESC, errors DESC, canon ASC
+            LIMIT ?
+            """,
+            (limit,),
         ).fetchall()
+        if not agg_rows:
+            return []
+
+        canons = [str(r["canon"]) for r in agg_rows]
+        canon_placeholders = ",".join("?" for _ in canons)
+        latest_snap_rows = self._conn.execute(
+            f"""
+            SELECT canon, snapshot_id
+            FROM (
+              SELECT
+                {canon_expr} AS canon,
+                sy.snapshot_id AS snapshot_id,
+                ROW_NUMBER() OVER (
+                  PARTITION BY {canon_expr}
+                  ORDER BY COALESCE(s.started_at, '') DESC, s.rowid DESC, sy.rowid DESC
+                ) AS rn
+              FROM source_yield sy
+              LEFT JOIN snapshots s ON s.snapshot_id = sy.snapshot_id
+              WHERE {canon_expr} IN ({canon_placeholders})
+            )
+            WHERE rn = 1
+            """,
+            canons,
+        ).fetchall()
+        last_snap_by_canon = {str(r["canon"]): str(r["snapshot_id"]) for r in latest_snap_rows}
+
         by_source: dict[str, dict[str, Any]] = {}
-        cycle_seen: dict[str, int] = {}
-        cycle_skipped: dict[str, int] = {}
-        for r in rows:
-            canon = self._canonical_yield_source(str(r["source_name"]))
-            snap_id = str(r["snapshot_id"])
-            extras: dict[str, Any] = {}
-            with contextlib.suppress(TypeError, json.JSONDecodeError):
-                parsed = json.loads(r["extras_json"] or "{}")
-                if isinstance(parsed, dict):
-                    extras = parsed
-            msg_n = int(r["messages"] or 0)
-            msg_new = int(extras.get("messages_new") or 0)
-            msg_matched = int(extras.get("messages_matched") or 0)
+        for r in agg_rows:
+            canon = str(r["canon"])
             err_n = int(r["errors"] or 0)
-            hard_err_n = int(extras.get("hard_errors") or 0)
-            skipped_unchanged = bool(extras.get("skipped_unchanged"))
-            bucket = by_source.get(canon)
-            if bucket is None:
-                bucket = {
-                    "source_name": canon,
-                    "messages": 0,
-                    "messages_new": 0,
-                    "messages_matched": 0,
-                    "files": 0,
-                    "canvases": 0,
-                    "reactions": 0,
-                    "saved_items": 0,
-                    "drafts": 0,
-                    "cache_entries": 0,
-                    "errors": 0,
-                    "errors_lifetime": 0,
-                    "hard_errors_lifetime": 0,
-                    "last_snapshot_id": snap_id,
-                    "messages_last_run": 0,
-                    "messages_new_last_run": 0,
-                    "messages_matched_last_run": 0,
-                    "errors_last_run": 0,
-                    "hard_errors_last_run": 0,
-                    "skipped_unchanged_last_run": False,
-                }
-                by_source[canon] = bucket
-            bucket["messages"] += msg_n
-            bucket["messages_new"] += msg_new
-            bucket["messages_matched"] += msg_matched
-            bucket["files"] += int(r["files"] or 0)
-            bucket["canvases"] += int(r["canvases"] or 0)
-            bucket["reactions"] += int(r["reactions"] or 0)
-            bucket["saved_items"] += int(r["saved_items"] or 0)
-            bucket["drafts"] += int(r["drafts"] or 0)
-            bucket["cache_entries"] += int(r["cache_entries"] or 0)
-            bucket["errors"] += err_n
-            bucket["errors_lifetime"] += err_n
-            bucket["hard_errors_lifetime"] += hard_err_n
-            if snap_id in latest_cycle_snaps:
-                bucket["messages_last_run"] += msg_n
-                bucket["messages_new_last_run"] += msg_new
-                bucket["messages_matched_last_run"] += msg_matched
-                bucket["errors_last_run"] += err_n
-                bucket["hard_errors_last_run"] += hard_err_n
+            by_source[canon] = {
+                "source_name": canon,
+                "messages": int(r["messages"] or 0),
+                "messages_new": int(r["messages_new"] or 0),
+                "messages_matched": int(r["messages_matched"] or 0),
+                "files": int(r["files"] or 0),
+                "canvases": int(r["canvases"] or 0),
+                "reactions": int(r["reactions"] or 0),
+                "saved_items": int(r["saved_items"] or 0),
+                "drafts": int(r["drafts"] or 0),
+                "cache_entries": int(r["cache_entries"] or 0),
+                "errors": err_n,
+                "errors_lifetime": err_n,
+                "hard_errors_lifetime": int(r["hard_errors_lifetime"] or 0),
+                "last_snapshot_id": last_snap_by_canon.get(canon, ""),
+                "messages_last_run": 0,
+                "messages_new_last_run": 0,
+                "messages_matched_last_run": 0,
+                "errors_last_run": 0,
+                "hard_errors_last_run": 0,
+                "skipped_unchanged_last_run": False,
+            }
+
+        latest_cycle_snaps = sorted(self._latest_cycle_snapshot_ids())
+        if latest_cycle_snaps:
+            snap_placeholders = ",".join("?" for _ in latest_cycle_snaps)
+            cycle_rows = self._conn.execute(
+                f"""
+                SELECT source_name, messages, errors, extras_json
+                FROM source_yield
+                WHERE snapshot_id IN ({snap_placeholders})
+                """,
+                latest_cycle_snaps,
+            ).fetchall()
+            cycle_seen: dict[str, int] = {}
+            cycle_skipped: dict[str, int] = {}
+            for r in cycle_rows:
+                canon = self._canonical_yield_source(str(r["source_name"]))
+                bucket = by_source.get(canon)
+                if bucket is None:
+                    continue
+                extras: dict[str, Any] = {}
+                with contextlib.suppress(TypeError, json.JSONDecodeError):
+                    parsed = json.loads(r["extras_json"] or "{}")
+                    if isinstance(parsed, dict):
+                        extras = parsed
+                bucket["messages_last_run"] += int(r["messages"] or 0)
+                bucket["messages_new_last_run"] += int(extras.get("messages_new") or 0)
+                bucket["messages_matched_last_run"] += int(extras.get("messages_matched") or 0)
+                bucket["errors_last_run"] += int(r["errors"] or 0)
+                bucket["hard_errors_last_run"] += int(extras.get("hard_errors") or 0)
                 cycle_seen[canon] = cycle_seen.get(canon, 0) + 1
-                if skipped_unchanged:
+                if extras.get("skipped_unchanged"):
                     cycle_skipped[canon] = cycle_skipped.get(canon, 0) + 1
-        for canon, bucket in by_source.items():
-            seen_n = cycle_seen.get(canon, 0)
-            bucket["skipped_unchanged_last_run"] = seen_n > 0 and cycle_skipped.get(canon, 0) == seen_n
-        ranked = sorted(
-            by_source.values(),
-            key=lambda b: (-int(b["messages"]), -int(b["errors_lifetime"]), str(b["source_name"])),
-        )
-        return ranked[:limit]
+            for canon, seen_n in cycle_seen.items():
+                by_source[canon]["skipped_unchanged_last_run"] = (
+                    seen_n > 0 and cycle_skipped.get(canon, 0) == seen_n
+                )
+
+        return list(by_source.values())
 
     def list_files(
         self,

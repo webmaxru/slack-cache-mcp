@@ -228,7 +228,8 @@ def build_server(
         """Basic archive/cache status including per-source yield."""
         with repo.read_txn():
             status = repo.cache_status(workspace=workspace, channel=channel)
-            status["source_yield"] = repo.source_yield_report()
+            if "source_yield" not in status:
+                status["source_yield"] = repo.source_yield_report()
             return status
 
     @mcp.tool(annotations=_ANNOT)

@@ -1103,3 +1103,65 @@ def test_copilot_multi_profile_cycle_aggregates_last_run_and_errors(tmp_path: Pa
         {"class": "deleted_no_value", "count": 2}
     ]
     repo.close()
+
+
+def test_copilot_pre_v8_backfill_does_not_double_count_child_sightings(
+    tmp_path: Path,
+) -> None:
+    """Upgrading when thread_observation_sightings already has backfill rows never doubles counts."""
+    db_path = tmp_path / "pre-v8-backfill.db"
+    repo = SqliteRepository(db_path)
+    _setup(repo)
+    tts = "1794846000.000100"
+    repo._upsert_synthetic_thread_observation(  # noqa: SLF001
+        "C09J9G50PSQ",
+        tts,
+        reply_count=2,
+        latest_reply="1794846002.000100",
+        reply_users_json='["U1"]',
+        observed_at="2026-11-20T01:00:00Z",
+        source="recovered_backup",
+    )
+    repo._upsert_synthetic_thread_observation(  # noqa: SLF001
+        "C09J9G50PSQ",
+        tts,
+        reply_count=2,
+        latest_reply="1794846002.000100",
+        reply_users_json='["U1"]',
+        observed_at="2026-11-20T02:00:00Z",
+        source="recovered_backup",
+    )
+    # Re-run v9 migration (as if an earlier pre-v8 backfill seeded child sightings first)
+    repo._conn.execute("DELETE FROM meta WHERE key='thread_observations_coalesce_v9'")  # noqa: SLF001
+    repo._conn.commit()  # noqa: SLF001
+    repo._migrate_issue19_schema()  # noqa: SLF001
+
+    child_sum = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT SUM(sighting_count) AS s
+        FROM thread_observation_sightings
+        WHERE channel_id='C09J9G50PSQ' AND thread_ts=?
+        """,
+        (tts,),
+    ).fetchone()["s"]
+    assert child_sum == 2
+
+    # Splitting at 02:00 with a different count must preserve exact sighting counts (2 + 1 = 3 total)
+    repo._upsert_synthetic_thread_observation(  # noqa: SLF001
+        "C09J9G50PSQ",
+        tts,
+        reply_count=3,
+        latest_reply="1794846003.000100",
+        reply_users_json='["U1","U2"]',
+        observed_at="2026-11-20T02:00:00Z",
+        source="recovered_backup",
+    )
+    obs = sorted(
+        repo.get_thread("C09J9G50PSQ", tts)["observations"],
+        key=lambda o: o["first_seen"],
+    )
+    assert [(o["first_seen"], o["reply_count"], o["sightings"]) for o in obs] == [
+        ("2026-11-20T01:00:00Z", 2, 1),
+        ("2026-11-20T02:00:00Z", 3, 2),
+    ]
+    repo.close()
