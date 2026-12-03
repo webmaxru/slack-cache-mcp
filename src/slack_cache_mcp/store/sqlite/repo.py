@@ -651,6 +651,10 @@ class SqliteRepository:
                 self._conn.execute(
                     "ALTER TABLE thread_observations ADD COLUMN sightings INTEGER NOT NULL DEFAULT 1"
                 )
+            if "sighting_times_json" not in obs_cols:
+                self._conn.execute(
+                    "ALTER TABLE thread_observations ADD COLUMN sighting_times_json TEXT NOT NULL DEFAULT '[]'"
+                )
         thr_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(threads)").fetchall()}
         if thr_cols:
             if "coverage_state" not in thr_cols:
@@ -792,13 +796,14 @@ class SqliteRepository:
             self._conn.execute(
                 """
                 UPDATE thread_observations
-                SET first_seen=?, last_seen=?, sightings=?
+                SET first_seen=?, last_seen=?, sightings=?, sighting_times_json=?
                 WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
                 """,
                 (
                     k["first_seen"],
                     k["last_seen"],
                     k["sightings"],
+                    json.dumps(sorted(k["times"]), separators=(",", ":")),
                     k["channel_id"],
                     k["thread_ts"],
                     k["observed_at"],
@@ -812,6 +817,7 @@ class SqliteRepository:
             fs = str(r["first_seen"] or r["observed_at"])
             ls = str(r["last_seen"] or r["observed_at"])
             sg = max(1, int(r["sightings"] or 1))
+            r_times = [fs] + ([ls] * max(0, sg - 1)) if ls > fs else [str(r["observed_at"])] * sg
             if grp != cur_group or keeper is None or sig != keeper["sig"]:
                 _flush_keeper(keeper)
                 cur_group = grp
@@ -823,8 +829,9 @@ class SqliteRepository:
                     "first_seen": fs,
                     "last_seen": ls,
                     "sightings": sg,
+                    "times": r_times,
                     "sig": sig,
-                    "dirty": False,
+                    "dirty": True,
                 }
                 continue
             # Consecutive identical observation in same (channel_id, thread_ts, source): coalesce.
@@ -833,6 +840,7 @@ class SqliteRepository:
             if ls > keeper["last_seen"]:
                 keeper["last_seen"] = ls
             keeper["sightings"] += sg
+            keeper["times"].extend(r_times)
             keeper["dirty"] = True
             remap[(grp[0], grp[1], grp[2], str(r["observed_at"]))] = keeper["observed_at"]
             self._conn.execute(
@@ -1209,7 +1217,7 @@ class SqliteRepository:
         source: str,
         max_merge_on_conflict: bool = False,
     ) -> str:
-        """Coalesce adjacent identical observations or split runs on delayed changes."""
+        """Coalesce adjacent identical observations or split runs losslessly on delayed changes."""
 
         def _norm_sig(
             rc: int | None, lr: str | None, ru: str | None
@@ -1231,6 +1239,20 @@ class SqliteRepository:
 
         def _row_sig(r: sqlite3.Row) -> tuple[int | None, str | None, str | None]:
             return _norm_sig(r["reply_count"], r["latest_reply"], r["reply_users_json"])
+
+        def _row_times(r: sqlite3.Row) -> list[str]:
+            raw_json = r["sighting_times_json"]
+            if raw_json and raw_json != "[]":
+                with contextlib.suppress(TypeError, json.JSONDecodeError):
+                    parsed = json.loads(str(raw_json))
+                    if isinstance(parsed, list) and parsed:
+                        return sorted(str(t) for t in parsed)
+            fs = str(r["first_seen"] or r["observed_at"])
+            ls = str(r["last_seen"] or r["observed_at"])
+            sg = max(1, int(r["sightings"] or 1))
+            if ls > fs and sg >= 2:
+                return sorted([fs] + ([fs] * (sg - 2)) + [ls])
+            return [str(r["observed_at"])] * sg
 
         def _merge_sigs(
             old_sig: tuple[int | None, str | None, str | None],
@@ -1258,13 +1280,44 @@ class SqliteRepository:
                 m_ru = n_ru if n_ru is not None else o_ru
             return _norm_sig(m_rc, m_lr, m_ru)
 
+        def _insert_run(
+            run_sig: tuple[int | None, str | None, str | None],
+            times: list[str],
+        ) -> str:
+            ordered = sorted(times)
+            oa = ordered[0]
+            self._conn.execute(
+                """
+                INSERT INTO thread_observations(
+                  channel_id, thread_ts, reply_count, latest_reply,
+                  reply_users_json, observed_at, source,
+                  first_seen, last_seen, sightings, sighting_times_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    channel_id,
+                    thread_ts,
+                    run_sig[0],
+                    run_sig[1],
+                    run_sig[2],
+                    oa,
+                    source,
+                    ordered[0],
+                    ordered[-1],
+                    len(ordered),
+                    json.dumps(ordered, separators=(",", ":")),
+                ),
+            )
+            return oa
+
         sig = _norm_sig(reply_count, latest_reply, reply_users_json)
         existing = self._conn.execute(
             """
             SELECT reply_count, latest_reply, reply_users_json, observed_at,
                    COALESCE(NULLIF(first_seen, ''), observed_at) AS first_seen,
                    COALESCE(NULLIF(last_seen, ''), observed_at) AS last_seen,
-                   COALESCE(sightings, 1) AS sightings
+                   COALESCE(sightings, 1) AS sightings,
+                   COALESCE(NULLIF(sighting_times_json, ''), '[]') AS sighting_times_json
             FROM thread_observations
             WHERE channel_id=? AND thread_ts=? AND source=?
             ORDER BY COALESCE(NULLIF(first_seen, ''), observed_at) ASC, observed_at ASC
@@ -1272,229 +1325,59 @@ class SqliteRepository:
             (channel_id, thread_ts, source),
         ).fetchall()
 
-        exact = next((r for r in existing if str(r["observed_at"]) == observed_at), None)
-        if exact is not None:
-            old_sig = _row_sig(exact)
-            if old_sig == sig:
-                self._conn.execute(
-                    """
-                    UPDATE thread_observations
-                    SET first_seen=MIN(COALESCE(NULLIF(first_seen, ''), observed_at), ?),
-                        last_seen=MAX(COALESCE(NULLIF(last_seen, ''), observed_at), ?),
-                        sightings=COALESCE(sightings, 1) + 1
-                    WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
-                    """,
-                    (observed_at, observed_at, channel_id, thread_ts, observed_at, source),
-                )
-                return observed_at
-
-            merged_sig = _merge_sigs(old_sig, sig)
-            ex_fs = str(exact["first_seen"])
-            ex_ls = str(exact["last_seen"])
-            ex_sightings = max(1, int(exact["sightings"] or 1))
-            if ex_ls > observed_at or ex_fs < observed_at or ex_sightings > 1:
-                # Preserve non-overlapping endpoints of a coalesced run before updating exact.
-                rem = max(1, ex_sightings - 1)
-                if ex_fs < observed_at:
-                    self._conn.execute(
-                        """
-                        INSERT INTO thread_observations(
-                          channel_id, thread_ts, reply_count, latest_reply,
-                          reply_users_json, observed_at, source,
-                          first_seen, last_seen, sightings
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-                        """,
-                        (
-                            channel_id,
-                            thread_ts,
-                            old_sig[0],
-                            old_sig[1],
-                            old_sig[2],
-                            ex_fs,
-                            source,
-                            ex_fs,
-                            ex_fs,
-                        ),
-                    )
-                    rem = max(1, rem - 1)
-                if ex_ls > observed_at:
-                    self._conn.execute(
-                        """
-                        INSERT INTO thread_observations(
-                          channel_id, thread_ts, reply_count, latest_reply,
-                          reply_users_json, observed_at, source,
-                          first_seen, last_seen, sightings
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            channel_id,
-                            thread_ts,
-                            old_sig[0],
-                            old_sig[1],
-                            old_sig[2],
-                            ex_ls,
-                            source,
-                            ex_ls,
-                            ex_ls,
-                            rem,
-                        ),
-                    )
-                self._conn.execute(
-                    """
-                    UPDATE thread_observations
-                    SET reply_count=?, latest_reply=?, reply_users_json=?,
-                        first_seen=?, last_seen=?, sightings=1
-                    WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
-                    """,
-                    (
-                        merged_sig[0],
-                        merged_sig[1],
-                        merged_sig[2],
-                        observed_at,
-                        observed_at,
-                        channel_id,
-                        thread_ts,
-                        observed_at,
-                        source,
-                    ),
-                )
-            else:
-                self._conn.execute(
-                    """
-                    UPDATE thread_observations
-                    SET reply_count=?, latest_reply=?, reply_users_json=?,
-                        first_seen=?, last_seen=?, sightings=COALESCE(sightings, 1) + 1
-                    WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
-                    """,
-                    (
-                        merged_sig[0],
-                        merged_sig[1],
-                        merged_sig[2],
-                        observed_at,
-                        observed_at,
-                        channel_id,
-                        thread_ts,
-                        observed_at,
-                        source,
-                    ),
-                )
-            return observed_at
-
-        # Check if observed_at falls within [first_seen, last_seen] of an existing run.
         covering = next(
             (
                 r
                 for r in existing
-                if str(r["first_seen"]) <= observed_at <= str(r["last_seen"])
+                if str(r["observed_at"]) == observed_at
+                or str(r["first_seen"]) <= observed_at <= str(r["last_seen"])
             ),
             None,
         )
         if covering is not None:
             cov_sig = _row_sig(covering)
             cov_oa = str(covering["observed_at"])
+            times = _row_times(covering)
             if cov_sig == sig:
+                times.append(observed_at)
+                times.sort()
                 self._conn.execute(
                     """
                     UPDATE thread_observations
-                    SET sightings=COALESCE(sightings, 1) + 1
-                    WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
-                    """,
-                    (channel_id, thread_ts, cov_oa, source),
-                )
-                return cov_oa
-
-            # Split covering run around observed_at so intervals never overlap.
-            cov_fs = str(covering["first_seen"])
-            cov_ls = str(covering["last_seen"])
-            cov_sightings = max(1, int(covering["sightings"] or 1))
-            if observed_at < cov_oa:
-                if cov_fs < observed_at:
-                    self._conn.execute(
-                        """
-                        INSERT INTO thread_observations(
-                          channel_id, thread_ts, reply_count, latest_reply,
-                          reply_users_json, observed_at, source,
-                          first_seen, last_seen, sightings
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-                        """,
-                        (
-                            channel_id,
-                            thread_ts,
-                            cov_sig[0],
-                            cov_sig[1],
-                            cov_sig[2],
-                            cov_fs,
-                            source,
-                            cov_fs,
-                            cov_fs,
-                        ),
-                    )
-                self._conn.execute(
-                    """
-                    UPDATE thread_observations
-                    SET first_seen=?, sightings=?
+                    SET first_seen=?, last_seen=?, sightings=?, sighting_times_json=?
                     WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
                     """,
                     (
-                        cov_oa,
-                        max(1, cov_sightings - (1 if cov_fs < observed_at else 0)),
+                        times[0],
+                        times[-1],
+                        len(times),
+                        json.dumps(times, separators=(",", ":")),
                         channel_id,
                         thread_ts,
                         cov_oa,
                         source,
                     ),
                 )
-            else:
-                self._conn.execute(
-                    """
-                    UPDATE thread_observations
-                    SET last_seen=?, sightings=1
-                    WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
-                    """,
-                    (cov_oa, channel_id, thread_ts, cov_oa, source),
-                )
-                if cov_ls > observed_at:
-                    self._conn.execute(
-                        """
-                        INSERT INTO thread_observations(
-                          channel_id, thread_ts, reply_count, latest_reply,
-                          reply_users_json, observed_at, source,
-                          first_seen, last_seen, sightings
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            channel_id,
-                            thread_ts,
-                            cov_sig[0],
-                            cov_sig[1],
-                            cov_sig[2],
-                            cov_ls,
-                            source,
-                            cov_ls,
-                            cov_ls,
-                            max(1, cov_sightings - 1),
-                        ),
-                    )
+                return cov_oa
+
+            # Lossless split of covering run around observed_at using per-sighting times.
+            left_times = [t for t in times if t < observed_at]
+            same_times = [t for t in times if t == observed_at]
+            right_times = [t for t in times if t > observed_at]
             self._conn.execute(
                 """
-                INSERT INTO thread_observations(
-                  channel_id, thread_ts, reply_count, latest_reply,
-                  reply_users_json, observed_at, source,
-                  first_seen, last_seen, sightings
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                DELETE FROM thread_observations
+                WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
                 """,
-                (
-                    channel_id,
-                    thread_ts,
-                    sig[0],
-                    sig[1],
-                    sig[2],
-                    observed_at,
-                    source,
-                    observed_at,
-                    observed_at,
-                ),
+                (channel_id, thread_ts, cov_oa, source),
             )
+            if left_times:
+                _insert_run(cov_sig, left_times)
+            mid_sig = _merge_sigs(cov_sig, sig) if same_times else sig
+            mid_times = same_times + [observed_at]
+            _insert_run(mid_sig, mid_times)
+            if right_times:
+                _insert_run(cov_sig, right_times)
             return observed_at
 
         # Strictly between existing runs: coalesce only with an adjacent identical run.
@@ -1508,50 +1391,52 @@ class SqliteRepository:
 
         if pred is not None and _row_sig(pred) == sig:
             keeper_oa = str(pred["observed_at"])
+            times = _row_times(pred)
+            times.append(observed_at)
+            times.sort()
             self._conn.execute(
                 """
                 UPDATE thread_observations
-                SET last_seen=MAX(COALESCE(NULLIF(last_seen, ''), observed_at), ?),
-                    sightings=COALESCE(sightings, 1) + 1
+                SET first_seen=?, last_seen=?, sightings=?, sighting_times_json=?
                 WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
                 """,
-                (observed_at, channel_id, thread_ts, keeper_oa, source),
+                (
+                    times[0],
+                    times[-1],
+                    len(times),
+                    json.dumps(times, separators=(",", ":")),
+                    channel_id,
+                    thread_ts,
+                    keeper_oa,
+                    source,
+                ),
             )
             return keeper_oa
         if succ is not None and _row_sig(succ) == sig:
             keeper_oa = str(succ["observed_at"])
+            times = _row_times(succ)
+            times.append(observed_at)
+            times.sort()
             self._conn.execute(
                 """
                 UPDATE thread_observations
-                SET first_seen=MIN(COALESCE(NULLIF(first_seen, ''), observed_at), ?),
-                    sightings=COALESCE(sightings, 1) + 1
+                SET first_seen=?, last_seen=?, sightings=?, sighting_times_json=?
                 WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
                 """,
-                (observed_at, channel_id, thread_ts, keeper_oa, source),
+                (
+                    times[0],
+                    times[-1],
+                    len(times),
+                    json.dumps(times, separators=(",", ":")),
+                    channel_id,
+                    thread_ts,
+                    keeper_oa,
+                    source,
+                ),
             )
             return keeper_oa
 
-        self._conn.execute(
-            """
-            INSERT INTO thread_observations(
-              channel_id, thread_ts, reply_count, latest_reply,
-              reply_users_json, observed_at, source,
-              first_seen, last_seen, sightings
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-            """,
-            (
-                channel_id,
-                thread_ts,
-                sig[0],
-                sig[1],
-                sig[2],
-                observed_at,
-                source,
-                observed_at,
-                observed_at,
-            ),
-        )
-        return observed_at
+        return _insert_run(sig, [observed_at])
 
     def _upsert_synthetic_thread_observation(
         self,
@@ -6887,13 +6772,44 @@ class SqliteRepository:
             "historical_metrics": historical_metrics,
         }
 
+    def _latest_cycle_snapshot_ids(self) -> set[str]:
+        """Return all snapshot_ids belonging to the most recent snapshot cycle."""
+        snaps = self._conn.execute(
+            """
+            SELECT snapshot_id, stats_json
+            FROM snapshots
+            ORDER BY COALESCE(started_at, '') DESC, rowid DESC
+            LIMIT 50
+            """
+        ).fetchall()
+        if not snaps:
+            return set()
+        latest = snaps[0]
+        latest_id = str(latest["snapshot_id"])
+        latest_cycle: str | None = None
+        with contextlib.suppress(TypeError, json.JSONDecodeError):
+            parsed = json.loads(str(latest["stats_json"] or "{}"))
+            if isinstance(parsed, dict) and parsed.get("cycle_id"):
+                latest_cycle = str(parsed["cycle_id"])
+        if not latest_cycle:
+            return {latest_id}
+        out: set[str] = set()
+        for r in snaps:
+            with contextlib.suppress(TypeError, json.JSONDecodeError):
+                parsed = json.loads(str(r["stats_json"] or "{}"))
+                if isinstance(parsed, dict) and str(parsed.get("cycle_id") or "") == latest_cycle:
+                    out.add(str(r["snapshot_id"]))
+        return out or {latest_id}
+
     def _historical_error_classes(self, *, limit: int = 10) -> list[dict[str, Any]]:
         """Top decode-error classes from source_yield extras (lifetime)."""
         totals: dict[str, int] = {}
         for row in self._conn.execute(
             """
             SELECT extras_json FROM source_yield
-            WHERE source_name LIKE '%historical%' OR source_name LIKE 'idb.%'
+            WHERE source_name LIKE '%historical%'
+               OR source_name LIKE 'idb.%'
+               OR source_name LIKE 'edge.idb.%'
             """
         ).fetchall():
             with contextlib.suppress(TypeError, json.JSONDecodeError):
@@ -6909,27 +6825,23 @@ class SqliteRepository:
     def _historical_error_classes_last_run(
         self, *, limit: int = 10
     ) -> list[dict[str, Any]]:
-        """Top decode-error classes from the most recent historical snapshot."""
-        latest = self._conn.execute(
-            """
-            SELECT sy.snapshot_id
-            FROM source_yield sy
-            LEFT JOIN snapshots s ON s.snapshot_id = sy.snapshot_id
-            WHERE sy.source_name LIKE '%historical%' OR sy.source_name LIKE 'idb.%'
-            ORDER BY COALESCE(s.started_at, '') DESC, s.rowid DESC, sy.rowid DESC
-            LIMIT 1
-            """
-        ).fetchone()
-        if latest is None:
+        """Top decode-error classes across all snapshots in the latest cycle."""
+        cycle_snaps = sorted(self._latest_cycle_snapshot_ids())
+        if not cycle_snaps:
             return []
+        placeholders = ",".join("?" for _ in cycle_snaps)
         totals: dict[str, int] = {}
         for row in self._conn.execute(
-            """
+            f"""
             SELECT extras_json FROM source_yield
-            WHERE snapshot_id=?
-              AND (source_name LIKE '%historical%' OR source_name LIKE 'idb.%')
+            WHERE snapshot_id IN ({placeholders})
+              AND (
+                source_name LIKE '%historical%'
+                OR source_name LIKE 'idb.%'
+                OR source_name LIKE 'edge.idb.%'
+              )
             """,
-            (latest["snapshot_id"],),
+            cycle_snaps,
         ).fetchall():
             with contextlib.suppress(TypeError, json.JSONDecodeError):
                 extras = json.loads(row["extras_json"] or "{}")
@@ -7720,6 +7632,7 @@ class SqliteRepository:
         return source_name
 
     def source_yield_report(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        latest_cycle_snaps = self._latest_cycle_snapshot_ids()
         rows = self._conn.execute(
             """
             SELECT sy.snapshot_id, sy.source_name, sy.messages, sy.files, sy.canvases,
@@ -7731,7 +7644,8 @@ class SqliteRepository:
             """
         ).fetchall()
         by_source: dict[str, dict[str, Any]] = {}
-        latest_snap: dict[str, str] = {}
+        cycle_seen: dict[str, int] = {}
+        cycle_skipped: dict[str, int] = {}
         for r in rows:
             canon = self._canonical_yield_source(str(r["source_name"]))
             snap_id = str(r["snapshot_id"])
@@ -7748,7 +7662,6 @@ class SqliteRepository:
             skipped_unchanged = bool(extras.get("skipped_unchanged"))
             bucket = by_source.get(canon)
             if bucket is None:
-                latest_snap[canon] = snap_id
                 bucket = {
                     "source_name": canon,
                     "messages": 0,
@@ -7784,14 +7697,18 @@ class SqliteRepository:
             bucket["errors"] += err_n
             bucket["errors_lifetime"] += err_n
             bucket["hard_errors_lifetime"] += hard_err_n
-            if snap_id == latest_snap[canon]:
+            if snap_id in latest_cycle_snaps:
                 bucket["messages_last_run"] += msg_n
                 bucket["messages_new_last_run"] += msg_new
                 bucket["messages_matched_last_run"] += msg_matched
                 bucket["errors_last_run"] += err_n
                 bucket["hard_errors_last_run"] += hard_err_n
+                cycle_seen[canon] = cycle_seen.get(canon, 0) + 1
                 if skipped_unchanged:
-                    bucket["skipped_unchanged_last_run"] = True
+                    cycle_skipped[canon] = cycle_skipped.get(canon, 0) + 1
+        for canon, bucket in by_source.items():
+            seen_n = cycle_seen.get(canon, 0)
+            bucket["skipped_unchanged_last_run"] = seen_n > 0 and cycle_skipped.get(canon, 0) == seen_n
         ranked = sorted(
             by_source.values(),
             key=lambda b: (-int(b["messages"]), -int(b["errors_lifetime"]), str(b["source_name"])),

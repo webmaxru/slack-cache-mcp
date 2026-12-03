@@ -787,7 +787,7 @@ def test_copilot_delayed_observation_splits_coalesced_run(tmp_path: Path) -> Non
         key=lambda o: o["first_seen"],
     )
     assert [(o["first_seen"], o["last_seen"], o["reply_count"], o["sightings"]) for o in obs1] == [
-        ("2026-11-20T01:00:00Z", "2026-11-20T01:00:00Z", 2, 1),
+        ("2026-11-20T01:00:00Z", "2026-11-20T01:00:00Z", 2, 2),
         ("2026-11-20T03:00:00Z", "2026-11-20T03:00:00Z", 3, 1),
     ]
 
@@ -823,11 +823,41 @@ def test_copilot_delayed_observation_splits_coalesced_run(tmp_path: Path) -> Non
         key=lambda o: o["first_seen"],
     )
     assert [(o["first_seen"], o["last_seen"], o["reply_count"], o["sightings"]) for o in obs2] == [
-        ("2026-11-20T01:00:00Z", "2026-11-20T01:00:00Z", 2, 1),
+        ("2026-11-20T01:00:00Z", "2026-11-20T01:00:00Z", 2, 2),
         ("2026-11-20T03:00:00Z", "2026-11-20T03:00:00Z", 3, 1),
         ("2026-11-20T05:00:00Z", "2026-11-20T05:00:00Z", 4, 1),
         ("2026-11-20T06:00:00Z", "2026-11-20T06:00:00Z", 5, 1),
         ("2026-11-20T07:00:00Z", "2026-11-20T07:00:00Z", 4, 1),
+    ]
+
+    # Endpoint case (last_seen): count=3 at 01:00, 02:00, 03:00 followed by count=4 at 03:00
+    tts_end = "1794842100.000100"
+    for idx, ts_str in enumerate(
+        ("2026-11-20T01:00:00Z", "2026-11-20T02:00:00Z", "2026-11-20T03:00:00Z"), start=1
+    ):
+        repo.ingest_observation(
+            _msg("C09J9G50PSQ", tts_end, "end root", reply_count=3, reply_users=["U1"]),
+            device_id="dev1",
+            snapshot_id="snap1",
+            state_sha256="se1",
+            seen_at=ts_str,
+            hlc=f"1{idx}-0-dev1",
+        )
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", tts_end, "end root", reply_count=4, reply_users=["U1"]),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="se2",
+        seen_at="2026-11-20T03:00:00Z",
+        hlc="19-0-dev1",
+    )
+    obs_end = sorted(
+        repo.get_thread("C09J9G50PSQ", tts_end)["observations"],
+        key=lambda o: o["first_seen"],
+    )
+    assert [(o["first_seen"], o["last_seen"], o["reply_count"], o["sightings"]) for o in obs_end] == [
+        ("2026-11-20T01:00:00Z", "2026-11-20T02:00:00Z", 3, 2),
+        ("2026-11-20T03:00:00Z", "2026-11-20T03:00:00Z", 4, 2),
     ]
     repo.close()
 
@@ -964,4 +994,78 @@ def test_copilot_zero_with_users_conflict_merge_normalized(tmp_path: Path) -> No
         ).fetchone()
         assert row["reply_count"] is None
         assert row["reply_users_json"] == '["U2"]'
+    repo.close()
+
+
+def test_copilot_multi_profile_cycle_aggregates_last_run_and_errors(tmp_path: Path) -> None:
+    """Multi-profile snapshot cycles aggregate *_last_run counters and error classes across all profiles."""
+    repo = SqliteRepository(tmp_path / "multiprofile.db")
+    repo.upsert_device("dev1", "test")
+    repo.upsert_source("src-a", "dev1", "desktop", "/tmp/slack-a", None)
+    repo.upsert_source("src-b", "dev1", "win-store", "/tmp/slack-b", None)
+
+    cycle_stats = json.dumps({"cycle_id": "cycle-1"})
+    repo.begin_snapshot("snap-a", "src-a", "manual")
+    repo.record_source_yield(
+        "snap-a",
+        "idb.leveldb.historical",
+        messages=2,
+        errors=3,
+        extras={
+            "messages_new": 1,
+            "messages_matched": 1,
+            "hard_errors": 1,
+            "error_classes": {"deleted_no_value": 2, "corrupt_blob": 1},
+        },
+    )
+    repo.finish_snapshot(
+        "snap-a",
+        files_copied=1,
+        bytes_copied=10,
+        states_decoded=1,
+        decode_errors=3,
+        stats_json=cycle_stats,
+    )
+
+    repo.begin_snapshot("snap-b", "src-b", "manual")
+    repo.record_source_yield(
+        "snap-b",
+        "idb.leveldb.historical",
+        messages=4,
+        errors=5,
+        extras={
+            "messages_new": 2,
+            "messages_matched": 2,
+            "hard_errors": 2,
+            "error_classes": {"deleted_no_value": 4, "truncated_record": 1},
+        },
+    )
+    repo.finish_snapshot(
+        "snap-b",
+        files_copied=1,
+        bytes_copied=10,
+        states_decoded=1,
+        decode_errors=5,
+        stats_json=cycle_stats,
+    )
+
+    report = {r["source_name"]: r for r in repo.source_yield_report()}
+    hist = report["idb.leveldb.historical"]
+    assert hist["messages_last_run"] == 6
+    assert hist["messages_new_last_run"] == 3
+    assert hist["messages_matched_last_run"] == 3
+    assert hist["errors_last_run"] == 8
+    assert hist["hard_errors_last_run"] == 3
+
+    status = repo.cache_status()
+    assert status["historical_metrics"]["errors_last_run"] == 8
+    assert status["historical_metrics"]["messages_last_run"] == 6
+    err_classes = {
+        c["class"]: c["count"] for c in status["historical_error_classes_last_run"]
+    }
+    assert err_classes == {
+        "deleted_no_value": 6,
+        "corrupt_blob": 1,
+        "truncated_record": 1,
+    }
     repo.close()

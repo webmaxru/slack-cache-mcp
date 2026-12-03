@@ -303,6 +303,7 @@ def _ingest_profile(
     hlc: HLC,
     seen_at: str,
     trigger: str,
+    cycle_id: str | None = None,
 ) -> dict[str, Any]:
     source_id = _source_id(device_id, profile.path)
     mirror = settings.mirror_dir / source_id
@@ -798,6 +799,7 @@ def _ingest_profile(
                     "messages_ingested": messages_ingested,
                     "primary": profile.primary,
                     "trigger": trigger,
+                    "cycle_id": cycle_id,
                     "idb_backend": idb_backend_kind,
                     "source_yield": yield_counts,
                     "allowlist": allowlist,
@@ -868,6 +870,7 @@ def run_snapshot_cycle(settings: Settings, *, trigger: str = "manual") -> dict[s
     )
     hlc = restore_hlc(repo, device_id)
     seen_at = _utc_now()
+    cycle_id = str(ulid.new())
 
     per_source: list[dict[str, Any]] = []
     for profile in valid:
@@ -881,6 +884,7 @@ def run_snapshot_cycle(settings: Settings, *, trigger: str = "manual") -> dict[s
                 hlc=hlc,
                 seen_at=seen_at,
                 trigger=trigger,
+                cycle_id=cycle_id,
             )
         )
 
@@ -902,6 +906,7 @@ def run_snapshot_cycle(settings: Settings, *, trigger: str = "manual") -> dict[s
     }
     return {
         "trigger": trigger,
+        "cycle_id": cycle_id,
         "source": redact_path(primary.path),
         "sources": per_source,
         "source_id": per_source[0]["source_id"] if per_source else None,
