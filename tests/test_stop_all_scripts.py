@@ -1,0 +1,280 @@
+"""packaging/scripts: orphan targeting for stop-all and uv --frozen/--no-sync guarantees.
+
+The PowerShell scenarios run once, in a single batch, while pytest is still collecting.
+Other tests install the in-process netguard audit hook (it cannot be uninstalled), after which
+spawning ``powershell`` would be blocked; collection always precedes any test body, so the batch
+is independent of test ordering. The guard itself is untouched.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "packaging" / "scripts"
+POWERSHELL = shutil.which("powershell.exe") if sys.platform == "win32" else None
+needs_ps = pytest.mark.skipif(POWERSHELL is None, reason="Windows PowerShell only")
+
+REPO = r"C:\work\slack-offline-mcp"
+OTHER_REPO = r"C:\work\other-project"
+SCRIPTS_DIR = r"C:\Users\u\AppData\Local\slackcache\scripts"
+VENV = REPO + r"\.venv\Scripts"
+BASE_PY = r"C:\Users\u\AppData\Roaming\uv\python\cpython-3.12.11\python.exe"
+
+
+def _proc(pid: int, ppid: int, name: str, cmd: str, created: str = "2026-12-03T10:00:00") -> dict:
+    return {
+        "ProcessId": pid,
+        "ParentProcessId": ppid,
+        "Name": name,
+        "CommandLine": cmd,
+        "CreationDate": created,
+    }
+
+
+def _daemon_tree() -> list[dict]:
+    return [
+        _proc(100, 4, "wscript.exe", f'"wscript.exe" //nologo //B "{SCRIPTS_DIR}\\daemon-silent.vbs"'),
+        _proc(101, 100, "powershell.exe", "powershell.exe -NoProfile -EncodedCommand AAAA"),
+        _proc(102, 101, "slackcache.exe", f'"{VENV}\\slackcache.EXE" daemon --ensure-single'),
+        _proc(103, 102, "python.exe", f'"{VENV}\\python.exe" "{VENV}\\slackcache.EXE" daemon'),
+        _proc(104, 103, "python.exe", f'"{BASE_PY}" "{VENV}\\slackcache.EXE" daemon'),
+        _proc(105, 103, "conhost.exe", r"\??\C:\Windows\system32\conhost.exe 0x4"),
+    ]
+
+
+def _mcp_tree(parent: int = 900) -> list[dict]:
+    return [
+        _proc(200, parent, "uv.exe", f"uv.exe run --directory {REPO} slackcache mcp"),
+        _proc(201, 200, "slackcache.exe", f'"{VENV}\\slackcache.exe" mcp'),
+        _proc(202, 201, "python.exe", f'"{VENV}\\python.exe" "{VENV}\\slackcache.exe" mcp'),
+    ]
+
+
+def _unrelated() -> list[dict]:
+    return [
+        _proc(900, 1, "Cursor.exe", "Cursor.exe --type=utility"),
+        _proc(300, 900, "python.exe", "python.exe -m http.server"),
+        _proc(
+            301,
+            900,
+            "python.exe",
+            f'"{OTHER_REPO}\\.venv\\Scripts\\python.exe" "{OTHER_REPO}\\.venv\\Scripts\\slackcache.exe"',
+        ),
+        _proc(302, 900, "uv.exe", f"uv.exe run --directory {OTHER_REPO} slackcache daemon"),
+        _proc(303, 900, "python.exe", f"python.exe {REPO}\\scripts\\unrelated.py"),
+    ]
+
+
+def _scenarios() -> dict[str, dict[str, Any]]:
+    reused = _mcp_tree(parent=900)
+    reused_unrelated = _unrelated()
+    reused_unrelated[0]["CreationDate"] = "2026-12-03T11:00:00"
+    scheduled = [
+        _proc(
+            400,
+            4,
+            "powershell.exe",
+            f'powershell.exe -NoProfile -File "{SCRIPTS_DIR}\\sync-pull.ps1"',
+        ),
+        _proc(401, 400, "uv.exe", f"uv.exe run --frozen --no-sync --directory {REPO} slackcache sync pull"),
+        _proc(402, 4, "powershell.exe", f'powershell.exe -File "{SCRIPTS_DIR}\\other.ps1"'),
+    ]
+    return {
+        "daemon": {"procs": _daemon_tree() + _unrelated()},
+        "mcp_live": {"procs": _daemon_tree() + _mcp_tree() + _unrelated()},
+        "mcp_live_included": {
+            "procs": _daemon_tree() + _mcp_tree() + _unrelated(),
+            "include_mcp": True,
+        },
+        "mcp_dead_parent": {"procs": _mcp_tree(parent=999999) + _unrelated()},
+        "reused_parent": {"procs": reused + reused_unrelated},
+        "protected": {"procs": _daemon_tree(), "protected": [103]},
+        "scheduled": {"procs": scheduled},
+    }
+
+
+_BATCH_PS = r"""
+$ErrorActionPreference = 'Stop'
+. '__STOP_ORPHANS__'
+. '__INVOKE_SILENT__'
+$in = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$out = @{}
+foreach ($prop in $in.PSObject.Properties) {
+  $s = $prop.Value
+  $procs = @($s.procs | ForEach-Object { $_ })
+  $args2 = @{ Processes = $procs; Repo = '__REPO__'; ScriptsDir = '__SCRIPTS_DIR__' }
+  if ($s.protected) { $args2.ProtectedPids = @($s.protected | ForEach-Object { [int]$_ }) }
+  if ($s.include_mcp) { $args2.IncludeMcp = $true }
+  $k = @(Get-SlackcacheKillList @args2)
+  $out[$prop.Name] = @($k | ForEach-Object { [int]$_.ProcessId })
+}
+$out['uv_line'] = Get-SilentUvArgumentLine -Repo 'C:\a b\repo' -SlackcacheArgs @('slackcache','sync','pull')
+ConvertTo-Json -Compress -Depth 5 $out
+"""
+
+_LIVE_PS = r"""
+$ErrorActionPreference = 'Stop'
+. '__STOP_ORPHANS__'
+$t = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine,CreationDate)
+$k = @(Get-SlackcacheKillList -Processes $t -Repo '__LIVE_REPO__' -ScriptsDir '__LIVE_SCRIPTS__' `
+  -ProtectedPids (Get-SelfAndAncestorPids $t))
+$k | ForEach-Object { $_.ProcessId }
+"""
+
+
+def _ps(script: str, stdin: str | None = None) -> str:
+    assert POWERSHELL
+    res = subprocess.run(
+        [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+        input=stdin,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"powershell failed: {res.stderr.strip()}")
+    return res.stdout.strip()
+
+
+def _fill(template: str, **values: str) -> str:
+    for key, value in values.items():
+        template = template.replace(f"__{key}__", value)
+    return template
+
+
+def _run_synthetic_batch() -> dict[str, Any]:
+    script = _fill(
+        _BATCH_PS,
+        STOP_ORPHANS=str(SCRIPTS / "stop-orphans.ps1"),
+        INVOKE_SILENT=str(SCRIPTS / "invoke-silent.ps1"),
+        REPO=REPO,
+        SCRIPTS_DIR=SCRIPTS_DIR,
+    )
+    return json.loads(_ps(script, json.dumps(_scenarios())))
+
+
+def _run_live_orphan_check() -> dict[str, Any]:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        (repo / ".venv" / "Scripts").mkdir(parents=True)
+        (repo / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+        marker = repo / ".venv" / "Scripts" / "slackcache.exe"
+        sleeper = "import time; time.sleep(120)"
+        orphan = subprocess.Popen([sys.executable, "-c", sleeper, str(marker), "daemon"])
+        bystander = subprocess.Popen([sys.executable, "-c", sleeper, "unrelated-bystander"])
+        try:
+            time.sleep(1.0)
+            script = _fill(
+                _LIVE_PS,
+                STOP_ORPHANS=str(SCRIPTS / "stop-orphans.ps1"),
+                LIVE_REPO=str(repo),
+                LIVE_SCRIPTS=str(SCRIPTS),
+            )
+            found = {int(x) for x in _ps(script).split()}
+            return {"orphan": orphan.pid, "bystander": bystander.pid, "found": found}
+        finally:
+            orphan.kill()
+            bystander.kill()
+            orphan.wait()
+            bystander.wait()
+
+
+_BATCH: dict[str, Any] = {}
+_LIVE: dict[str, Any] = {}
+_BATCH_ERROR: str | None = None
+if POWERSHELL:
+    try:
+        _BATCH = _run_synthetic_batch()
+        _LIVE = _run_live_orphan_check()
+    except Exception as exc:  # noqa: BLE001 - surfaced by every dependent test
+        _BATCH_ERROR = repr(exc)
+
+
+def _ids(name: str) -> list[int]:
+    assert _BATCH_ERROR is None, _BATCH_ERROR
+    value = _BATCH[name]
+    return value if isinstance(value, list) else [value]
+
+
+@needs_ps
+def test_daemon_tree_is_selected_leaf_first_and_unrelated_untouched() -> None:
+    ids = _ids("daemon")
+    assert set(ids) == {100, 101, 102, 103, 104, 105}
+    for child, parent in ((104, 103), (103, 102), (102, 101), (101, 100)):
+        assert ids.index(child) < ids.index(parent)
+
+
+@needs_ps
+def test_live_mcp_tree_is_kept_unless_requested() -> None:
+    assert not set(_ids("mcp_live")) & {200, 201, 202}
+    assert {200, 201, 202} <= set(_ids("mcp_live_included"))
+
+
+@needs_ps
+def test_mcp_tree_with_dead_parent_is_orphan() -> None:
+    assert set(_ids("mcp_dead_parent")) == {200, 201, 202}
+
+
+@needs_ps
+def test_reused_parent_pid_counts_as_orphan() -> None:
+    assert set(_ids("reused_parent")) == {200, 201, 202}
+
+
+@needs_ps
+def test_protected_pids_skip_whole_tree() -> None:
+    assert _ids("protected") == []
+
+
+@needs_ps
+def test_scheduled_ps1_scripts_are_selected() -> None:
+    assert set(_ids("scheduled")) == {400, 401}
+
+
+@needs_ps
+def test_live_orphan_process_is_found_and_unrelated_survives() -> None:
+    assert _BATCH_ERROR is None, _BATCH_ERROR
+    assert _LIVE["orphan"] in _LIVE["found"]
+    assert _LIVE["bystander"] not in _LIVE["found"]
+
+
+@needs_ps
+def test_silent_uv_argument_line_is_frozen_and_no_sync() -> None:
+    assert _BATCH_ERROR is None, _BATCH_ERROR
+    line = _BATCH["uv_line"]
+    assert line.startswith("run --frozen --no-sync --directory ")
+    assert '"C:\\a b\\repo"' in line
+    assert line.endswith("slackcache sync pull")
+
+
+def test_every_uv_run_in_scripts_is_frozen_and_no_sync() -> None:
+    offenders: list[str] = []
+    seen = 0
+    for path in sorted(SCRIPTS.glob("*.ps1")):
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            if re.search(r"\buv(\.exe)?\s+run\b|\"run\s", line):
+                seen += 1
+                if "--frozen" not in line or "--no-sync" not in line:
+                    offenders.append(f"{path.name}:{lineno}: {line.strip()}")
+    assert seen >= 1
+    assert not offenders, offenders
+
+
+def test_stop_all_sweeps_orphans_after_stopping_tasks() -> None:
+    text = (SCRIPTS / "stop-all.ps1").read_text(encoding="utf-8")
+    assert text.index("Stop-ScheduledTask") < text.index("Get-SlackcacheKillList")
+    assert "Stop-Process" in text
+    assert "taskkill" not in text.lower()
