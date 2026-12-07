@@ -147,7 +147,12 @@ def _scenarios() -> dict[str, dict[str, Any]]:
             "powershell.exe",
             f'powershell.exe -Enc QQBhAA== -File "{SCRIPTS_DIR}\\sync-pull.ps1"',
         ),
-
+        _proc(
+            535,
+            4,
+            "powershell.exe",
+            f'powershell.exe -NoProfile "C:\\tools\\inspect.ps1" -File "{SCRIPTS_DIR}\\sync-pull.ps1"',
+        ),
         _proc(
             540,
             4,
@@ -439,7 +444,7 @@ def test_stop_all_sweeps_orphans_after_stopping_tasks() -> None:
     assert "Stop-VerifiedProcess" in text
     assert "Test-TargetSurvived" in text
     assert "taskFailures" in text
-    assert "NoMatchingMSFT_ScheduledTaskObjectsFound" in text
+    assert "NoMatchingMSFT_ScheduledTaskObjectsFound*" in text
     assert re.search(
         r"if \(\$running\.Count -gt 0\) \{\s*Write-OpLog .*?\s*\$taskFailures\+\+",
         text,
