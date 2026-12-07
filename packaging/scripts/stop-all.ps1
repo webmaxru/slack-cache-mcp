@@ -34,10 +34,31 @@ function Get-ProcessTable {
   Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, CommandLine, CreationDate
 }
 
+function Test-TargetSurvived {
+  param($Target, $After)
+  foreach ($p in $After) {
+    if ([int]$p.ProcessId -ne [int]$Target.ProcessId) { continue }
+    if (-not $Target.CreationDate) { return $true }
+    $snap = ConvertTo-CimSecond $Target.CreationDate
+    $live = ConvertTo-CimSecond $p.CreationDate
+    if ($null -ne $snap -and $null -ne $live -and $snap -eq $live) { return $true }
+  }
+  return $false
+}
+
 Write-OpLog 'BEGIN'
 foreach ($name in $taskNames) {
   try {
     $task = Get-ScheduledTask -TaskName $name -ErrorAction Stop
+    if (-not $DryRun) {
+      # Disable first so the 5-minute daemon repetition cannot respawn during the sweep.
+      if ($task.Settings.Enabled) {
+        Disable-ScheduledTask -TaskName $name -ErrorAction Stop | Out-Null
+        Write-OpLog "$name disabled"
+      } else {
+        Write-OpLog "$name already disabled"
+      }
+    }
     if ($task.State -eq 'Running') {
       if ($DryRun) {
         Write-OpLog "$name would stop (dry run)"
@@ -81,20 +102,34 @@ try {
     if ($DryRun) {
       $targets | ForEach-Object { Write-Output "would stop $($_.ProcessId) $($_.Name)" }
     } else {
+      $failed = @()
       foreach ($t in $targets) {
         try {
           $result = Stop-VerifiedProcess -Target $t
           Write-OpLog "$result $($t.ProcessId) $($t.Name)"
+          if ($result -eq 'changed') { $failed += $t }
         } catch {
           Write-OpLog "stop $($t.ProcessId) $($t.Name) error: $($_.Exception.Message)"
+          $failed += $t
         }
       }
       Start-Sleep -Milliseconds 500
       $after = @(Get-ProcessTable)
+      $survivors = @($targets | Where-Object { Test-TargetSurvived -Target $_ -After $after })
       $left = @(Get-SlackcacheKillList -Processes $after -Repo $repoPath -ScriptsDir $scriptsDirs `
           -ProtectedPids $protectedPids -IncludeMcp:$IncludeMcp)
-      if ($left.Count -gt 0) {
-        Write-OpLog ("survivors: " + (($left | ForEach-Object { "$($_.ProcessId):$($_.Name)" }) -join ','))
+      if ($survivors.Count -gt 0 -or $left.Count -gt 0 -or $failed.Count -gt 0) {
+        $bits = @()
+        if ($survivors.Count -gt 0) {
+          $bits += ("original survivors: " + (($survivors | ForEach-Object { "$($_.ProcessId):$($_.Name)" }) -join ','))
+        }
+        if ($left.Count -gt 0) {
+          $bits += ("new leftovers: " + (($left | ForEach-Object { "$($_.ProcessId):$($_.Name)" }) -join ','))
+        }
+        if ($failed.Count -gt 0) {
+          $bits += ("identity failures: " + (($failed | ForEach-Object { "$($_.ProcessId):$($_.Name)" }) -join ','))
+        }
+        Write-OpLog ($bits -join '; ')
         $exitCode = 2
       }
     }

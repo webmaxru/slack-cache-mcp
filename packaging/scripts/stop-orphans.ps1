@@ -55,16 +55,26 @@ function Test-UvRunsSlackcache {
   return $false
 }
 
+function ConvertTo-CimSecond {
+  # Win32_Process.CreationDate is second-precision; truncate both sides to that before comparing.
+  param($Value)
+  if ($null -eq $Value -or $Value -eq '') { return $null }
+  $dt = [datetime]$Value
+  return (Get-Date -Year $dt.Year -Month $dt.Month -Day $dt.Day -Hour $dt.Hour -Minute $dt.Minute -Second $dt.Second -Millisecond 0)
+}
+
 function Stop-VerifiedProcess {
-  # Kill the exact process instance seen in the snapshot: hold a handle (the pid cannot be
-  # reused while it is open) and compare its start time with the snapshot creation time.
+  # Kill the exact process instance seen in the snapshot. On Windows PowerShell 5.1, pin the
+  # native handle before reading StartTime so a PID cannot be reused before Kill().
   param($Target)
   $proc = $null
   try { $proc = [System.Diagnostics.Process]::GetProcessById([int]$Target.ProcessId) } catch { return 'gone' }
   try {
+    $null = $proc.Handle
     if ($Target.CreationDate) {
-      $snap = [datetime]$Target.CreationDate
-      if ([math]::Abs(($proc.StartTime - $snap).TotalSeconds) -gt 2) { return 'changed' }
+      $snap = ConvertTo-CimSecond $Target.CreationDate
+      $live = ConvertTo-CimSecond $proc.StartTime
+      if ($null -eq $snap -or $null -eq $live -or $snap -ne $live) { return 'changed' }
     }
     $proc.Kill()
     return 'stopped'

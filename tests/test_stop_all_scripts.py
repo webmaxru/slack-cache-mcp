@@ -370,7 +370,17 @@ def test_every_uv_run_in_scripts_is_frozen_and_no_sync() -> None:
 
 def test_stop_all_sweeps_orphans_after_stopping_tasks() -> None:
     text = (SCRIPTS / "stop-all.ps1").read_text(encoding="utf-8")
+    assert text.index("Disable-ScheduledTask") < text.index("Stop-ScheduledTask")
     assert text.index("Stop-ScheduledTask") < text.index("Get-SlackcacheKillList")
     assert "Stop-VerifiedProcess" in text
+    assert "Test-TargetSurvived" in text
     assert "Stop-Process" not in text.replace("handle-verified", "")
+
+
+def test_invoke_silent_streams_and_fails_closed_on_missing_uv() -> None:
+    text = (SCRIPTS / "invoke-silent.ps1").read_text(encoding="utf-8")
+    assert "BeginOutputReadLine" in text
+    assert "ReadToEndAsync" not in text
+    assert "uv not found" in text
+    assert "failed to start" in text
     assert "taskkill" not in text.lower()

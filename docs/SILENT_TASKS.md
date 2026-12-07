@@ -20,10 +20,11 @@ All `uv` launches go through `invoke-silent.ps1` (`CreateNoWindow`) and always u
 
 ## stop-all / start-all
 
-`stop-all.ps1` stops the four tasks, waits for them to leave `Running`, then reaps leftovers.
+`stop-all.ps1` disables the four tasks (so the daemon's 5-minute repetition cannot respawn
+mid-sweep), stops any that are `Running`, waits for them to leave `Running`, then reaps leftovers.
 `Stop-ScheduledTask` ends only the task's top-level process (`wscript` / `powershell`); the
 console-subsystem children (`slackcache.exe`, both `python.exe`, their `conhost.exe`) survive
-and keep running detached, still holding the archive and `.venv` open.
+and keep running detached, still holding the archive and `.venv` open. `start-all.ps1` re-enables.
 
 The sweep (`stop-orphans.ps1`) only targets this product:
 
@@ -36,9 +37,14 @@ The sweep (`stop-orphans.ps1`) only targets this product:
   in unrelated processes (the VBS-spawned hidden PowerShell carries only an encoded command).
 
 It never touches unrelated Python, itself, or its own ancestors. Processes are stopped
-leaf-first. Each kill holds a process handle and compares the start time with the snapshot, so a
-PID reused during shutdown is skipped (`changed`) instead of killed. Outcomes are logged to
-`%LOCALAPPDATA%\slackcache\logs\ops-control.log`, and the exit code is `2` if anything survives.
+leaf-first. Each kill pins a native process handle, then compares creation times at CIM
+second precision with the snapshot; a PID reused during shutdown is skipped (`changed`)
+instead of killed. After the sweep, both the original targets (by PID + creation time) and a
+fresh kill-list scan are checked; exit code is `2` if anything survives. Outcomes are logged to
+`%LOCALAPPDATA%\slackcache\logs\ops-control.log`.
+
+`invoke-silent.ps1` streams stdout/stderr line-by-line into the task log (no unbounded
+`ReadToEnd` buffer for the long-lived daemon) and returns nonzero if `uv`/the child cannot start.
 
 `slackcache mcp` trees belong to the MCP client (Cursor) and are kept by default. They are
 stopped only with `-IncludeMcp`, or when the tree is truly orphaned (its parent process is gone or

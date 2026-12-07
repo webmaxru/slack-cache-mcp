@@ -27,18 +27,40 @@ function Invoke-SilentProcess {
 
   $proc = New-Object System.Diagnostics.Process
   $proc.StartInfo = $psi
-  [void]$proc.Start()
-  # Async reads avoid stdout/stderr pipe deadlock.
-  $outTask = $proc.StandardOutput.ReadToEndAsync()
-  $errTask = $proc.StandardError.ReadToEndAsync()
-  $proc.WaitForExit()
-  $stdout = $outTask.Result
-  $stderr = $errTask.Result
-  $combined = @($stdout, $stderr) | Where-Object { $_ -and $_.Trim().Length -gt 0 }
-  if ($LogPath -and $combined.Count -gt 0) {
-    Add-Content -Path $LogPath -Value ($combined -join [Environment]::NewLine)
+  # Stream line-by-line so an indefinite daemon cannot retain unbounded stdout/stderr.
+  $state = [pscustomobject]@{ Path = $LogPath; Lock = (New-Object object) }
+  $streamHandler = {
+    if ($null -eq $EventArgs.Data -or -not $EventArgs.Data) { return }
+    $s = $Event.MessageData
+    if (-not $s.Path) { return }
+    [System.Threading.Monitor]::Enter($s.Lock)
+    try { Add-Content -LiteralPath $s.Path -Value ([string]$EventArgs.Data) }
+    finally { [System.Threading.Monitor]::Exit($s.Lock) }
   }
-  return $proc.ExitCode
+  $outSub = Register-ObjectEvent -InputObject $proc -EventName OutputDataReceived -Action $streamHandler -MessageData $state
+  $errSub = Register-ObjectEvent -InputObject $proc -EventName ErrorDataReceived -Action $streamHandler -MessageData $state
+
+  try {
+    if (-not $proc.Start()) {
+      if ($LogPath) { Add-Content -LiteralPath $LogPath -Value "failed to start: $FilePath" }
+      return 1
+    }
+  } catch {
+    if ($LogPath) { Add-Content -LiteralPath $LogPath -Value "failed to start: $FilePath :: $($_.Exception.Message)" }
+    Unregister-Event -SourceIdentifier $outSub.Name -ErrorAction SilentlyContinue
+    Unregister-Event -SourceIdentifier $errSub.Name -ErrorAction SilentlyContinue
+    Remove-Job $outSub, $errSub -Force -ErrorAction SilentlyContinue
+    return 1
+  }
+
+  $proc.BeginOutputReadLine()
+  $proc.BeginErrorReadLine()
+  $proc.WaitForExit()
+  $code = $proc.ExitCode
+  Unregister-Event -SourceIdentifier $outSub.Name -ErrorAction SilentlyContinue
+  Unregister-Event -SourceIdentifier $errSub.Name -ErrorAction SilentlyContinue
+  Remove-Job $outSub, $errSub -Force -ErrorAction SilentlyContinue
+  return $code
 }
 
 function Get-SlackcacheUv {
@@ -64,6 +86,11 @@ function Invoke-SilentUv {
     [Parameter(Mandatory = $true)][string[]]$SlackcacheArgs,
     [string]$LogPath = ''
   )
+  $uv = Get-SlackcacheUv
+  if (-not (Test-Path -LiteralPath $uv)) {
+    if ($LogPath) { Add-Content -LiteralPath $LogPath -Value "uv not found: $uv" }
+    return 1
+  }
   $argLine = Get-SilentUvArgumentLine -Repo $Repo -SlackcacheArgs $SlackcacheArgs
-  return Invoke-SilentProcess -FilePath (Get-SlackcacheUv) -Arguments $argLine -WorkingDirectory $Repo -LogPath $LogPath
+  return Invoke-SilentProcess -FilePath $uv -Arguments $argLine -WorkingDirectory $Repo -LogPath $LogPath
 }
