@@ -54,7 +54,7 @@ foreach ($name in $taskNames) {
     $task = Get-ScheduledTask -TaskName $name -ErrorAction Stop
     [void]$registeredTasks.Add($name)
   } catch {
-    if ($_.FullyQualifiedErrorId -like 'NoMatchingMSFT_ScheduledTaskObjectsFound,*') {
+    if ($_.FullyQualifiedErrorId -like 'NoMatchingMSFT_ScheduledTaskObjectsFound*') {
       Write-OpLog "$name not installed: $($_.Exception.Message)"
     } else {
       Write-OpLog "$name task lookup error: $($_.Exception.Message)"

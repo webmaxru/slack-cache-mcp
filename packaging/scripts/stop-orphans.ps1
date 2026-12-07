@@ -100,16 +100,39 @@ function Test-PowerShellCommandModeToken {
   return $false
 }
 
+function Test-PowerShellValueHostOption {
+  # Host switches that consume the next argv token (excluding -File/-Command, handled separately).
+  param([string]$Token)
+  if (-not $Token.StartsWith('-') -or $Token -eq '-' -or $Token -eq '--') { return $false }
+  $t = $Token.TrimStart('-').ToLowerInvariant()
+  foreach ($opt in @(
+      'executionpolicy', 'windowstyle', 'inputformat', 'outputformat',
+      'psconsolefile', 'version', 'workingdirectory', 'configurationname'
+    )) {
+    if ($opt.StartsWith($t) -and $t.Length -ge 1) { return $true }
+  }
+  return $false
+}
+
 function Get-PowerShellFileTarget {
-  # The script PowerShell is executing via -File/-f. Stop at -Command/-EncodedCommand so a later
-  # -File belonging to the inspected command is not treated as the host script target.
+  # The script PowerShell is executing via -File/-f. Stop at -Command/-EncodedCommand, and also at
+  # the first positional token (implicit script/command), so a later -File belonging to that
+  # script is not treated as the host target.
   param([string[]]$Tokens)
-  for ($i = 0; $i -lt $Tokens.Count; $i++) {
+  $i = 0
+  if ($Tokens.Count -gt 0 -and ($Tokens[0] -match '(^|\\)(powershell|pwsh)(\.exe)?$')) { $i = 1 }
+  while ($i -lt $Tokens.Count) {
     $t = $Tokens[$i]
     if (Test-PowerShellCommandModeToken $t) { return $null }
     if (($t -eq '-file' -or $t -eq '-f') -and ($i + 1) -lt $Tokens.Count) {
       return $Tokens[$i + 1]
     }
+    if ($t.StartsWith('-') -and $t.Length -gt 1) {
+      if ((Test-PowerShellValueHostOption $t) -and (($i + 1) -lt $Tokens.Count)) { $i += 2; continue }
+      $i++; continue
+    }
+    # First positional argument ends host-switch parsing.
+    return $null
   }
   return $null
 }
