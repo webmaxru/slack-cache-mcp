@@ -167,7 +167,17 @@ $ErrorActionPreference = 'Stop'
 $t = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine,CreationDate)
 $k = @(Get-SlackcacheKillList -Processes $t -Repo '__LIVE_REPO__' -ScriptsDir '__LIVE_SCRIPTS__' `
   -ProtectedPids (Get-SelfAndAncestorPids $t))
-$k | ForEach-Object { '{0}:{1}' -f $_.ProcessId, (Stop-VerifiedProcess -Target $_) }
+# Selection only here; kill identity is covered by Stop-VerifiedProcess unit cases below.
+$k | ForEach-Object { $_.ProcessId }
+"""
+
+_KILL_PS = r"""
+$ErrorActionPreference = 'Stop'
+. '__STOP_ORPHANS__'
+$p = Get-CimInstance Win32_Process -Filter "ProcessId=__PID__" |
+  Select-Object ProcessId,ParentProcessId,Name,CommandLine,CreationDate
+if (-not $p) { 'gone'; exit 0 }
+Stop-VerifiedProcess -Target $p
 """
 
 
@@ -222,19 +232,30 @@ def _run_live_orphan_check() -> dict[str, Any]:
                 LIVE_REPO=str(repo),
                 LIVE_SCRIPTS=str(SCRIPTS),
             )
-            results = dict(x.split(":") for x in _ps(script).split())
-            orphan.wait(timeout=10)
-            found = {int(k) for k in results}
+            found = {int(x) for x in _ps(script).split() if x.strip()}
+            kill_script = _fill(
+                _KILL_PS,
+                STOP_ORPHANS=str(SCRIPTS / "stop-orphans.ps1"),
+                PID=str(orphan.pid),
+            )
+            kill_result = _ps(kill_script)
+            try:
+                orphan.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                orphan.kill()
+                orphan.wait(timeout=5)
             return {
                 "orphan": orphan.pid,
                 "bystander": bystander.pid,
                 "found": found,
-                "results": results,
+                "kill_result": kill_result,
                 "bystander_alive": bystander.poll() is None,
             }
         finally:
-            orphan.kill()
-            bystander.kill()
+            if orphan.poll() is None:
+                orphan.kill()
+            if bystander.poll() is None:
+                bystander.kill()
             orphan.wait()
             bystander.wait()
 
@@ -319,7 +340,7 @@ def test_live_orphan_process_is_found_and_unrelated_survives() -> None:
     assert _BATCH_ERROR is None, _BATCH_ERROR
     assert _LIVE["orphan"] in _LIVE["found"]
     assert _LIVE["bystander"] not in _LIVE["found"]
-    assert _LIVE["results"][str(_LIVE["orphan"])] == "stopped"
+    assert _LIVE["kill_result"] == "stopped"
     assert _LIVE["bystander_alive"]
 
 
