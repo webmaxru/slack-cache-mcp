@@ -426,6 +426,12 @@ def test_stop_all_sweeps_orphans_after_stopping_tasks() -> None:
     assert "Stop-VerifiedProcess" in text
     assert "Test-TargetSurvived" in text
     assert "taskFailures" in text
+    assert "NoMatchingMSFT_ScheduledTaskObjectsFound" in text
+    assert re.search(
+        r"if \(\$running\.Count -gt 0\) \{\s*Write-OpLog .*?\s*\$taskFailures\+\+",
+        text,
+        re.S,
+    )
     assert "Stop-Process" not in text.replace("handle-verified", "")
 
 

@@ -48,12 +48,18 @@ function Test-TargetSurvived {
 
 Write-OpLog 'BEGIN'
 $taskFailures = 0
+$registeredTasks = New-Object System.Collections.ArrayList
 foreach ($name in $taskNames) {
   try {
     $task = Get-ScheduledTask -TaskName $name -ErrorAction Stop
+    [void]$registeredTasks.Add($name)
   } catch {
-    # Missing task is optional (not installed on this machine).
-    Write-OpLog "$name not installed: $($_.Exception.Message)"
+    if ($_.FullyQualifiedErrorId -like 'NoMatchingMSFT_ScheduledTaskObjectsFound,*') {
+      Write-OpLog "$name not installed: $($_.Exception.Message)"
+    } else {
+      Write-OpLog "$name task lookup error: $($_.Exception.Message)"
+      $taskFailures++
+    }
     continue
   }
   try {
@@ -84,15 +90,28 @@ foreach ($name in $taskNames) {
 
 if (-not $DryRun) {
   $deadline = (Get-Date).AddSeconds($TaskWaitSeconds)
+  $pollFailures = @{}
   do {
-    $running = @($taskNames | Where-Object {
-      $t = Get-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue
-      $t -and $t.State -eq 'Running'
-    })
+    $running = New-Object System.Collections.ArrayList
+    foreach ($registeredName in $registeredTasks) {
+      try {
+        $t = Get-ScheduledTask -TaskName $registeredName -ErrorAction Stop
+        if ($t.State -eq 'Running') { [void]$running.Add($registeredName) }
+      } catch {
+        if (-not $pollFailures.ContainsKey($registeredName)) {
+          Write-OpLog "$registeredName status check error: $($_.Exception.Message)"
+          $pollFailures[$registeredName] = $true
+          $taskFailures++
+        }
+      }
+    }
     if ($running.Count -eq 0) { break }
     Start-Sleep -Milliseconds 500
   } while ((Get-Date) -lt $deadline)
-  if ($running.Count -gt 0) { Write-OpLog ("tasks still Running after wait: " + ($running -join ',')) }
+  if ($running.Count -gt 0) {
+    Write-OpLog ("tasks still Running after wait: " + ($running -join ','))
+    $taskFailures++
+  }
 }
 
 $exitCode = 0
