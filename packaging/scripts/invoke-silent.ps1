@@ -27,18 +27,25 @@ function Invoke-SilentProcess {
 
   $proc = New-Object System.Diagnostics.Process
   $proc.StartInfo = $psi
-  # Stream line-by-line so an indefinite daemon cannot retain unbounded stdout/stderr.
-  $state = [pscustomobject]@{ Path = $LogPath; Lock = (New-Object object) }
-  $streamHandler = {
-    if ($null -eq $EventArgs.Data -or -not $EventArgs.Data) { return }
-    $s = $Event.MessageData
-    if (-not $s.Path) { return }
-    [System.Threading.Monitor]::Enter($s.Lock)
-    try { Add-Content -LiteralPath $s.Path -Value ([string]$EventArgs.Data) }
-    finally { [System.Threading.Monitor]::Exit($s.Lock) }
+  # .NET threadpool DataReceived handlers (not PS event subscriptions): WaitForExit can block the
+  # PowerShell runspace without preventing log writes, so a long-lived daemon cannot accumulate
+  # unbounded in-memory buffers.
+  $script:SilentLogPath = $LogPath
+  $script:SilentLogLock = New-Object object
+  $outHandler = [System.Diagnostics.DataReceivedEventHandler]{
+    param($sender, $e)
+    if ($null -eq $e.Data -or -not $e.Data) { return }
+    $path = $script:SilentLogPath
+    if (-not $path) { return }
+    [System.Threading.Monitor]::Enter($script:SilentLogLock)
+    try {
+      [System.IO.File]::AppendAllText($path, ([string]$e.Data) + [Environment]::NewLine)
+    } finally {
+      [System.Threading.Monitor]::Exit($script:SilentLogLock)
+    }
   }
-  $outSub = Register-ObjectEvent -InputObject $proc -EventName OutputDataReceived -Action $streamHandler -MessageData $state
-  $errSub = Register-ObjectEvent -InputObject $proc -EventName ErrorDataReceived -Action $streamHandler -MessageData $state
+  $proc.add_OutputDataReceived($outHandler)
+  $proc.add_ErrorDataReceived($outHandler)
 
   try {
     if (-not $proc.Start()) {
@@ -47,20 +54,13 @@ function Invoke-SilentProcess {
     }
   } catch {
     if ($LogPath) { Add-Content -LiteralPath $LogPath -Value "failed to start: $FilePath :: $($_.Exception.Message)" }
-    Unregister-Event -SourceIdentifier $outSub.Name -ErrorAction SilentlyContinue
-    Unregister-Event -SourceIdentifier $errSub.Name -ErrorAction SilentlyContinue
-    Remove-Job $outSub, $errSub -Force -ErrorAction SilentlyContinue
     return 1
   }
 
   $proc.BeginOutputReadLine()
   $proc.BeginErrorReadLine()
   $proc.WaitForExit()
-  $code = $proc.ExitCode
-  Unregister-Event -SourceIdentifier $outSub.Name -ErrorAction SilentlyContinue
-  Unregister-Event -SourceIdentifier $errSub.Name -ErrorAction SilentlyContinue
-  Remove-Job $outSub, $errSub -Force -ErrorAction SilentlyContinue
-  return $code
+  return $proc.ExitCode
 }
 
 function Get-SlackcacheUv {

@@ -36,15 +36,18 @@ The sweep (`stop-orphans.ps1`) only targets this product:
 - plus descendants, each edge checked against creation times so a reused parent PID cannot pull
   in unrelated processes (the VBS-spawned hidden PowerShell carries only an encoded command).
 
-It never touches unrelated Python, itself, or its own ancestors. Processes are stopped
-leaf-first. Each kill pins a native process handle, then compares creation times at CIM
-second precision with the snapshot; a PID reused during shutdown is skipped (`changed`)
-instead of killed. After the sweep, both the original targets (by PID + creation time) and a
-fresh kill-list scan are checked; exit code is `2` if anything survives. Outcomes are logged to
-`%LOCALAPPDATA%\slackcache\logs\ops-control.log`.
+It never touches unrelated Python, itself, or its own ancestors. Matching is operand-aware:
+`wscript` script operand (after `//` options), PowerShell `-File` target, and `uv run`'s own
+`--directory` / command (not application args). Processes are stopped leaf-first. Each kill
+pins a native process handle, re-queries `Win32_Process.CreationDate` for that PID, and
+requires an exact tick match with the snapshot; a PID reused during shutdown is skipped
+(`changed`) instead of killed. After the sweep, both the original targets (by PID + creation
+time) and a fresh kill-list scan are checked; exit code is `2` if anything survives. Outcomes
+are logged to `%LOCALAPPDATA%\slackcache\logs\ops-control.log`.
 
-`invoke-silent.ps1` streams stdout/stderr line-by-line into the task log (no unbounded
-`ReadToEnd` buffer for the long-lived daemon) and returns nonzero if `uv`/the child cannot start.
+`invoke-silent.ps1` streams stdout/stderr via .NET `DataReceived` handlers into the task log
+(no unbounded `ReadToEnd` buffer; handlers do not depend on the PowerShell event queue) and
+returns nonzero if `uv`/the child cannot start.
 
 `slackcache mcp` trees belong to the MCP client (Cursor) and are kept by default. They are
 stopped only with `-IncludeMcp`, or when the tree is truly orphaned (its parent process is gone or

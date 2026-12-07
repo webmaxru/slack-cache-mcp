@@ -39,9 +39,9 @@ function Test-TargetSurvived {
   foreach ($p in $After) {
     if ([int]$p.ProcessId -ne [int]$Target.ProcessId) { continue }
     if (-not $Target.CreationDate) { return $true }
-    $snap = ConvertTo-CimSecond $Target.CreationDate
-    $live = ConvertTo-CimSecond $p.CreationDate
-    if ($null -ne $snap -and $null -ne $live -and $snap -eq $live) { return $true }
+    $snap = ConvertTo-ComparableTime $Target.CreationDate
+    $live = ConvertTo-ComparableTime $p.CreationDate
+    if ($null -ne $snap -and $null -ne $live -and $snap.Ticks -eq $live.Ticks) { return $true }
   }
   return $false
 }

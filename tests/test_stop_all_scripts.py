@@ -112,10 +112,28 @@ def _scenarios() -> dict[str, dict[str, Any]]:
         _proc(520, 4, "uv.exe", f"uv.exe run --directory {REPO} python worker.py"),
         _proc(521, 520, "python.exe", "python.exe worker.py"),
         _proc(
+            522,
+            4,
+            "uv.exe",
+            f"uv.exe run python worker.py --directory {REPO} slackcache",
+        ),
+        _proc(
             530,
             4,
             "powershell.exe",
             f'powershell.exe -File "C:\\elsewhere\\sync-pull.ps1" "{SCRIPTS_DIR}"',
+        ),
+        _proc(
+            531,
+            4,
+            "powershell.exe",
+            f'powershell.exe -File "C:\\tools\\check-file.ps1" "{SCRIPTS_DIR}\\sync-pull.ps1"',
+        ),
+        _proc(
+            540,
+            4,
+            "wscript.exe",
+            f'wscript.exe //nologo "C:\\tools\\inspect.vbs" "{SCRIPTS_DIR}\\daemon-silent.vbs"',
         ),
     ]
     stale_child = _daemon_tree() + [
@@ -402,6 +420,8 @@ def test_stop_all_sweeps_orphans_after_stopping_tasks() -> None:
 def test_invoke_silent_streams_and_fails_closed_on_missing_uv() -> None:
     text = (SCRIPTS / "invoke-silent.ps1").read_text(encoding="utf-8")
     assert "BeginOutputReadLine" in text
+    assert "add_OutputDataReceived" in text
+    assert "Register-ObjectEvent" not in text
     assert "ReadToEndAsync" not in text
     assert "uv not found" in text
     assert "failed to start" in text

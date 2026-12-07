@@ -23,7 +23,10 @@ function Resolve-SlackcacheRepo {
 function ConvertTo-NormalizedPath {
   param([string]$Path)
   if ($null -eq $Path) { return '' }
-  return $Path.Trim().Trim('"').Replace('/', '\').TrimEnd('\').ToLowerInvariant()
+  $p = $Path.Trim().Trim('"')
+  # Preserve wscript host switches (//nologo); do not turn them into \\nologo.
+  if ($p.StartsWith('//')) { return $p.ToLowerInvariant() }
+  return $p.Replace('/', '\').TrimEnd('\').ToLowerInvariant()
 }
 
 function Split-WindowsCommandLine {
@@ -38,57 +41,97 @@ function Split-WindowsCommandLine {
 }
 
 function Test-UvRunsSlackcache {
-  # True only for `uv run [flags] --directory <exact repo> [flags] slackcache ...`.
+  # True only when uv's own options include --directory <exact repo> and the executed command is slackcache.
+  # Application arguments after the command are ignored (so `uv run python x.py --directory <repo> slackcache` is not a hit).
   param([string[]]$Tokens, [string]$RepoNorm)
-  $dirIdx = -1
-  $dirValue = ''
+  $runIdx = -1
   for ($i = 0; $i -lt $Tokens.Count; $i++) {
-    if ($Tokens[$i] -eq '--directory' -and ($i + 1) -lt $Tokens.Count) { $dirIdx = $i + 1; $dirValue = $Tokens[$i + 1]; break }
-    if ($Tokens[$i].StartsWith('--directory=')) { $dirIdx = $i; $dirValue = $Tokens[$i].Substring(12); break }
+    if ($Tokens[$i] -eq 'run') { $runIdx = $i; break }
   }
-  if ($dirIdx -lt 0 -or (ConvertTo-NormalizedPath $dirValue) -ne $RepoNorm) { return $false }
-  if (-not ($Tokens -contains 'run')) { return $false }
-  for ($j = $dirIdx + 1; $j -lt $Tokens.Count; $j++) {
-    if ($Tokens[$j].StartsWith('-')) { continue }
-    return ($Tokens[$j] -eq 'slackcache' -or $Tokens[$j] -eq 'slackcache.exe')
+  if ($runIdx -lt 0) { return $false }
+
+  # uv run options that consume a following value (see `uv run --help`).
+  $takesValue = @(
+    '--directory', '--project', '--python', '-p', '--with', '--with-editable', '--with-requirements',
+    '--package', '--index', '--default-index', '--index-url', '--extra-index-url', '--find-links',
+    '--config-file', '--cache-dir', '--color', '--exclude-newer', '--keyring-provider', '--link-mode',
+    '--python-preference', '--python-fetch', '--refresh-package', '--reinstall-package', '--active'
+  )
+
+  $dirValue = $null
+  $cmd = $null
+  $i = $runIdx + 1
+  while ($i -lt $Tokens.Count) {
+    $t = $Tokens[$i]
+    if ($t -eq '--') { if (($i + 1) -lt $Tokens.Count) { $cmd = $Tokens[$i + 1] }; break }
+    if ($t.StartsWith('--directory=')) { $dirValue = $t.Substring(12); $i++; continue }
+    if ($t -eq '--directory' -and ($i + 1) -lt $Tokens.Count) { $dirValue = $Tokens[$i + 1]; $i += 2; continue }
+    if ($t.StartsWith('-') -and $t.Length -gt 1) {
+      $base = ($t.Split('='))[0]
+      if (($takesValue -contains $base) -and ($t -notmatch '=')) { $i += 2 } else { $i++ }
+      continue
+    }
+    $cmd = $t
+    break
   }
-  return $false
+  if ((ConvertTo-NormalizedPath $dirValue) -ne $RepoNorm) { return $false }
+  return ($cmd -eq 'slackcache' -or $cmd -eq 'slackcache.exe')
 }
 
-function ConvertTo-CimSecond {
-  # Win32_Process.CreationDate is second-precision; truncate both sides to that before comparing.
-  # Also accept ISO-8601 and Microsoft JSON `/Date(ms)/` strings (ConvertTo-Json round-trips).
+function Get-WscriptScriptOperand {
+  # After wscript host options (//...), the next token is the script being executed.
+  param([string[]]$Tokens)
+  for ($i = 1; $i -lt $Tokens.Count; $i++) {
+    if ($Tokens[$i].StartsWith('//')) { continue }
+    return $Tokens[$i]
+  }
+  return $null
+}
+
+function Get-PowerShellFileTarget {
+  # The script PowerShell is executing via -File/-f (not an arbitrary later argument).
+  param([string[]]$Tokens)
+  for ($i = 0; $i -lt $Tokens.Count; $i++) {
+    $t = $Tokens[$i]
+    if (($t -eq '-file' -or $t -eq '-f') -and ($i + 1) -lt $Tokens.Count) {
+      return $Tokens[$i + 1]
+    }
+  }
+  return $null
+}
+
+function ConvertTo-ComparableTime {
+  # Preserve full DateTime precision (including fractional seconds from CIM).
+  # Accept DateTime, ISO-8601, and Microsoft JSON `/Date(ms)/` strings.
   param($Value)
   if ($null -eq $Value -or $Value -eq '') { return $null }
-  $dt = $null
-  if ($Value -is [datetime]) {
-    $dt = [datetime]$Value
-  } elseif ($Value -is [string]) {
+  if ($Value -is [datetime]) { return [datetime]$Value }
+  if ($Value -is [string]) {
     $s = [string]$Value
     if ($s -match '^/Date\((-?\d+)([+-]\d{4})?\)/$') {
       $epoch = [datetime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
-      $dt = $epoch.AddMilliseconds([int64]$Matches[1]).ToLocalTime()
-    } else {
-      $dt = [datetime]::Parse($s, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+      return $epoch.AddMilliseconds([int64]$Matches[1]).ToLocalTime()
     }
-  } else {
-    $dt = [datetime]$Value
+    return [datetime]::Parse($s, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
   }
-  return (Get-Date -Year $dt.Year -Month $dt.Month -Day $dt.Day -Hour $dt.Hour -Minute $dt.Minute -Second $dt.Second -Millisecond 0)
+  return [datetime]$Value
 }
 
 function Stop-VerifiedProcess {
-  # Kill the exact process instance seen in the snapshot. On Windows PowerShell 5.1, pin the
-  # native handle before reading StartTime so a PID cannot be reused before Kill().
+  # Kill the exact process instance seen in the snapshot. Pin the native handle, then re-query
+  # Win32_Process.CreationDate for the same PID and require an exact match with the snapshot
+  # (same CIM property / precision - not Process.StartTime).
   param($Target)
   $proc = $null
   try { $proc = [System.Diagnostics.Process]::GetProcessById([int]$Target.ProcessId) } catch { return 'gone' }
   try {
     $null = $proc.Handle
     if (-not $Target.CreationDate) { return 'changed' }
-    $snap = ConvertTo-CimSecond $Target.CreationDate
-    $live = ConvertTo-CimSecond $proc.StartTime
-    if ($null -eq $snap -or $null -eq $live -or $snap -ne $live) { return 'changed' }
+    $fresh = Get-CimInstance Win32_Process -Filter ("ProcessId={0}" -f [int]$Target.ProcessId) -ErrorAction SilentlyContinue
+    if ($null -eq $fresh) { return 'gone' }
+    $snap = ConvertTo-ComparableTime $Target.CreationDate
+    $live = ConvertTo-ComparableTime $fresh.CreationDate
+    if ($null -eq $snap -or $null -eq $live -or $snap.Ticks -ne $live.Ticks) { return 'changed' }
     $proc.Kill()
     return 'stopped'
   } catch {
@@ -161,11 +204,13 @@ function Get-SlackcacheKillList {
       $hit = $true
     }
     if (-not $hit -and $name -eq 'wscript.exe') {
-      foreach ($v in $vbsPaths) { if ($tokens -contains $v) { $hit = $true; break } }
+      $operand = Get-WscriptScriptOperand $tokens
+      if ($operand -and ($vbsPaths -contains $operand)) { $hit = $true }
     }
     if (-not $hit -and $name -eq 'uv.exe' -and (Test-UvRunsSlackcache $tokens $repoNorm)) { $hit = $true }
     if (-not $hit -and $knownScripts.Count -gt 0 -and ($name -eq 'powershell.exe' -or $name -eq 'pwsh.exe')) {
-      foreach ($s in $knownScripts) { if ($tokens -contains $s) { $hit = $true; break } }
+      $fileTarget = Get-PowerShellFileTarget $tokens
+      if ($fileTarget -and ($knownScripts -contains $fileTarget)) { $hit = $true }
     }
     if ($hit) { $matched[[int]$p.ProcessId] = $true }
   }
