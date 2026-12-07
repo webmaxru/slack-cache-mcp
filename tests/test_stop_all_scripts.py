@@ -177,7 +177,13 @@ $ErrorActionPreference = 'Stop'
 $t = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine,CreationDate)
 $k = @(Get-SlackcacheKillList -Processes $t -Repo '__LIVE_REPO__' -ScriptsDir '__LIVE_SCRIPTS__' `
   -ProtectedPids (Get-SelfAndAncestorPids $t))
-ConvertTo-Json -Compress -InputObject @($k | Select-Object ProcessId,CreationDate)
+$payload = @($k | ForEach-Object {
+  [pscustomobject]@{
+    ProcessId = [int]$_.ProcessId
+    CreationDate = if ($_.CreationDate) { ([datetime]$_.CreationDate).ToString('o') } else { $null }
+  }
+})
+ConvertTo-Json -Compress -InputObject $payload
 """
 
 _KILL_PS = r"""

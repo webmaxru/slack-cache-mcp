@@ -57,9 +57,23 @@ function Test-UvRunsSlackcache {
 
 function ConvertTo-CimSecond {
   # Win32_Process.CreationDate is second-precision; truncate both sides to that before comparing.
+  # Also accept ISO-8601 and Microsoft JSON `/Date(ms)/` strings (ConvertTo-Json round-trips).
   param($Value)
   if ($null -eq $Value -or $Value -eq '') { return $null }
-  $dt = [datetime]$Value
+  $dt = $null
+  if ($Value -is [datetime]) {
+    $dt = [datetime]$Value
+  } elseif ($Value -is [string]) {
+    $s = [string]$Value
+    if ($s -match '^/Date\((-?\d+)([+-]\d{4})?\)/$') {
+      $epoch = [datetime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+      $dt = $epoch.AddMilliseconds([int64]$Matches[1]).ToLocalTime()
+    } else {
+      $dt = [datetime]::Parse($s, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+    }
+  } else {
+    $dt = [datetime]$Value
+  }
   return (Get-Date -Year $dt.Year -Month $dt.Month -Day $dt.Day -Hour $dt.Hour -Minute $dt.Minute -Second $dt.Second -Millisecond 0)
 }
 
