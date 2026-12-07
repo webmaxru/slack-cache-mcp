@@ -55,7 +55,7 @@ function Test-UvRunsSlackcache {
     '--directory', '--project', '--python', '-p', '--with', '--with-editable', '--with-requirements',
     '--package', '--index', '--default-index', '--index-url', '--extra-index-url', '--find-links',
     '--config-file', '--cache-dir', '--color', '--exclude-newer', '--keyring-provider', '--link-mode',
-    '--python-preference', '--python-fetch', '--refresh-package', '--reinstall-package', '--active'
+    '--python-preference', '--python-fetch', '--refresh-package', '--reinstall-package'
   )
 
   $dirValue = $null
@@ -88,11 +88,23 @@ function Get-WscriptScriptOperand {
   return $null
 }
 
+function Test-PowerShellCommandModeToken {
+  # True for -Command/-EncodedCommand and their unambiguous abbreviations.
+  param([string]$Token)
+  if (-not $Token.StartsWith('-') -or $Token -eq '-' -or $Token -eq '--') { return $false }
+  $t = $Token.TrimStart('-').ToLowerInvariant()
+  if ($t.StartsWith('encodedcommand') -or $t -eq 'ec' -or $t -eq 'e') { return $true }
+  if ($t.StartsWith('command') -or $t -eq 'c') { return $true }
+  return $false
+}
+
 function Get-PowerShellFileTarget {
-  # The script PowerShell is executing via -File/-f (not an arbitrary later argument).
+  # The script PowerShell is executing via -File/-f. Stop at -Command/-EncodedCommand so a later
+  # -File belonging to the inspected command is not treated as the host script target.
   param([string[]]$Tokens)
   for ($i = 0; $i -lt $Tokens.Count; $i++) {
     $t = $Tokens[$i]
+    if (Test-PowerShellCommandModeToken $t) { return $null }
     if (($t -eq '-file' -or $t -eq '-f') -and ($i + 1) -lt $Tokens.Count) {
       return $Tokens[$i + 1]
     }

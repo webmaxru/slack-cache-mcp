@@ -1,5 +1,26 @@
 # Shared helper: run a console exe with CREATE_NO_WINDOW (no terminal flash).
 # Dot-source from other slackcache scheduled scripts.
+
+if (-not ('SlackcacheSilentLog' -as [type])) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+public sealed class SlackcacheSilentLog {
+  private readonly string _path;
+  private readonly object _gate = new object();
+  public SlackcacheSilentLog(string path) { _path = path ?? ""; }
+  public void OnData(object sender, DataReceivedEventArgs e) {
+    if (e == null || e.Data == null || _path.Length == 0) return;
+    lock (_gate) {
+      File.AppendAllText(_path, e.Data + Environment.NewLine);
+    }
+  }
+}
+'@
+}
+
 function Invoke-SilentProcess {
   param(
     [Parameter(Mandatory = $true)][string]$FilePath,
@@ -27,25 +48,16 @@ function Invoke-SilentProcess {
 
   $proc = New-Object System.Diagnostics.Process
   $proc.StartInfo = $psi
-  # .NET threadpool DataReceived handlers (not PS event subscriptions): WaitForExit can block the
-  # PowerShell runspace without preventing log writes, so a long-lived daemon cannot accumulate
-  # unbounded in-memory buffers.
-  $script:SilentLogPath = $LogPath
-  $script:SilentLogLock = New-Object object
-  $outHandler = [System.Diagnostics.DataReceivedEventHandler]{
-    param($sender, $e)
-    if ($null -eq $e.Data -or -not $e.Data) { return }
-    $path = $script:SilentLogPath
-    if (-not $path) { return }
-    [System.Threading.Monitor]::Enter($script:SilentLogLock)
-    try {
-      [System.IO.File]::AppendAllText($path, ([string]$e.Data) + [Environment]::NewLine)
-    } finally {
-      [System.Threading.Monitor]::Exit($script:SilentLogLock)
-    }
-  }
-  $proc.add_OutputDataReceived($outHandler)
-  $proc.add_ErrorDataReceived($outHandler)
+  # Compiled .NET callback (has no PowerShell runspace dependency) so WaitForExit can block
+  # the host while a long-lived daemon still streams to the log without unbounded buffers.
+  $logger = New-Object SlackcacheSilentLog ($LogPath)
+  $handler = [System.Delegate]::CreateDelegate(
+    [System.Diagnostics.DataReceivedEventHandler],
+    $logger,
+    [SlackcacheSilentLog].GetMethod('OnData')
+  )
+  $proc.add_OutputDataReceived($handler)
+  $proc.add_ErrorDataReceived($handler)
 
   try {
     if (-not $proc.Start()) {

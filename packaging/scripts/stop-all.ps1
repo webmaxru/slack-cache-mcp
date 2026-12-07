@@ -47,9 +47,16 @@ function Test-TargetSurvived {
 }
 
 Write-OpLog 'BEGIN'
+$taskFailures = 0
 foreach ($name in $taskNames) {
   try {
     $task = Get-ScheduledTask -TaskName $name -ErrorAction Stop
+  } catch {
+    # Missing task is optional (not installed on this machine).
+    Write-OpLog "$name not installed: $($_.Exception.Message)"
+    continue
+  }
+  try {
     if (-not $DryRun) {
       # Disable first so the 5-minute daemon repetition cannot respawn during the sweep.
       if ($task.Settings.Enabled) {
@@ -70,7 +77,8 @@ foreach ($name in $taskNames) {
       Write-OpLog "$name already $($task.State)"
     }
   } catch {
-    Write-OpLog "$name error: $($_.Exception.Message)"
+    Write-OpLog "$name disable/stop error: $($_.Exception.Message)"
+    $taskFailures++
   }
 }
 
@@ -88,6 +96,10 @@ if (-not $DryRun) {
 }
 
 $exitCode = 0
+if ($taskFailures -gt 0) {
+  Write-OpLog "task disable/stop failures: $taskFailures"
+  $exitCode = 3
+}
 try {
   $repoPath = Resolve-SlackcacheRepo -Repo $Repo
   $scriptsDirs = @($PSScriptRoot, (Join-Path $env:LOCALAPPDATA 'slackcache\scripts'))

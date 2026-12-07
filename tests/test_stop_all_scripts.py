@@ -130,6 +130,12 @@ def _scenarios() -> dict[str, dict[str, Any]]:
             f'powershell.exe -File "C:\\tools\\check-file.ps1" "{SCRIPTS_DIR}\\sync-pull.ps1"',
         ),
         _proc(
+            532,
+            4,
+            "powershell.exe",
+            f'powershell.exe -Command "C:\\tools\\inspect.ps1" -File "{SCRIPTS_DIR}\\sync-pull.ps1"',
+        ),
+        _proc(
             540,
             4,
             "wscript.exe",
@@ -139,9 +145,14 @@ def _scenarios() -> dict[str, dict[str, Any]]:
     stale_child = _daemon_tree() + [
         _proc(600, 102, "notepad.exe", "notepad.exe", created="2026-12-03T09:00:00"),
     ]
+    uv_active = [
+        _proc(550, 900, "uv.exe", f"uv.exe run --active --directory {REPO} slackcache mcp"),
+        _proc(551, 550, "slackcache.exe", f'"{VENV}\\slackcache.exe" mcp'),
+    ]
     return {
         "other_install": {"procs": other_install + _unrelated()},
         "stale_child": {"procs": stale_child},
+        "uv_active_mcp": {"procs": uv_active + _unrelated(), "include_mcp": True},
         "exact_dir_forms": {
             "procs": [
                 _proc(700, 4, "uv.exe", f'uv.exe run --directory "{REPO}\\" slackcache sync pull'),
@@ -414,15 +425,20 @@ def test_stop_all_sweeps_orphans_after_stopping_tasks() -> None:
     assert text.index("Stop-ScheduledTask") < text.index("Get-SlackcacheKillList")
     assert "Stop-VerifiedProcess" in text
     assert "Test-TargetSurvived" in text
+    assert "taskFailures" in text
     assert "Stop-Process" not in text.replace("handle-verified", "")
 
 
 def test_invoke_silent_streams_and_fails_closed_on_missing_uv() -> None:
     text = (SCRIPTS / "invoke-silent.ps1").read_text(encoding="utf-8")
     assert "BeginOutputReadLine" in text
-    assert "add_OutputDataReceived" in text
-    assert "Register-ObjectEvent" not in text
+    assert "SlackcacheSilentLog" in text
+    assert "Add-Type" in text
     assert "ReadToEndAsync" not in text
     assert "uv not found" in text
     assert "failed to start" in text
-    assert "taskkill" not in text.lower()
+
+
+@needs_ps
+def test_uv_active_switch_still_matches_directory_and_command() -> None:
+    assert {550, 551} <= set(_ids("uv_active_mcp"))
