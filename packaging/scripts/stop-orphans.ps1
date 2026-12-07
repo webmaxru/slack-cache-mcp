@@ -89,12 +89,14 @@ function Get-WscriptScriptOperand {
 }
 
 function Test-PowerShellCommandModeToken {
-  # True for -Command/-EncodedCommand and their unambiguous abbreviations.
+  # True for -Command/-EncodedCommand when the token is a valid prefix of that switch
+  # (PowerShell accepts -c/-com/-command and -e/-enc/-encodedcommand). Reject tokens that are
+  # longer than the full switch name so -config / -executionpolicy are not treated as command mode.
   param([string]$Token)
   if (-not $Token.StartsWith('-') -or $Token -eq '-' -or $Token -eq '--') { return $false }
   $t = $Token.TrimStart('-').ToLowerInvariant()
-  if ($t.StartsWith('encodedcommand') -or $t -eq 'ec' -or $t -eq 'e') { return $true }
-  if ($t.StartsWith('command') -or $t -eq 'c') { return $true }
+  if ('encodedcommand'.StartsWith($t) -and $t.Length -ge 1) { return $true }
+  if ('command'.StartsWith($t) -and $t.Length -ge 1) { return $true }
   return $false
 }
 

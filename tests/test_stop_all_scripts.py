@@ -136,6 +136,19 @@ def _scenarios() -> dict[str, dict[str, Any]]:
             f'powershell.exe -Command "C:\\tools\\inspect.ps1" -File "{SCRIPTS_DIR}\\sync-pull.ps1"',
         ),
         _proc(
+            533,
+            4,
+            "powershell.exe",
+            f'powershell.exe -Com "C:\\tools\\inspect.ps1" -File "{SCRIPTS_DIR}\\sync-pull.ps1"',
+        ),
+        _proc(
+            534,
+            4,
+            "powershell.exe",
+            f'powershell.exe -Enc QQBhAA== -File "{SCRIPTS_DIR}\\sync-pull.ps1"',
+        ),
+
+        _proc(
             540,
             4,
             "wscript.exe",
