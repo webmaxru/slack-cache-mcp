@@ -71,11 +71,10 @@ function Stop-VerifiedProcess {
   try { $proc = [System.Diagnostics.Process]::GetProcessById([int]$Target.ProcessId) } catch { return 'gone' }
   try {
     $null = $proc.Handle
-    if ($Target.CreationDate) {
-      $snap = ConvertTo-CimSecond $Target.CreationDate
-      $live = ConvertTo-CimSecond $proc.StartTime
-      if ($null -eq $snap -or $null -eq $live -or $snap -ne $live) { return 'changed' }
-    }
+    if (-not $Target.CreationDate) { return 'changed' }
+    $snap = ConvertTo-CimSecond $Target.CreationDate
+    $live = ConvertTo-CimSecond $proc.StartTime
+    if ($null -eq $snap -or $null -eq $live -or $snap -ne $live) { return 'changed' }
     $proc.Kill()
     return 'stopped'
   } catch {
@@ -101,11 +100,11 @@ function Get-SlackcacheKillList {
   <#
     Returns process records (leaf-first) that belong to this product only.
 
-    A process belongs to the product when its command line references this checkout's
-    .venv\Scripts\slackcache*, a uv.exe launch of slackcache with --directory <repo>, the
-    daemon-silent.vbs wscript launcher, or one of the known scheduled .ps1 scripts in
-    ScriptsDir. Everything below such a process (e.g. the hidden powershell the VBS starts,
-    which carries only an encoded command) is included.
+    A process belongs to the product when it launches this checkout's .venv\Scripts\slackcache
+    executable directly or through Python, a uv.exe launch of slackcache with --directory <repo>,
+    the daemon-silent.vbs wscript launcher, or one of the known scheduled .ps1 scripts in
+    ScriptsDir. Everything below such a process (e.g. the hidden powershell the VBS starts, which
+    carries only an encoded command) is included.
 
     `slackcache mcp` trees are owned by the MCP client (Cursor). They are kept unless
     IncludeMcp is set or the tree is truly orphaned (its parent process is gone).
@@ -140,8 +139,12 @@ function Get-SlackcacheKillList {
     $name = if ($p.Name) { ([string]$p.Name).ToLowerInvariant() } else { '' }
     $tokens = @(Split-WindowsCommandLine ([string]$p.CommandLine) | ForEach-Object { ConvertTo-NormalizedPath $_ })
     $hit = $false
-    foreach ($t in $tokens) {
-      if ($t -eq $venvScripts -or $t -eq "$venvScripts.exe") { $hit = $true; break }
+    $slackcacheExe = "$venvScripts.exe"
+    if ($name -eq 'slackcache.exe' -and $tokens.Count -gt 0 -and $tokens[0] -eq $slackcacheExe) {
+      $hit = $true
+    } elseif (($name -eq 'python.exe' -or $name -eq 'pythonw.exe') -and
+        $tokens.Count -gt 1 -and $tokens[1] -eq $slackcacheExe) {
+      $hit = $true
     }
     if (-not $hit -and $name -eq 'wscript.exe') {
       foreach ($v in $vbsPaths) { if ($tokens -contains $v) { $hit = $true; break } }

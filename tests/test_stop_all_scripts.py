@@ -71,6 +71,12 @@ def _unrelated() -> list[dict]:
         ),
         _proc(302, 900, "uv.exe", f"uv.exe run --directory {OTHER_REPO} slackcache daemon"),
         _proc(303, 900, "python.exe", f"python.exe {REPO}\\scripts\\unrelated.py"),
+        _proc(
+            304,
+            900,
+            "python.exe",
+            f'python.exe -c "import time" "{VENV}\\slackcache.exe" daemon',
+        ),
     ]
 
 
@@ -157,6 +163,10 @@ $out['identity_wrong'] = Stop-VerifiedProcess -Target ([pscustomobject]@{
   ProcessId = $PID; CreationDate = $self.StartTime.AddMinutes(-30) })
 $out['identity_gone'] = Stop-VerifiedProcess -Target ([pscustomobject]@{
   ProcessId = 2147483000; CreationDate = $self.StartTime })
+$out['identity_reused'] = Stop-VerifiedProcess -Target ([pscustomobject]@{
+  ProcessId = $PID; CreationDate = $self.StartTime.AddMilliseconds(-1500) })
+$out['identity_missing_time'] = Stop-VerifiedProcess -Target ([pscustomobject]@{
+  ProcessId = $PID })
 $out['uv_line'] = Get-SilentUvArgumentLine -Repo 'C:\a b\repo' -SlackcacheArgs @('slackcache','sync','pull')
 ConvertTo-Json -Compress -Depth 5 $out
 """
@@ -167,17 +177,14 @@ $ErrorActionPreference = 'Stop'
 $t = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine,CreationDate)
 $k = @(Get-SlackcacheKillList -Processes $t -Repo '__LIVE_REPO__' -ScriptsDir '__LIVE_SCRIPTS__' `
   -ProtectedPids (Get-SelfAndAncestorPids $t))
-# Selection only here; kill identity is covered by Stop-VerifiedProcess unit cases below.
-$k | ForEach-Object { $_.ProcessId }
+ConvertTo-Json -Compress -InputObject @($k | Select-Object ProcessId,CreationDate)
 """
 
 _KILL_PS = r"""
 $ErrorActionPreference = 'Stop'
 . '__STOP_ORPHANS__'
-$p = Get-CimInstance Win32_Process -Filter "ProcessId=__PID__" |
-  Select-Object ProcessId,ParentProcessId,Name,CommandLine,CreationDate
-if (-not $p) { 'gone'; exit 0 }
-Stop-VerifiedProcess -Target $p
+$target = [Console]::In.ReadToEnd() | ConvertFrom-Json
+Stop-VerifiedProcess -Target $target
 """
 
 
@@ -221,8 +228,9 @@ def _run_live_orphan_check() -> dict[str, Any]:
         (repo / ".venv" / "Scripts").mkdir(parents=True)
         (repo / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
         marker = repo / ".venv" / "Scripts" / "slackcache.exe"
+        marker.write_text("import time; time.sleep(120)\n", encoding="utf-8")
+        orphan = subprocess.Popen([sys.executable, str(marker), "daemon"])
         sleeper = "import time; time.sleep(120)"
-        orphan = subprocess.Popen([sys.executable, "-c", sleeper, str(marker), "daemon"])
         bystander = subprocess.Popen([sys.executable, "-c", sleeper, "unrelated-bystander"])
         try:
             time.sleep(1.0)
@@ -232,13 +240,19 @@ def _run_live_orphan_check() -> dict[str, Any]:
                 LIVE_REPO=str(repo),
                 LIVE_SCRIPTS=str(SCRIPTS),
             )
-            found = {int(x) for x in _ps(script).split() if x.strip()}
-            kill_script = _fill(
-                _KILL_PS,
-                STOP_ORPHANS=str(SCRIPTS / "stop-orphans.ps1"),
-                PID=str(orphan.pid),
-            )
-            kill_result = _ps(kill_script)
+            snapshots_raw = json.loads(_ps(script))
+            snapshots = snapshots_raw if isinstance(snapshots_raw, list) else [snapshots_raw]
+            snapshots = [item for item in snapshots if item]
+            found = {int(item["ProcessId"]) for item in snapshots}
+            target = next((item for item in snapshots if int(item["ProcessId"]) == orphan.pid), None)
+            if target is None:
+                kill_result = "not-selected"
+            else:
+                kill_script = _fill(
+                    _KILL_PS,
+                    STOP_ORPHANS=str(SCRIPTS / "stop-orphans.ps1"),
+                )
+                kill_result = _ps(kill_script, json.dumps(target))
             try:
                 orphan.wait(timeout=10)
             except subprocess.TimeoutExpired:
@@ -307,6 +321,8 @@ def test_identity_check_refuses_changed_or_missing_process() -> None:
     assert _BATCH_ERROR is None, _BATCH_ERROR
     assert _BATCH["identity_wrong"] == "changed"
     assert _BATCH["identity_gone"] == "gone"
+    assert _BATCH["identity_reused"] == "changed"
+    assert _BATCH["identity_missing_time"] == "changed"
 
 
 @needs_ps
