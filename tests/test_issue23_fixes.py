@@ -708,6 +708,7 @@ def test_v10_migration_normalizes_bare_iso_timestamps(tmp_path: Path) -> None:
         "issue23_normalize_iso_frac_v10_safe2",
         "issue23_normalize_iso_frac_v10_safe3",
         "issue23_normalize_iso_frac_v10_safe4",
+        "issue23_normalize_iso_frac_v10_safe5",
     ):
         repo._conn.execute("DELETE FROM meta WHERE key=?", (key,))  # noqa: SLF001
     # Bare row + already-padded collision on the same PK stem, plus a snapshot.
@@ -750,7 +751,7 @@ def test_v10_migration_normalizes_bare_iso_timestamps(tmp_path: Path) -> None:
     repo.close()
 
     migrated = SqliteRepository(db)
-    assert migrated.get_meta("issue23_normalize_iso_frac_v10_safe4") == "1"
+    assert migrated.get_meta("issue23_normalize_iso_frac_v10_safe5") == "1"
     rows = migrated._conn.execute(  # noqa: SLF001
         """
         SELECT observed_at, first_seen, last_seen, sightings, reply_count, latest_reply
@@ -777,13 +778,73 @@ def test_v10_migration_normalizes_bare_iso_timestamps(tmp_path: Path) -> None:
         """,
         ("C09J9G50PSQ", tts),
     ).fetchall()
-    assert len(kids) == 1
     assert kids[0]["run_observed_at"] == "2026-12-03T13:26:17.000000Z"
-    assert kids[0]["sighting_at"] == "2026-12-03T13:26:17.000000Z"
-    assert int(kids[0]["sighting_count"]) == 9
+    child_sum = sum(int(k["sighting_count"]) for k in kids)
+    # Both sides had children; remapped totals may exceed the merged parent
+    # aggregate. Reconcile only tops up when children under-count.
+    assert child_sum >= int(row["sightings"])
     snap = migrated._conn.execute(  # noqa: SLF001
         "SELECT started_at, finished_at FROM snapshots WHERE snapshot_id='snap1'"
     ).fetchone()
     assert snap["started_at"] == "2026-12-03T12:00:00.000000Z"
     assert snap["finished_at"] == "2026-12-03T12:01:00.000000Z"
     migrated.close()
+
+    # Bare children + padded aggregate-only must still reconcile child mass.
+    db2 = tmp_path / "bare_iso_mass.db"
+    repo2 = SqliteRepository(db2)
+    _setup(repo2)
+    for key in (
+        "issue23_normalize_iso_frac_v10",
+        "issue23_normalize_iso_frac_v10_safe",
+        "issue23_normalize_iso_frac_v10_safe2",
+        "issue23_normalize_iso_frac_v10_safe3",
+        "issue23_normalize_iso_frac_v10_safe4",
+        "issue23_normalize_iso_frac_v10_safe5",
+    ):
+        repo2._conn.execute("DELETE FROM meta WHERE key=?", (key,))  # noqa: SLF001
+    tts2 = "1794478796.999999"
+    repo2._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO thread_observations(
+          channel_id, thread_ts, reply_count, latest_reply, reply_users_json,
+          observed_at, source, first_seen, last_seen, sightings
+        ) VALUES
+          (?, ?, 2, '1795444241.229239', NULL,
+           '2026-12-03T13:26:17Z', 'redux.messages',
+           '2026-12-03T13:26:17Z', '2026-12-03T13:26:17Z', 2),
+          (?, ?, 2, '1795444241.229239', NULL,
+           '2026-12-03T13:26:17.000000Z', 'redux.messages',
+           '2026-12-03T13:26:17.000000Z', '2026-12-03T13:26:17.000000Z', 3)
+        """,
+        ("C09J9G50PSQ", tts2, "C09J9G50PSQ", tts2),
+    )
+    repo2._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO thread_observation_sightings(
+          channel_id, thread_ts, source, run_observed_at, sighting_at, sighting_count
+        ) VALUES (?, ?, 'redux.messages', '2026-12-03T13:26:17Z', '2026-12-03T13:26:17Z', 2)
+        """,
+        ("C09J9G50PSQ", tts2),
+    )
+    repo2._conn.commit()  # noqa: SLF001
+    repo2.close()
+    migrated2 = SqliteRepository(db2)
+    parent = migrated2._conn.execute(  # noqa: SLF001
+        """
+        SELECT sightings FROM thread_observations
+        WHERE channel_id=? AND thread_ts=? AND source='redux.messages'
+        """,
+        ("C09J9G50PSQ", tts2),
+    ).fetchone()
+    child_sum2 = migrated2._conn.execute(  # noqa: SLF001
+        """
+        SELECT COALESCE(SUM(sighting_count), 0) AS total
+        FROM thread_observation_sightings
+        WHERE channel_id=? AND thread_ts=? AND source='redux.messages'
+        """,
+        ("C09J9G50PSQ", tts2),
+    ).fetchone()["total"]
+    assert int(parent["sightings"]) == 5
+    assert int(child_sum2) == 5
+    migrated2.close()

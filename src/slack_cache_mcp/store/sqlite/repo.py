@@ -1192,7 +1192,7 @@ class SqliteRepository:
         ``first_seen > last_seen`` inversions left by mixed-format coalescing.
         Idempotent via meta flag ``issue23_normalize_iso_frac_v10_safe3``.
         """
-        if self.get_meta("issue23_normalize_iso_frac_v10_safe4") == "1":
+        if self.get_meta("issue23_normalize_iso_frac_v10_safe5") == "1":
             return 0
 
         total = 0
@@ -1247,6 +1247,7 @@ class SqliteRepository:
             ).rowcount
 
         for k, v in (
+            ("issue23_normalize_iso_frac_v10_safe5", "1"),
             ("issue23_normalize_iso_frac_v10_safe4", "1"),
             ("issue23_normalize_iso_frac_v10_safe3", "1"),
             ("issue23_normalize_iso_frac_v10_safe2", "1"),
@@ -1394,8 +1395,9 @@ class SqliteRepository:
                     """,
                     (row["channel_id"], row["thread_ts"], row["source"], bare_oa),
                 )
-                # If the padded run also has no children after remap, seed the
-                # full merged aggregate so coalescing does not lose sighting mass.
+                # Reconcile child ledger to the merged parent aggregate. Remapped
+                # bare children alone can under-count when the padded parent had
+                # aggregate sightings but no child rows (or vice versa).
                 pad_kids = self._conn.execute(
                     """
                     SELECT COALESCE(SUM(sighting_count), 0) AS total
@@ -1405,7 +1407,8 @@ class SqliteRepository:
                     (row["channel_id"], row["thread_ts"], row["source"], padded_oa),
                 ).fetchone()
                 child_total = int(pad_kids["total"] or 0) if pad_kids else 0
-                if child_total == 0 and sg > 0:
+                missing = sg - child_total
+                if missing > 0:
                     self._conn.execute(
                         """
                         INSERT INTO thread_observation_sightings(
@@ -1422,28 +1425,7 @@ class SqliteRepository:
                             row["source"],
                             padded_oa,
                             fs,
-                            sg,
-                        ),
-                    )
-                elif remapped_kids == 0 and bare_sg > 0:
-                    # Padded already had children; add bare aggregate as a child.
-                    self._conn.execute(
-                        """
-                        INSERT INTO thread_observation_sightings(
-                          channel_id, thread_ts, source, run_observed_at,
-                          sighting_at, sighting_count
-                        ) VALUES (?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(channel_id, thread_ts, source, run_observed_at, sighting_at)
-                        DO UPDATE SET
-                          sighting_count = sighting_count + excluded.sighting_count
-                        """,
-                        (
-                            row["channel_id"],
-                            row["thread_ts"],
-                            row["source"],
-                            padded_oa,
-                            fs,
-                            bare_sg,
+                            missing,
                         ),
                     )
             self._conn.execute(
