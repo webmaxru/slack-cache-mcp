@@ -78,8 +78,13 @@ _READ_CHANNEL_MAX_LIMIT = 200
 _EPOCH_SEEN_AT = "1970-01-01T00:00:00Z"
 
 
+def _format_iso_z(dt: datetime) -> str:
+    """UTC ISO-8601 with always-padded 6-digit fractional seconds."""
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
+
+
 def _utc_now() -> str:
-    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return _format_iso_z(datetime.now(UTC).replace(microsecond=0))
 
 
 def _hlc_wall_to_iso(hlc: str) -> str | None:
@@ -92,11 +97,8 @@ def _hlc_wall_to_iso(hlc: str) -> str | None:
         return None
     if wall_ms <= 0:
         return None
-    return (
-        datetime.fromtimestamp(wall_ms / 1000.0, tz=UTC)
-        .replace(microsecond=0)
-        .isoformat()
-        .replace("+00:00", "Z")
+    return _format_iso_z(
+        datetime.fromtimestamp(wall_ms / 1000.0, tz=UTC).replace(microsecond=0)
     )
 
 

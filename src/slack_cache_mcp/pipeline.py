@@ -45,8 +45,17 @@ from slack_cache_mcp.store.sqlite.repo import SqliteRepository
 from slack_cache_mcp.vault.store import VaultStore
 
 
+def _format_iso_z(dt: datetime) -> str:
+    """UTC ISO-8601 with always-padded 6-digit fractional seconds.
+
+    Bare ``…:17Z`` sorts *after* ``…:17.000001Z`` lexicographically, so every
+    persisted observation timestamp must use the same fractional form.
+    """
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
+
+
 def _utc_now() -> str:
-    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return _format_iso_z(datetime.now(UTC).replace(microsecond=0))
 
 
 def _ordered_seen_at(base_seen_at: str, order_key: int) -> str:
@@ -57,8 +66,8 @@ def _ordered_seen_at(base_seen_at: str, order_key: int) -> str:
     must be a dense rank (0, 1, 2, …) assigned after sorting by raw IDB seq —
     not the raw LevelDB sequence itself.
 
-    Always emits a 6-digit fractional second (``%f``) so lexical order matches
-    numeric order (bare ``…:18Z`` would otherwise sort after ``…:18.000001Z``).
+    Always emits a 6-digit fractional second so lexical order matches numeric
+    order and stays compatible with ``_utc_now()`` (same format family).
     """
     from datetime import timedelta
 
@@ -68,8 +77,19 @@ def _ordered_seen_at(base_seen_at: str, order_key: int) -> str:
     except ValueError:
         return base_seen_at
     ordered = dt.replace(microsecond=0) + timedelta(microseconds=rank)
-    # ``%f`` is always zero-padded to 6 digits — required for lexical order.
-    return ordered.strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
+    return _format_iso_z(ordered)
+
+
+def _hist_dense_rank_plan(
+    items: list[tuple[int, str]],
+) -> list[tuple[int, str, int]]:
+    """Sort ``(idb_seq, kind)`` pairs and assign dense ranks (0..n-1).
+
+    Used by historical harvest and regression tests so state and standalone
+    message records share one global IDB order.
+    """
+    ordered = sorted(items, key=lambda item: item[0])
+    return [(seq, kind, rank) for rank, (seq, kind) in enumerate(ordered)]
 
 
 def _source_id(device_id: str, path: Path) -> str:
@@ -617,9 +637,14 @@ def _ingest_profile(
                         )
 
                 hist_ingest_recs.sort(key=lambda item: item[0])
+                rank_plan = _hist_dense_rank_plan(
+                    [(seq, kind) for seq, kind, _rec, _payload in hist_ingest_recs]
+                )
                 force_rederive = repo.get_meta("issue23_needs_observation_rederive") == "1"
 
-                for dense_rank, (idb_seq, kind, rec, payload) in enumerate(hist_ingest_recs):
+                for (idb_seq, kind, rec, payload), (_seq, _kind, dense_rank) in zip(
+                    hist_ingest_recs, rank_plan, strict=True
+                ):
                     hist_seen = _ordered_seen_at(seen_at, dense_rank)
                     if kind == "message":
                         cid = payload.get("channel")

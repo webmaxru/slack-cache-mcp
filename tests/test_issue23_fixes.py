@@ -9,7 +9,11 @@ from pathlib import Path
 
 from slack_cache_mcp.domain.models import Channel, MessageObservation, Workspace
 from slack_cache_mcp.ingest.hashing import content_sha256
-from slack_cache_mcp.pipeline import _ordered_seen_at
+from slack_cache_mcp.pipeline import (
+    _hist_dense_rank_plan,
+    _ordered_seen_at,
+    _utc_now,
+)
 from slack_cache_mcp.store.sqlite.repo import SCHEMA_VERSION, SqliteRepository
 
 
@@ -455,14 +459,28 @@ def test_p2_2_ordered_seen_at_preserves_seq_order() -> None:
     # Dense ranks stay near the capture second (not raw LevelDB seq as elapsed time).
     assert _ordered_seen_at(base, 5_000).startswith("2026-12-03T13:26:17.")
     assert len({_ordered_seen_at(base, s) for s in (0, 1, 999_999, 1_000_000)}) == 4
-    # Mixed record kinds must share one seq-sorted dense-rank stream (state vs message).
-    mixed = [(100, "state"), (1, "message"), (50, "state")]
-    mixed.sort(key=lambda item: item[0])
-    ranks = {
-        kind: _ordered_seen_at(base, rank) for rank, (_seq, kind) in enumerate(mixed)
-    }
-    assert ranks["message"] < ranks["state"] or mixed[0][1] == "message"
-    assert _ordered_seen_at(base, 0) < _ordered_seen_at(base, 1) < _ordered_seen_at(base, 2)
+    # Ordinary cycle stamps use the same padded form, so lexical order is consistent.
+    assert _utc_now().endswith(".000000Z")
+    assert _ordered_seen_at(base, 0) < _ordered_seen_at(base, 1)
+    assert _ordered_seen_at("2026-12-03T13:26:17.000000Z", 1) < "2026-12-03T13:26:18.000000Z"
+
+
+def test_p2_2_hist_dense_rank_plan_merges_state_and_message() -> None:
+    """Harvest must rank state + standalone message in one global IDB-seq stream."""
+    plan = _hist_dense_rank_plan([(100, "state"), (1, "message"), (50, "state")])
+    assert plan == [
+        (1, "message", 0),
+        (50, "state", 1),
+        (100, "state", 2),
+    ]
+    base = "2026-12-03T13:26:17.000000Z"
+    stamps = [_ordered_seen_at(base, rank) for _seq, _kind, rank in plan]
+    assert stamps == [
+        "2026-12-03T13:26:17.000000Z",
+        "2026-12-03T13:26:17.000001Z",
+        "2026-12-03T13:26:17.000002Z",
+    ]
+    assert stamps[0] < stamps[1] < stamps[2]
 
 
 def test_p1_1_merge_sigs_rejects_partial_cross_fill(tmp_path: Path) -> None:
