@@ -694,3 +694,43 @@ def test_v10_migration_deletes_chimera_rows(tmp_path: Path) -> None:
     assert migrated._conn.execute(_V5_CHIMERA_SQL).fetchall() == []  # noqa: SLF001
     assert migrated._conn.execute(_CHIMERA_SQL).fetchall() == []  # noqa: SLF001
     migrated.close()
+
+
+def test_v10_migration_normalizes_bare_iso_timestamps(tmp_path: Path) -> None:
+    """Legacy …:SSZ stamps become …:SS.000000Z so they sort before padded peers."""
+    db = tmp_path / "bare_iso.db"
+    repo = SqliteRepository(db)
+    _setup(repo)
+    tts = "1794478796.142119"
+    repo._conn.execute(  # noqa: SLF001
+        "DELETE FROM meta WHERE key='issue23_normalize_iso_frac_v10'"
+    )
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO thread_observations(
+          channel_id, thread_ts, reply_count, latest_reply, reply_users_json,
+          observed_at, source, first_seen, last_seen, sightings
+        ) VALUES (?, ?, 12, '1795444241.229239', NULL,
+                  '2026-12-03T13:26:17Z', 'redux.messages',
+                  '2026-12-03T13:26:17Z', '2026-12-03T13:26:17Z', 1)
+        """,
+        ("C09J9G50PSQ", tts),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    repo.close()
+
+    migrated = SqliteRepository(db)
+    assert migrated.get_meta("issue23_normalize_iso_frac_v10") == "1"
+    row = migrated._conn.execute(  # noqa: SLF001
+        """
+        SELECT observed_at, first_seen, last_seen FROM thread_observations
+        WHERE channel_id=? AND thread_ts=? AND source='redux.messages'
+        """,
+        ("C09J9G50PSQ", tts),
+    ).fetchone()
+    assert row is not None
+    assert row["observed_at"] == "2026-12-03T13:26:17.000000Z"
+    assert row["first_seen"] == "2026-12-03T13:26:17.000000Z"
+    assert row["last_seen"] == "2026-12-03T13:26:17.000000Z"
+    assert row["observed_at"] < "2026-12-03T13:26:17.000001Z"
+    migrated.close()

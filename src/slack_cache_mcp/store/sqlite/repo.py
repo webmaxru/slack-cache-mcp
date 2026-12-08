@@ -75,7 +75,19 @@ _SYSTEM_SUBTYPES = frozenset(
 _READ_CHANNEL_MAX_LIMIT = 200
 
 # Sentinel used when sync payloads lack observation timestamps.
-_EPOCH_SEEN_AT = "1970-01-01T00:00:00Z"
+_EPOCH_SEEN_AT = "1970-01-01T00:00:00.000000Z"
+_EPOCH_SEEN_AT_ALIASES = frozenset(
+    {
+        "1970-01-01T00:00:00Z",
+        _EPOCH_SEEN_AT,
+    }
+)
+# Second-precision Zulu ISO (no fractional part) — sorts after padded ``.000001Z``.
+_BARE_ISO_Z_GLOB = "????-??-??T??:??:??Z"
+
+
+def _is_epoch_seen_at(value: str | None) -> bool:
+    return value in _EPOCH_SEEN_AT_ALIASES
 
 
 def _format_iso_z(dt: datetime) -> str:
@@ -1018,9 +1030,14 @@ class SqliteRepository:
 
     def _migrate_issue23_schema(self) -> None:
         """Schema v10: chimera repair, ingested_at, snapshot status (issue #23)."""
-        if self.get_meta("issue23_observation_integrity_v10") == "1":
-            return
+        if self.get_meta("issue23_observation_integrity_v10") != "1":
+            self._migrate_issue23_schema_main()
+        # Additive follow-up: normalize legacy bare-second ISO so lexical order
+        # matches padded stamps written by pipeline/repo ``_utc_now``.
+        self._normalize_bare_iso_timestamps_v10()
 
+    def _migrate_issue23_schema_main(self) -> None:
+        """One-shot v10 repair/backfill (idempotent via meta flag)."""
         # Best-effort local backup before destructive observation repair.
         backup_path = ""
         with contextlib.suppress(Exception):
@@ -1149,6 +1166,65 @@ class SqliteRepository:
                 (k, v),
             )
         self._conn.commit()
+
+    def _normalize_bare_iso_timestamps_v10(self) -> int:
+        """Rewrite bare ``…:SSZ`` stamps to ``…:SS.000000Z`` for lexical order.
+
+        Pre-v10 rows and older writers used second-precision ISO without a
+        fractional part. Those strings sort *after* padded ``.000001Z`` values
+        even when they represent an earlier instant. Idempotent via meta flag.
+        """
+        if self.get_meta("issue23_normalize_iso_frac_v10") == "1":
+            return 0
+
+        targets: list[tuple[str, tuple[str, ...]]] = [
+            ("thread_observations", ("observed_at", "first_seen", "last_seen")),
+            (
+                "thread_observation_sightings",
+                ("run_observed_at", "sighting_at"),
+            ),
+            ("messages", ("first_seen", "last_seen", "ingested_at")),
+            ("message_versions", ("first_seen", "last_seen", "ingested_at")),
+            ("message_sightings", ("first_seen", "last_seen", "ingested_at")),
+            ("threads", ("reply_count_observed_at", "reply_count_last_seen")),
+            ("state_generations", ("first_seen", "last_seen")),
+        ]
+        total = 0
+        for table, cols in targets:
+            present = {
+                row[1]
+                for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if not present:
+                continue
+            for col in cols:
+                if col not in present:
+                    continue
+                total += self._conn.execute(
+                    f"""
+                    UPDATE {table}
+                    SET {col} = substr({col}, 1, 19) || '.000000Z'
+                    WHERE {col} GLOB ?
+                    """,
+                    (_BARE_ISO_Z_GLOB,),
+                ).rowcount
+
+        self._conn.execute(
+            """
+            INSERT INTO meta(key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """,
+            ("issue23_normalize_iso_frac_v10", "1"),
+        )
+        self._conn.execute(
+            """
+            INSERT INTO meta(key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """,
+            ("issue23_v10_iso_frac_normalized", str(total)),
+        )
+        self._conn.commit()
+        return total
 
     def _backfill_ingested_at_v10(self) -> int:
         """Fill ingested_at from change_log seq / neighbour HLC, else first_seen."""
@@ -2055,9 +2131,10 @@ class SqliteRepository:
             SELECT MAX(last_seen) AS max_seen FROM messages
             WHERE channel_id=? AND thread_ts=? AND ts!=?
               AND COALESCE(is_edit_artifact, 0)=0
-              AND last_seen IS NOT NULL AND last_seen != '' AND last_seen != ?
+              AND last_seen IS NOT NULL AND last_seen != ''
+              AND last_seen NOT IN ('1970-01-01T00:00:00Z', '1970-01-01T00:00:00.000000Z')
             """,
-            (channel_id, thread_ts, thread_ts, _EPOCH_SEEN_AT),
+            (channel_id, thread_ts, thread_ts),
         ).fetchone()
         floor_latest = str(latest_row["ts"]) if latest_row else None
         if fallback_last_reply and (
@@ -2067,9 +2144,13 @@ class SqliteRepository:
         floor_obs_at: str | None = None
         if max_seen_row and max_seen_row["max_seen"]:
             floor_obs_at = str(max_seen_row["max_seen"])
-        elif fallback_obs_at and fallback_obs_at != _EPOCH_SEEN_AT:
+        elif fallback_obs_at and not _is_epoch_seen_at(fallback_obs_at):
             floor_obs_at = str(fallback_obs_at)
-        elif latest_row and latest_row["last_seen"] and latest_row["last_seen"] != _EPOCH_SEEN_AT:
+        elif (
+            latest_row
+            and latest_row["last_seen"]
+            and not _is_epoch_seen_at(str(latest_row["last_seen"]))
+        ):
             floor_obs_at = str(latest_row["last_seen"])
         return floor_latest, floor_obs_at
 
@@ -2122,7 +2203,7 @@ class SqliteRepository:
                 last_reply_ts = floor_latest
             reported_source_json: str | None = None
             obs_at_to_store = row["reply_count_observed_at"]
-            if floor_obs_at and floor_obs_at != _EPOCH_SEEN_AT:
+            if floor_obs_at and not _is_epoch_seen_at(floor_obs_at):
                 reported_source_json = self._upsert_synthetic_thread_observation(
                     channel_id,
                     thread_ts,
@@ -2807,7 +2888,8 @@ class SqliteRepository:
                             (
                                 str(o["observed_at"])
                                 for o in obs_rows
-                                if o["observed_at"] and o["observed_at"] != _EPOCH_SEEN_AT
+                                if o["observed_at"]
+                                and not _is_epoch_seen_at(str(o["observed_at"]))
                             ),
                             default="",
                         )
@@ -2817,7 +2899,7 @@ class SqliteRepository:
                             or max_obs
                             or _utc_now()
                         )
-                        if obs_at == _EPOCH_SEEN_AT:
+                        if _is_epoch_seen_at(obs_at):
                             obs_at = max_obs or _utc_now()
                         new_rep_src = self._upsert_synthetic_thread_observation(
                             channel_id,
@@ -2858,7 +2940,11 @@ class SqliteRepository:
                         """,
                         (channel_id, thread_ts, last_reply_ts),
                     ).fetchone()
-                    if cap_row and cap_row["last_seen"] and cap_row["last_seen"] != _EPOCH_SEEN_AT:
+                    if (
+                        cap_row
+                        and cap_row["last_seen"]
+                        and not _is_epoch_seen_at(str(cap_row["last_seen"]))
+                    ):
                         lr_src = "captured_floor"
                         lr_obs_at = str(cap_row["last_seen"])
                     else:
@@ -2867,7 +2953,8 @@ class SqliteRepository:
                             (
                                 str(o["observed_at"])
                                 for o in obs_rows
-                                if o["observed_at"] and o["observed_at"] != _EPOCH_SEEN_AT
+                                if o["observed_at"]
+                                and not _is_epoch_seen_at(str(o["observed_at"]))
                             ),
                             default="",
                         )
@@ -2877,7 +2964,7 @@ class SqliteRepository:
                             or max_obs
                             or _utc_now()
                         )
-                        if lr_obs_at == _EPOCH_SEEN_AT:
+                        if _is_epoch_seen_at(lr_obs_at):
                             lr_obs_at = max_obs or _utc_now()
                     self._upsert_synthetic_thread_observation(
                         channel_id,
@@ -5675,7 +5762,7 @@ class SqliteRepository:
         last_seen: str,
         commit: bool = True,
     ) -> None:
-        unknown = {"", "1970-01-01T00:00:00Z"}
+        unknown = {"", "1970-01-01T00:00:00Z", _EPOCH_SEEN_AT}
         # Ignore unknown incoming bounds; also treat stored epoch as unknown.
         use_first = first_seen not in unknown
         use_last = last_seen not in unknown
@@ -5686,7 +5773,8 @@ class SqliteRepository:
                 """
                 UPDATE message_versions SET
                   first_seen=CASE
-                    WHEN first_seen IS NULL OR first_seen='' OR first_seen='1970-01-01T00:00:00Z'
+                    WHEN first_seen IS NULL OR first_seen=''
+                      OR first_seen IN ('1970-01-01T00:00:00Z', '1970-01-01T00:00:00.000000Z')
                       OR first_seen > ?
                     THEN ? ELSE first_seen END
                 WHERE channel_id=? AND ts=? AND content_sha256=?
@@ -5698,7 +5786,8 @@ class SqliteRepository:
                 """
                 UPDATE message_versions SET
                   last_seen=CASE
-                    WHEN last_seen IS NULL OR last_seen='' OR last_seen='1970-01-01T00:00:00Z'
+                    WHEN last_seen IS NULL OR last_seen=''
+                      OR last_seen IN ('1970-01-01T00:00:00Z', '1970-01-01T00:00:00.000000Z')
                       OR last_seen < ?
                     THEN ? ELSE last_seen END
                 WHERE channel_id=? AND ts=? AND content_sha256=?
@@ -5816,7 +5905,7 @@ class SqliteRepository:
             norm_rc = None
         if (
             norm_rc is not None or latest_reply is not None or norm_users_json is not None
-        ) and seen_at != _EPOCH_SEEN_AT:
+        ) and not _is_epoch_seen_at(seen_at):
             # P2-3: reject raw-source writes that leak replies_captured into a raw
             # row when a higher decoded reply_count already exists for the thread.
             skip_obs = False
@@ -5939,7 +6028,11 @@ class SqliteRepository:
             if str(o["source"]) == "captured_floor":
                 continue
             oa = o["last_seen"] or o["observed_at"]
-            if oa and oa != _EPOCH_SEEN_AT and (last_seen is None or str(oa) > last_seen):
+            if (
+                oa
+                and not _is_epoch_seen_at(str(oa))
+                and (last_seen is None or str(oa) > last_seen)
+            ):
                 last_seen = str(oa)
             rc = int(o["reply_count"])
             if _reply_count_is_unknown(
@@ -6008,7 +6101,7 @@ class SqliteRepository:
                     separators=(",", ":"),
                 )
             elif candidate > 0 and prev["reply_count_observed_at"] and (
-                str(prev["reply_count_observed_at"]) != _EPOCH_SEEN_AT
+                not _is_epoch_seen_at(str(prev["reply_count_observed_at"]))
             ):
                 src_name = (
                     str(prev["count_source"])
@@ -6046,7 +6139,7 @@ class SqliteRepository:
                 not max_latest or _ts_num(floor_latest) > _ts_num(str(max_latest))
             ):
                 max_latest = floor_latest
-            if floor_obs_at and floor_obs_at != _EPOCH_SEEN_AT:
+            if floor_obs_at and not _is_epoch_seen_at(floor_obs_at):
                 reported_source = self._upsert_synthetic_thread_observation(
                     channel_id,
                     thread_ts,
