@@ -702,35 +702,56 @@ def test_v10_migration_normalizes_bare_iso_timestamps(tmp_path: Path) -> None:
     repo = SqliteRepository(db)
     _setup(repo)
     tts = "1794478796.142119"
-    repo._conn.execute(  # noqa: SLF001
-        "DELETE FROM meta WHERE key='issue23_normalize_iso_frac_v10'"
-    )
+    for key in (
+        "issue23_normalize_iso_frac_v10",
+        "issue23_normalize_iso_frac_v10_safe",
+    ):
+        repo._conn.execute("DELETE FROM meta WHERE key=?", (key,))  # noqa: SLF001
+    # Bare row + already-padded collision on the same PK stem, plus a snapshot.
     repo._conn.execute(  # noqa: SLF001
         """
         INSERT INTO thread_observations(
           channel_id, thread_ts, reply_count, latest_reply, reply_users_json,
           observed_at, source, first_seen, last_seen, sightings
-        ) VALUES (?, ?, 12, '1795444241.229239', NULL,
-                  '2026-12-03T13:26:17Z', 'redux.messages',
-                  '2026-12-03T13:26:17Z', '2026-12-03T13:26:17Z', 1)
+        ) VALUES
+          (?, ?, 12, '1795444241.229239', NULL,
+           '2026-12-03T13:26:17Z', 'redux.messages',
+           '2026-12-03T13:26:17Z', '2026-12-03T13:26:17Z', 2),
+          (?, ?, 12, '1795444241.229239', NULL,
+           '2026-12-03T13:26:17.000000Z', 'redux.messages',
+           '2026-12-03T13:26:17.000000Z', '2026-12-03T13:26:18.000000Z', 3)
         """,
-        ("C09J9G50PSQ", tts),
+        ("C09J9G50PSQ", tts, "C09J9G50PSQ", tts),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        """
+        UPDATE snapshots SET started_at='2026-12-03T12:00:00Z',
+                             finished_at='2026-12-03T12:01:00Z'
+        WHERE snapshot_id='snap1'
+        """
     )
     repo._conn.commit()  # noqa: SLF001
     repo.close()
 
     migrated = SqliteRepository(db)
-    assert migrated.get_meta("issue23_normalize_iso_frac_v10") == "1"
-    row = migrated._conn.execute(  # noqa: SLF001
+    assert migrated.get_meta("issue23_normalize_iso_frac_v10_safe") == "1"
+    rows = migrated._conn.execute(  # noqa: SLF001
         """
-        SELECT observed_at, first_seen, last_seen FROM thread_observations
+        SELECT observed_at, first_seen, last_seen, sightings FROM thread_observations
         WHERE channel_id=? AND thread_ts=? AND source='redux.messages'
         """,
         ("C09J9G50PSQ", tts),
-    ).fetchone()
-    assert row is not None
+    ).fetchall()
+    assert len(rows) == 1
+    row = rows[0]
     assert row["observed_at"] == "2026-12-03T13:26:17.000000Z"
     assert row["first_seen"] == "2026-12-03T13:26:17.000000Z"
-    assert row["last_seen"] == "2026-12-03T13:26:17.000000Z"
+    assert row["last_seen"] == "2026-12-03T13:26:18.000000Z"
+    assert int(row["sightings"]) >= 5
     assert row["observed_at"] < "2026-12-03T13:26:17.000001Z"
+    snap = migrated._conn.execute(  # noqa: SLF001
+        "SELECT started_at, finished_at FROM snapshots WHERE snapshot_id='snap1'"
+    ).fetchone()
+    assert snap["started_at"] == "2026-12-03T12:00:00.000000Z"
+    assert snap["finished_at"] == "2026-12-03T12:01:00.000000Z"
     migrated.close()
