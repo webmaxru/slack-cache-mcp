@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS snapshots (
   bytes_copied INTEGER,
   states_decoded INTEGER,
   decode_errors INTEGER,
-  stats_json TEXT NOT NULL
+  stats_json TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'ok'
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS state_generations (
@@ -137,6 +138,7 @@ CREATE TABLE IF NOT EXISTS message_versions (
   latest_reply TEXT,
   first_seen TEXT NOT NULL,
   last_seen TEXT NOT NULL,
+  ingested_at TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (channel_id, ts, content_sha256)
 ) STRICT;
 
@@ -152,6 +154,7 @@ CREATE TABLE IF NOT EXISTS message_sightings (
   first_snapshot_id TEXT,
   last_snapshot_id TEXT,
   last_state_sha256 TEXT,
+  ingested_at TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (channel_id, ts, content_sha256, device_id, source)
 ) STRICT;
 
@@ -183,6 +186,7 @@ CREATE TABLE IF NOT EXISTS messages (
   is_edit_artifact INTEGER NOT NULL DEFAULT 0,
   first_seen TEXT NOT NULL,
   last_seen TEXT NOT NULL,
+  ingested_at TEXT NOT NULL DEFAULT '',
   UNIQUE (channel_id, ts)
 ) STRICT;
 

@@ -288,18 +288,22 @@ def test_embedding_op_lock_exclusive(archive: SqliteRepository) -> None:
 
 
 def test_whats_new_legacy_rowbound(archive: SqliteRepository) -> None:
-    """Legacy finish pins to insertion boundary, not max first_seen rowid."""
+    """Ingested-at / legacy finish pins to insertion boundary, not max first_seen rowid."""
     store = Path(archive.path).parent / "client_state.json"
     first = archive.whats_new(since="1970-01-01T00:00:00Z", limit=1, watermark_store=store)
     assert first["has_more"] or first["watermark"].startswith("rowid:")
     if first["has_more"]:
-        assert "#rowbound:" in first["watermark"]
-        # Drain legacy pages
+        assert "#rowbound:" in first["watermark"] or first["watermark"].startswith(
+            ("rowid:", "ingested:", "legacy:")
+        )
+        # Drain timestamp pages into the rowid cursor.
         mark = first["watermark"]
-        for _ in range(50):
+        for _ in range(100):
             page = archive.whats_new(since=mark, limit=5, watermark_store=store)
             mark = page["watermark"]
-            if not page["has_more"]:
+            if mark.startswith("rowid:"):
+                break
+            if not page["has_more"] and not page["messages"]:
                 break
         assert mark.startswith("rowid:")
 

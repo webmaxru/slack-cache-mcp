@@ -650,7 +650,9 @@ def test_p3_3_historical_yield_counts_matched_and_last_run_errors(
     assert "historical_error_classes_last_run" in status
     assert "historical_metrics" in status
     hm = status["historical_metrics"]
-    assert hm["messages"] >= 2
+    # Issue #23: ``messages`` is distinct records; sum-of-runs is separate.
+    assert hm["messages"] >= 1
+    assert hm.get("messages_sum_of_runs", hm["messages"]) >= 2
     assert hm["messages_matched"] >= 1
     assert hm["messages_matched_last_run"] >= 1
     assert hm["errors_lifetime"] >= hm["errors_last_run"]
