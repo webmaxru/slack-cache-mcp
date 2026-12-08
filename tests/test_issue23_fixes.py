@@ -443,17 +443,18 @@ def test_p2_2_ordered_seen_at_preserves_seq_order() -> None:
     b = _ordered_seen_at(base, 14)
     c = _ordered_seen_at(base, 17)
     assert a < b < c
-    # Still valid ISO-8601 (no #seq: suffix) for get_thread clients.
+    # Always-padded ISO-8601 (no #seq: suffix) for get_thread clients.
+    assert a == "2026-12-03T13:26:17.000012Z"
+    assert _ordered_seen_at(base, 0) == "2026-12-03T13:26:17.000000Z"
     assert "T" in a and a.endswith("Z") and "#" not in a
-    # No modulo wrap: values around/above 1e6 stay strictly ordered and unique.
+    # Lexical order at the whole-second boundary (bare …:18Z would sort wrong).
     assert _ordered_seen_at(base, 999_999) < _ordered_seen_at(base, 1_000_000)
-    assert _ordered_seen_at(base, 1_000_000) < _ordered_seen_at(base, 2_000_000)
+    assert _ordered_seen_at(base, 1_000_000) < _ordered_seen_at(base, 1_000_001)
+    assert _ordered_seen_at(base, 1_000_000) == "2026-12-03T13:26:18.000000Z"
+    assert _ordered_seen_at(base, 1_000_001) == "2026-12-03T13:26:18.000001Z"
+    # Dense ranks stay near the capture second (not raw LevelDB seq as elapsed time).
+    assert _ordered_seen_at(base, 5_000).startswith("2026-12-03T13:26:17.")
     assert len({_ordered_seen_at(base, s) for s in (0, 1, 999_999, 1_000_000)}) == 4
-    # Beyond fixed 15-digit padding: still monotonic and ISO.
-    huge_a = _ordered_seen_at(base, 10**15 - 1)
-    huge_b = _ordered_seen_at(base, 10**15)
-    assert huge_a < huge_b
-    assert huge_a.endswith("Z") and "#" not in huge_a
 
 
 def test_p1_1_merge_sigs_rejects_partial_cross_fill(tmp_path: Path) -> None:
