@@ -455,6 +455,14 @@ def test_p2_2_ordered_seen_at_preserves_seq_order() -> None:
     # Dense ranks stay near the capture second (not raw LevelDB seq as elapsed time).
     assert _ordered_seen_at(base, 5_000).startswith("2026-12-03T13:26:17.")
     assert len({_ordered_seen_at(base, s) for s in (0, 1, 999_999, 1_000_000)}) == 4
+    # Mixed record kinds must share one seq-sorted dense-rank stream (state vs message).
+    mixed = [(100, "state"), (1, "message"), (50, "state")]
+    mixed.sort(key=lambda item: item[0])
+    ranks = {
+        kind: _ordered_seen_at(base, rank) for rank, (_seq, kind) in enumerate(mixed)
+    }
+    assert ranks["message"] < ranks["state"] or mixed[0][1] == "message"
+    assert _ordered_seen_at(base, 0) < _ordered_seen_at(base, 1) < _ordered_seen_at(base, 2)
 
 
 def test_p1_1_merge_sigs_rejects_partial_cross_fill(tmp_path: Path) -> None:

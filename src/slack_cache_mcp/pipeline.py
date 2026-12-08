@@ -576,10 +576,10 @@ def _ingest_profile(
                 hist_err = 0
                 hist_hard_err = 0
                 canvas_rows: list[Any] = []
-                # Buffer Redux states / lone messages, then ingest in IDB-seq order
-                # with dense ranks so _ordered_seen_at stays near the capture second.
-                hist_state_recs: list[tuple[int, Any, dict[str, Any]]] = []
-                hist_msg_recs: list[tuple[int, Any, dict[str, Any]]] = []
+                # Buffer Redux states / lone messages into one stream, sort by
+                # IDB seq, then assign dense ranks so global order is preserved
+                # across record types (issue #23 P2-2 / Copilot).
+                hist_ingest_recs: list[tuple[int, str, Any, dict[str, Any]]] = []
                 for rec in backend.iter_records(include_deleted=True):
                     if rec.error:
                         hist_err += 1
@@ -608,15 +608,52 @@ def _ingest_profile(
                     ):
                         clean = sanitize(val_obj)
                         assert isinstance(clean, dict)
-                        hist_state_recs.append((max(0, int(rec.seq or 0)), rec, clean))
+                        hist_ingest_recs.append(
+                            (max(0, int(rec.seq or 0)), "state", rec, clean)
+                        )
                     elif isinstance(val_obj, dict) and redux.is_message(val_obj):
-                        hist_msg_recs.append((max(0, int(rec.seq or 0)), rec, val_obj))
+                        hist_ingest_recs.append(
+                            (max(0, int(rec.seq or 0)), "message", rec, val_obj)
+                        )
 
-                hist_state_recs.sort(key=lambda item: item[0])
-                hist_msg_recs.sort(key=lambda item: item[0])
+                hist_ingest_recs.sort(key=lambda item: item[0])
                 force_rederive = repo.get_meta("issue23_needs_observation_rederive") == "1"
 
-                for dense_rank, (idb_seq, rec, clean) in enumerate(hist_state_recs):
+                for dense_rank, (idb_seq, kind, rec, payload) in enumerate(hist_ingest_recs):
+                    hist_seen = _ordered_seen_at(seen_at, dense_rank)
+                    if kind == "message":
+                        cid = payload.get("channel")
+                        if not cid:
+                            continue
+                        hist_obs = redux.observation_from_message(
+                            payload,
+                            channel_id=str(cid),
+                            workspace_key="unknown",
+                            source=hist_source,
+                        )
+                        if hist_obs is None:
+                            continue
+                        existed_msg = repo.has_message(hist_obs.channel_id, hist_obs.ts)
+                        is_new_ver = repo.ingest_observation(
+                            hist_obs,
+                            device_id=device_id,
+                            snapshot_id=snapshot_id,
+                            state_sha256="idb-historical",
+                            seen_at=hist_seen,
+                            hlc=hlc.now(),
+                        )
+                        _bump(hist_source, messages=1)
+                        ext = yield_extras.setdefault(hist_source, {})
+                        if existed_msg:
+                            ext["messages_matched"] = int(ext.get("messages_matched", 0)) + 1
+                        else:
+                            ext["messages_new"] = int(ext.get("messages_new", 0)) + 1
+                        if is_new_ver:
+                            messages_ingested += 1
+                            ext["versions_new"] = int(ext.get("versions_new", 0)) + 1
+                        continue
+
+                    clean = payload
                     sha = _state_sha(clean)
                     known = repo.has_state_generation(sha)
                     if known:
@@ -687,7 +724,6 @@ def _ingest_profile(
                         if rec.state == "deleted"
                         else (rec.source or "idb.leveldb")
                     )
-                    hist_seen = _ordered_seen_at(seen_at, dense_rank)
                     for obs in messages:
                         obs.source = hist_base
                         if edge_mode:
@@ -714,40 +750,6 @@ def _ingest_profile(
                             messages_ingested += 1
                             ext["versions_new"] = int(ext.get("versions_new", 0)) + 1
                     repo._conn.commit()  # noqa: SLF001 — per-state transaction
-
-                # Dense ranks continue after state records so lone messages stay ordered.
-                msg_rank_base = len(hist_state_recs)
-                for offset, (_idb_seq, _rec, val_obj) in enumerate(hist_msg_recs):
-                    cid = val_obj.get("channel")
-                    if not cid:
-                        continue
-                    hist_obs = redux.observation_from_message(
-                        val_obj,
-                        channel_id=str(cid),
-                        workspace_key="unknown",
-                        source=hist_source,
-                    )
-                    if hist_obs is None:
-                        continue
-                    hist_seen = _ordered_seen_at(seen_at, msg_rank_base + offset)
-                    existed_msg = repo.has_message(hist_obs.channel_id, hist_obs.ts)
-                    is_new_ver = repo.ingest_observation(
-                        hist_obs,
-                        device_id=device_id,
-                        snapshot_id=snapshot_id,
-                        state_sha256="idb-historical",
-                        seen_at=hist_seen,
-                        hlc=hlc.now(),
-                    )
-                    _bump(hist_source, messages=1)
-                    ext = yield_extras.setdefault(hist_source, {})
-                    if existed_msg:
-                        ext["messages_matched"] = int(ext.get("messages_matched", 0)) + 1
-                    else:
-                        ext["messages_new"] = int(ext.get("messages_new", 0)) + 1
-                    if is_new_ver:
-                        messages_ingested += 1
-                        ext["versions_new"] = int(ext.get("versions_new", 0)) + 1
 
                 # Group canvas records by database
                 by_db: dict[str, list[Any]] = {}
