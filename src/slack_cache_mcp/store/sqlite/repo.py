@@ -116,17 +116,6 @@ def _ensure_hlc_after(candidate: str, previous: str | None) -> str:
     return f"{pw}-{pc + 1}-{cd}"
 
 
-def _bump_iso_us(value: str, micros: int = 1) -> str:
-    """Return ``value`` advanced by ``micros`` microseconds (PK-safe same-instant split)."""
-    try:
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return value
-    from datetime import timedelta
-
-    return (dt + timedelta(microseconds=max(1, micros))).isoformat().replace("+00:00", "Z")
-
-
 def _ts_num(ts: str) -> float:
     try:
         return float(ts)
@@ -1737,17 +1726,17 @@ class SqliteRepository:
                 m_ru = n_ru or o_ru
                 return _norm_sig(m_rc, m_lr, m_ru)
             # Non-max: prefer new concrete fields, but never invent a chimera
-            # (rc, lr) pair by filling rc from one signature and lr from another.
+            # (rc, lr) pair by filling rc from one signature and lr from another
+            # — including when one side omits lr entirely (None).
             m_rc = n_rc if n_rc is not None else o_rc
             m_lr = n_lr if n_lr is not None else o_lr
             m_ru = n_ru if n_ru is not None else o_ru
-            chimera_lr = (
-                o_lr is not None
-                and n_lr is not None
-                and o_lr != n_lr
-                and ((o_rc is not None and n_rc is None) or (n_rc is not None and o_rc is None))
+            cross_rc = (o_rc is not None and n_rc is None) or (n_rc is not None and o_rc is None)
+            cross_lr = (o_lr is not None and n_lr is None) or (n_lr is not None and o_lr is None)
+            conflicting_lr = (
+                o_lr is not None and n_lr is not None and o_lr != n_lr
             )
-            if chimera_lr:
+            if cross_rc and (cross_lr or conflicting_lr):
                 # Keep the side that carries reply_count; do not adopt the other lr.
                 if o_rc is not None and n_rc is None:
                     return _norm_sig(o_rc, o_lr, n_ru if n_ru is not None else o_ru)

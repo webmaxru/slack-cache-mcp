@@ -53,18 +53,19 @@ def _ordered_seen_at(base_seen_at: str, order_key: int) -> str:
     """Derive a distinct, order-preserving seen_at from base + IDB sequence.
 
     Keeps historical observation runs separable by signature order (issue #23 P2-2).
+    Appends a zero-padded seq suffix so order is monotonic for any non-negative
+    seq (no modulo wrap / collision).
     """
+    seq = max(0, int(order_key or 0))
+    # Normalize base to a comparable ISO stem, then append seq as a sortable tail.
     try:
         dt = datetime.fromisoformat(base_seen_at.replace("Z", "+00:00"))
+        stem = dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
     except ValueError:
-        return base_seen_at
-    # Fold the sequence into microseconds so lexicographic ISO order matches seq.
-    micro = int(order_key or 0) % 1_000_000
-    return (
-        dt.replace(microsecond=micro)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
+        stem = base_seen_at
+    # ``#seq:`` sorts after plain ISO strings from the same second and preserves
+    # numeric order via zero-padding (supports seq up to 10^15-1).
+    return f"{stem}#seq:{seq:015d}"
 
 
 def _source_id(device_id: str, path: Path) -> str:

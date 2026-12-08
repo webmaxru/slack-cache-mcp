@@ -443,6 +443,51 @@ def test_p2_2_ordered_seen_at_preserves_seq_order() -> None:
     b = _ordered_seen_at(base, 14)
     c = _ordered_seen_at(base, 17)
     assert a < b < c
+    # No modulo wrap: values around/above 1e6 stay strictly ordered and unique.
+    assert _ordered_seen_at(base, 999_999) < _ordered_seen_at(base, 1_000_000)
+    assert _ordered_seen_at(base, 1_000_000) < _ordered_seen_at(base, 2_000_000)
+    assert len({_ordered_seen_at(base, s) for s in (0, 1, 999_999, 1_000_000)}) == 4
+
+
+def test_p1_1_merge_sigs_rejects_partial_cross_fill(tmp_path: Path) -> None:
+    """(rc=17, lr=None) + (rc=None, lr=reply) must not become (17, reply)."""
+    repo = SqliteRepository(tmp_path / "partial.db")
+    _setup(repo)
+    tts = "1794478796.142119"
+    seen = "2026-12-03T13:26:17Z"
+    repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        reply_count=17,
+        latest_reply=None,
+        reply_users_json=None,
+        observed_at=seen,
+        source="redux.messages",
+        max_merge_on_conflict=False,
+    )
+    repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        reply_count=None,
+        latest_reply="1796048079.298539",
+        reply_users_json=None,
+        observed_at=seen,
+        source="redux.messages",
+        max_merge_on_conflict=False,
+    )
+    pairs = {
+        (r["reply_count"], r["latest_reply"])
+        for r in repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT reply_count, latest_reply FROM thread_observations
+            WHERE channel_id=? AND thread_ts=? AND source='redux.messages'
+            """,
+            ("C09J9G50PSQ", tts),
+        ).fetchall()
+    }
+    assert (17, "1796048079.298539") not in pairs
+    assert (17, None) in pairs
+    repo.close()
 
 
 def test_p2_3_rejects_captured_count_leak_under_raw_source(tmp_path: Path) -> None:
