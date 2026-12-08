@@ -705,9 +705,11 @@ def test_v10_migration_normalizes_bare_iso_timestamps(tmp_path: Path) -> None:
     for key in (
         "issue23_normalize_iso_frac_v10",
         "issue23_normalize_iso_frac_v10_safe",
+        "issue23_normalize_iso_frac_v10_safe2",
     ):
         repo._conn.execute("DELETE FROM meta WHERE key=?", (key,))  # noqa: SLF001
     # Bare row + already-padded collision on the same PK stem, plus a snapshot.
+    # Bare first_seen would lexically beat padded .000001 if compared unpadded.
     repo._conn.execute(  # noqa: SLF001
         """
         INSERT INTO thread_observations(
@@ -719,7 +721,18 @@ def test_v10_migration_normalizes_bare_iso_timestamps(tmp_path: Path) -> None:
            '2026-12-03T13:26:17Z', '2026-12-03T13:26:17Z', 2),
           (?, ?, 12, '1795444241.229239', NULL,
            '2026-12-03T13:26:17.000000Z', 'redux.messages',
-           '2026-12-03T13:26:17.000000Z', '2026-12-03T13:26:18.000000Z', 3)
+           '2026-12-03T13:26:17.000001Z', '2026-12-03T13:26:18.000000Z', 3)
+        """,
+        ("C09J9G50PSQ", tts, "C09J9G50PSQ", tts),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO thread_observation_sightings(
+          channel_id, thread_ts, source, run_observed_at, sighting_at, sighting_count
+        ) VALUES
+          (?, ?, 'redux.messages', '2026-12-03T13:26:17Z', '2026-12-03T13:26:17Z', 4),
+          (?, ?, 'redux.messages', '2026-12-03T13:26:17.000000Z',
+           '2026-12-03T13:26:17.000000Z', 5)
         """,
         ("C09J9G50PSQ", tts, "C09J9G50PSQ", tts),
     )
@@ -734,7 +747,7 @@ def test_v10_migration_normalizes_bare_iso_timestamps(tmp_path: Path) -> None:
     repo.close()
 
     migrated = SqliteRepository(db)
-    assert migrated.get_meta("issue23_normalize_iso_frac_v10_safe") == "1"
+    assert migrated.get_meta("issue23_normalize_iso_frac_v10_safe2") == "1"
     rows = migrated._conn.execute(  # noqa: SLF001
         """
         SELECT observed_at, first_seen, last_seen, sightings FROM thread_observations
@@ -745,10 +758,23 @@ def test_v10_migration_normalizes_bare_iso_timestamps(tmp_path: Path) -> None:
     assert len(rows) == 1
     row = rows[0]
     assert row["observed_at"] == "2026-12-03T13:26:17.000000Z"
+    # Padded before min: bare …:17Z must not win over …:17.000001Z.
     assert row["first_seen"] == "2026-12-03T13:26:17.000000Z"
     assert row["last_seen"] == "2026-12-03T13:26:18.000000Z"
     assert int(row["sightings"]) >= 5
     assert row["observed_at"] < "2026-12-03T13:26:17.000001Z"
+    kids = migrated._conn.execute(  # noqa: SLF001
+        """
+        SELECT run_observed_at, sighting_at, sighting_count
+        FROM thread_observation_sightings
+        WHERE channel_id=? AND thread_ts=? AND source='redux.messages'
+        """,
+        ("C09J9G50PSQ", tts),
+    ).fetchall()
+    assert len(kids) == 1
+    assert kids[0]["run_observed_at"] == "2026-12-03T13:26:17.000000Z"
+    assert kids[0]["sighting_at"] == "2026-12-03T13:26:17.000000Z"
+    assert int(kids[0]["sighting_count"]) == 9
     snap = migrated._conn.execute(  # noqa: SLF001
         "SELECT started_at, finished_at FROM snapshots WHERE snapshot_id='snap1'"
     ).fetchone()

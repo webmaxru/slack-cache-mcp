@@ -90,6 +90,15 @@ def _is_epoch_seen_at(value: str | None) -> bool:
     return value in _EPOCH_SEEN_AT_ALIASES
 
 
+def _pad_bare_iso_z(value: str) -> str:
+    """Pad second-precision ``…:SSZ`` to ``…:SS.000000Z``; leave other values alone."""
+    if len(value) == 20 and value.endswith("Z") and value[10:11] == "T" and value[19] == "Z":
+        # Fast path for the common bare form YYYY-MM-DDTHH:MM:SSZ
+        if value[4] == "-" and value[7] == "-" and value[13] == ":" and value[16] == ":":
+            return value[:19] + ".000000Z"
+    return value
+
+
 def _format_iso_z(dt: datetime) -> str:
     """UTC ISO-8601 with always-padded 6-digit fractional seconds."""
     return dt.strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
@@ -1181,9 +1190,9 @@ class SqliteRepository:
         sightings keys): merge into the padded row when both forms exist, then
         delete the bare row. Also normalizes snapshot times and repairs any
         ``first_seen > last_seen`` inversions left by mixed-format coalescing.
-        Idempotent via meta flag ``issue23_normalize_iso_frac_v10_safe``.
+        Idempotent via meta flag ``issue23_normalize_iso_frac_v10_safe2``.
         """
-        if self.get_meta("issue23_normalize_iso_frac_v10_safe") == "1":
+        if self.get_meta("issue23_normalize_iso_frac_v10_safe2") == "1":
             return 0
 
         total = 0
@@ -1238,8 +1247,9 @@ class SqliteRepository:
             ).rowcount
 
         for k, v in (
+            ("issue23_normalize_iso_frac_v10_safe2", "1"),
             ("issue23_normalize_iso_frac_v10_safe", "1"),
-            ("issue23_normalize_iso_frac_v10", "1"),  # legacy flag for older tips
+            ("issue23_normalize_iso_frac_v10", "1"),
             ("issue23_v10_iso_frac_normalized", str(total)),
         ):
             self._conn.execute(
@@ -1278,13 +1288,14 @@ class SqliteRepository:
         for row in collisions:
             bare_oa = str(row["observed_at"])
             padded_oa = str(row["padded_oa"])
+            # Pad before lexical min/max so bare ``…:17Z`` cannot beat ``…:17.000001Z``.
             fs = min(
-                str(row["first_seen"] or bare_oa),
-                str(row["p_first"] or padded_oa),
+                _pad_bare_iso_z(str(row["first_seen"] or bare_oa)),
+                _pad_bare_iso_z(str(row["p_first"] or padded_oa)),
             )
             ls = max(
-                str(row["last_seen"] or bare_oa),
-                str(row["p_last"] or padded_oa),
+                _pad_bare_iso_z(str(row["last_seen"] or bare_oa)),
+                _pad_bare_iso_z(str(row["p_last"] or padded_oa)),
             )
             sg = max(1, int(row["sightings"] or 1)) + max(1, int(row["p_sightings"] or 1))
             self._conn.execute(
@@ -1303,27 +1314,43 @@ class SqliteRepository:
                     row["source"],
                 ),
             )
-            # Remap child sightings from bare run key to padded.
-            if {"run_observed_at"} <= {
+            # Remap child sightings from bare run key to padded, merging counts.
+            if {"run_observed_at", "sighting_at", "sighting_count"} <= {
                 c[1]
                 for c in self._conn.execute(
                     "PRAGMA table_info(thread_observation_sightings)"
                 ).fetchall()
             }:
-                self._conn.execute(
+                bare_kids = self._conn.execute(
                     """
-                    UPDATE OR IGNORE thread_observation_sightings
-                    SET run_observed_at=?
+                    SELECT sighting_at, sighting_count
+                    FROM thread_observation_sightings
                     WHERE channel_id=? AND thread_ts=? AND source=? AND run_observed_at=?
                     """,
-                    (
-                        padded_oa,
-                        row["channel_id"],
-                        row["thread_ts"],
-                        row["source"],
-                        bare_oa,
-                    ),
-                )
+                    (row["channel_id"], row["thread_ts"], row["source"], bare_oa),
+                ).fetchall()
+                for kid in bare_kids:
+                    padded_sa = _pad_bare_iso_z(str(kid["sighting_at"]))
+                    cnt = max(1, int(kid["sighting_count"] or 1))
+                    self._conn.execute(
+                        """
+                        INSERT INTO thread_observation_sightings(
+                          channel_id, thread_ts, source, run_observed_at,
+                          sighting_at, sighting_count
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(channel_id, thread_ts, source, run_observed_at, sighting_at)
+                        DO UPDATE SET
+                          sighting_count = sighting_count + excluded.sighting_count
+                        """,
+                        (
+                            row["channel_id"],
+                            row["thread_ts"],
+                            row["source"],
+                            padded_oa,
+                            padded_sa,
+                            cnt,
+                        ),
+                    )
                 self._conn.execute(
                     """
                     DELETE FROM thread_observation_sightings
@@ -1351,59 +1378,66 @@ class SqliteRepository:
         return changed
 
     def _normalize_thread_sighting_iso_pks(self) -> int:
-        """Pad sighting PK timestamps, dropping rows that collide with padded keys."""
+        """Pad sighting PK timestamps, merging ``sighting_count`` on collisions."""
         cols = {
             row[1]
             for row in self._conn.execute(
                 "PRAGMA table_info(thread_observation_sightings)"
             ).fetchall()
         }
-        if not {"run_observed_at", "sighting_at"} <= cols:
+        if not {"run_observed_at", "sighting_at", "sighting_count"} <= cols:
             return 0
         changed = 0
-        # Drop bare rows whose padded PK already exists (counts already on padded).
-        changed += self._conn.execute(
+        bare_rows = self._conn.execute(
             """
-            DELETE FROM thread_observation_sightings
-            WHERE (run_observed_at GLOB ? OR sighting_at GLOB ?)
-              AND EXISTS (
-                SELECT 1 FROM thread_observation_sightings p
-                WHERE p.channel_id = thread_observation_sightings.channel_id
-                  AND p.thread_ts = thread_observation_sightings.thread_ts
-                  AND p.source = thread_observation_sightings.source
-                  AND p.run_observed_at = CASE
-                    WHEN thread_observation_sightings.run_observed_at GLOB ?
-                    THEN substr(thread_observation_sightings.run_observed_at, 1, 19) || '.000000Z'
-                    ELSE thread_observation_sightings.run_observed_at
-                  END
-                  AND p.sighting_at = CASE
-                    WHEN thread_observation_sightings.sighting_at GLOB ?
-                    THEN substr(thread_observation_sightings.sighting_at, 1, 19) || '.000000Z'
-                    ELSE thread_observation_sightings.sighting_at
-                  END
-                  AND (
-                    p.run_observed_at != thread_observation_sightings.run_observed_at
-                    OR p.sighting_at != thread_observation_sightings.sighting_at
-                  )
-              )
-            """,
-            (_BARE_ISO_Z_GLOB, _BARE_ISO_Z_GLOB, _BARE_ISO_Z_GLOB, _BARE_ISO_Z_GLOB),
-        ).rowcount
-        changed += self._conn.execute(
-            """
-            UPDATE thread_observation_sightings
-            SET run_observed_at = CASE
-                  WHEN run_observed_at GLOB ?
-                  THEN substr(run_observed_at, 1, 19) || '.000000Z'
-                  ELSE run_observed_at END,
-                sighting_at = CASE
-                  WHEN sighting_at GLOB ?
-                  THEN substr(sighting_at, 1, 19) || '.000000Z'
-                  ELSE sighting_at END
+            SELECT channel_id, thread_ts, source, run_observed_at, sighting_at, sighting_count
+            FROM thread_observation_sightings
             WHERE run_observed_at GLOB ? OR sighting_at GLOB ?
             """,
-            (_BARE_ISO_Z_GLOB, _BARE_ISO_Z_GLOB, _BARE_ISO_Z_GLOB, _BARE_ISO_Z_GLOB),
-        ).rowcount
+            (_BARE_ISO_Z_GLOB, _BARE_ISO_Z_GLOB),
+        ).fetchall()
+        for row in bare_rows:
+            padded_roa = _pad_bare_iso_z(str(row["run_observed_at"]))
+            padded_sa = _pad_bare_iso_z(str(row["sighting_at"]))
+            bare_roa = str(row["run_observed_at"])
+            bare_sa = str(row["sighting_at"])
+            if padded_roa == bare_roa and padded_sa == bare_sa:
+                continue
+            cnt = max(1, int(row["sighting_count"] or 1))
+            self._conn.execute(
+                """
+                INSERT INTO thread_observation_sightings(
+                  channel_id, thread_ts, source, run_observed_at,
+                  sighting_at, sighting_count
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(channel_id, thread_ts, source, run_observed_at, sighting_at)
+                DO UPDATE SET
+                  sighting_count = sighting_count + excluded.sighting_count
+                """,
+                (
+                    row["channel_id"],
+                    row["thread_ts"],
+                    row["source"],
+                    padded_roa,
+                    padded_sa,
+                    cnt,
+                ),
+            )
+            self._conn.execute(
+                """
+                DELETE FROM thread_observation_sightings
+                WHERE channel_id=? AND thread_ts=? AND source=?
+                  AND run_observed_at=? AND sighting_at=?
+                """,
+                (
+                    row["channel_id"],
+                    row["thread_ts"],
+                    row["source"],
+                    bare_roa,
+                    bare_sa,
+                ),
+            )
+            changed += 1
         return changed
 
     def _backfill_ingested_at_v10(self) -> int:
