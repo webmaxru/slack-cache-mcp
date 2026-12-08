@@ -269,7 +269,7 @@ def test_p1_2_known_generation_skips_thread_obs_restamp(tmp_path: Path) -> None:
         ("C09J9G50PSQ", tts),
     ).fetchone()
     assert before is not None
-    assert before["last_seen"] == first_seen
+    assert before["last_seen"] == "2026-11-30T21:11:00.000000Z"
     sightings_before = int(before["sightings"])
 
     # Idle re-sight without thread observations (known-generation path).
@@ -296,7 +296,7 @@ def test_p1_2_known_generation_skips_thread_obs_restamp(tmp_path: Path) -> None:
         """,
         ("C09J9G50PSQ", tts),
     ).fetchone()
-    assert after["last_seen"] == first_seen
+    assert after["last_seen"] == "2026-11-30T21:11:00.000000Z"
     assert int(after["sightings"]) == sightings_before
     repo.close()
 
@@ -321,7 +321,7 @@ def test_p1_3_whats_new_uses_ingested_at_not_first_seen(tmp_path: Path) -> None:
         "SELECT first_seen, ingested_at FROM messages WHERE ts=?",
         ("1795443569.208079",),
     ).fetchone()
-    assert row["first_seen"] == capture_time
+    assert row["first_seen"] == "2026-12-03T09:12:01.000000Z"
     assert row["ingested_at"] == write_time
 
     # Filtering on first_seen would miss this; ingested_at must surface it.
@@ -706,10 +706,12 @@ def test_v10_migration_normalizes_bare_iso_timestamps(tmp_path: Path) -> None:
         "issue23_normalize_iso_frac_v10",
         "issue23_normalize_iso_frac_v10_safe",
         "issue23_normalize_iso_frac_v10_safe2",
+        "issue23_normalize_iso_frac_v10_safe3",
     ):
         repo._conn.execute("DELETE FROM meta WHERE key=?", (key,))  # noqa: SLF001
     # Bare row + already-padded collision on the same PK stem, plus a snapshot.
     # Bare first_seen would lexically beat padded .000001 if compared unpadded.
+    # Bare has concrete (rc,lr); padded has NULL rc — merge must keep bare evidence.
     repo._conn.execute(  # noqa: SLF001
         """
         INSERT INTO thread_observations(
@@ -719,7 +721,7 @@ def test_v10_migration_normalizes_bare_iso_timestamps(tmp_path: Path) -> None:
           (?, ?, 12, '1795444241.229239', NULL,
            '2026-12-03T13:26:17Z', 'redux.messages',
            '2026-12-03T13:26:17Z', '2026-12-03T13:26:17Z', 2),
-          (?, ?, 12, '1795444241.229239', NULL,
+          (?, ?, NULL, NULL, NULL,
            '2026-12-03T13:26:17.000000Z', 'redux.messages',
            '2026-12-03T13:26:17.000001Z', '2026-12-03T13:26:18.000000Z', 3)
         """,
@@ -747,10 +749,11 @@ def test_v10_migration_normalizes_bare_iso_timestamps(tmp_path: Path) -> None:
     repo.close()
 
     migrated = SqliteRepository(db)
-    assert migrated.get_meta("issue23_normalize_iso_frac_v10_safe2") == "1"
+    assert migrated.get_meta("issue23_normalize_iso_frac_v10_safe3") == "1"
     rows = migrated._conn.execute(  # noqa: SLF001
         """
-        SELECT observed_at, first_seen, last_seen, sightings FROM thread_observations
+        SELECT observed_at, first_seen, last_seen, sightings, reply_count, latest_reply
+        FROM thread_observations
         WHERE channel_id=? AND thread_ts=? AND source='redux.messages'
         """,
         ("C09J9G50PSQ", tts),
@@ -762,6 +765,8 @@ def test_v10_migration_normalizes_bare_iso_timestamps(tmp_path: Path) -> None:
     assert row["first_seen"] == "2026-12-03T13:26:17.000000Z"
     assert row["last_seen"] == "2026-12-03T13:26:18.000000Z"
     assert int(row["sightings"]) >= 5
+    assert int(row["reply_count"]) == 12
+    assert row["latest_reply"] == "1795444241.229239"
     assert row["observed_at"] < "2026-12-03T13:26:17.000001Z"
     kids = migrated._conn.execute(  # noqa: SLF001
         """

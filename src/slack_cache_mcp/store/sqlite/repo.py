@@ -1190,9 +1190,9 @@ class SqliteRepository:
         sightings keys): merge into the padded row when both forms exist, then
         delete the bare row. Also normalizes snapshot times and repairs any
         ``first_seen > last_seen`` inversions left by mixed-format coalescing.
-        Idempotent via meta flag ``issue23_normalize_iso_frac_v10_safe2``.
+        Idempotent via meta flag ``issue23_normalize_iso_frac_v10_safe3``.
         """
-        if self.get_meta("issue23_normalize_iso_frac_v10_safe2") == "1":
+        if self.get_meta("issue23_normalize_iso_frac_v10_safe3") == "1":
             return 0
 
         total = 0
@@ -1247,6 +1247,7 @@ class SqliteRepository:
             ).rowcount
 
         for k, v in (
+            ("issue23_normalize_iso_frac_v10_safe3", "1"),
             ("issue23_normalize_iso_frac_v10_safe2", "1"),
             ("issue23_normalize_iso_frac_v10_safe", "1"),
             ("issue23_normalize_iso_frac_v10", "1"),
@@ -1275,8 +1276,12 @@ class SqliteRepository:
             """
             SELECT b.channel_id, b.thread_ts, b.observed_at, b.source,
                    b.first_seen, b.last_seen, b.sightings,
+                   b.reply_count AS b_rc, b.latest_reply AS b_lr,
+                   b.reply_users_json AS b_ru,
                    p.observed_at AS padded_oa,
-                   p.first_seen AS p_first, p.last_seen AS p_last, p.sightings AS p_sightings
+                   p.first_seen AS p_first, p.last_seen AS p_last, p.sightings AS p_sightings,
+                   p.reply_count AS p_rc, p.latest_reply AS p_lr,
+                   p.reply_users_json AS p_ru
             FROM thread_observations b
             JOIN thread_observations p
               ON p.channel_id=b.channel_id AND p.thread_ts=b.thread_ts AND p.source=b.source
@@ -1297,17 +1302,44 @@ class SqliteRepository:
                 _pad_bare_iso_z(str(row["last_seen"] or bare_oa)),
                 _pad_bare_iso_z(str(row["p_last"] or padded_oa)),
             )
-            sg = max(1, int(row["sightings"] or 1)) + max(1, int(row["p_sightings"] or 1))
+            bare_sg = max(1, int(row["sightings"] or 1))
+            pad_sg = max(1, int(row["p_sightings"] or 1))
+            sg = bare_sg + pad_sg
+            # Preserve observation evidence: prefer a complete (rc, lr) pair;
+            # never invent a chimera by cross-filling from both sides.
+            b_rc, b_lr, b_ru = row["b_rc"], row["b_lr"], row["b_ru"]
+            p_rc, p_lr, p_ru = row["p_rc"], row["p_lr"], row["p_ru"]
+            bare_complete = b_rc is not None and bool(b_lr)
+            pad_complete = p_rc is not None and bool(p_lr)
+            if pad_complete and not bare_complete:
+                m_rc, m_lr, m_ru = p_rc, p_lr, p_ru
+            elif bare_complete and not pad_complete:
+                m_rc, m_lr, m_ru = b_rc, b_lr, b_ru
+            elif bare_complete and pad_complete:
+                m_rc, m_lr, m_ru = p_rc, p_lr, p_ru or b_ru
+            else:
+                m_rc = p_rc if p_rc is not None else b_rc
+                m_lr = p_lr if p_lr else b_lr
+                m_ru = p_ru if p_ru else b_ru
+                # Reject cross-fill chimera when each side supplies a different field.
+                if (b_rc is not None and p_rc is None and b_lr is None and p_lr) or (
+                    p_rc is not None and b_rc is None and p_lr is None and b_lr
+                ):
+                    m_rc, m_lr, m_ru = p_rc, p_lr, p_ru
             self._conn.execute(
                 """
                 UPDATE thread_observations
-                SET first_seen=?, last_seen=?, sightings=?
+                SET first_seen=?, last_seen=?, sightings=?,
+                    reply_count=?, latest_reply=?, reply_users_json=?
                 WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
                 """,
                 (
                     fs,
                     ls,
                     sg,
+                    m_rc,
+                    m_lr,
+                    m_ru,
                     row["channel_id"],
                     row["thread_ts"],
                     padded_oa,
@@ -1315,6 +1347,7 @@ class SqliteRepository:
                 ),
             )
             # Remap child sightings from bare run key to padded, merging counts.
+            remapped_kids = 0
             if {"run_observed_at", "sighting_at", "sighting_count"} <= {
                 c[1]
                 for c in self._conn.execute(
@@ -1351,6 +1384,7 @@ class SqliteRepository:
                             cnt,
                         ),
                     )
+                    remapped_kids += 1
                 self._conn.execute(
                     """
                     DELETE FROM thread_observation_sightings
@@ -1358,6 +1392,28 @@ class SqliteRepository:
                     """,
                     (row["channel_id"], row["thread_ts"], row["source"], bare_oa),
                 )
+                # Bare aggregate with no children: seed a child so coalescing
+                # does not lose the bare run's sighting mass.
+                if remapped_kids == 0 and bare_sg > 0:
+                    self._conn.execute(
+                        """
+                        INSERT INTO thread_observation_sightings(
+                          channel_id, thread_ts, source, run_observed_at,
+                          sighting_at, sighting_count
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(channel_id, thread_ts, source, run_observed_at, sighting_at)
+                        DO UPDATE SET
+                          sighting_count = sighting_count + excluded.sighting_count
+                        """,
+                        (
+                            row["channel_id"],
+                            row["thread_ts"],
+                            row["source"],
+                            padded_oa,
+                            fs,
+                            bare_sg,
+                        ),
+                    )
             self._conn.execute(
                 """
                 DELETE FROM thread_observations
@@ -1921,6 +1977,7 @@ class SqliteRepository:
         max_merge_on_conflict: bool = False,
     ) -> str:
         """Coalesce adjacent identical observations in O(1) or split runs losslessly."""
+        observed_at = _pad_bare_iso_z(observed_at)
 
         def _norm_sig(
             rc: int | None, lr: str | None, ru: str | None
@@ -5976,6 +6033,8 @@ class SqliteRepository:
         last_seen: str,
         commit: bool = True,
     ) -> None:
+        first_seen = _pad_bare_iso_z(first_seen)
+        last_seen = _pad_bare_iso_z(last_seen)
         unknown = {"", "1970-01-01T00:00:00Z", _EPOCH_SEEN_AT}
         # Ignore unknown incoming bounds; also treat stored epoch as unknown.
         use_first = first_seen not in unknown
@@ -6462,6 +6521,9 @@ class SqliteRepository:
         )
 
         write_time = ingested_at or _utc_now()
+        # Keep write-path stamps in the padded ISO family so sync/legacy payloads
+        # cannot reintroduce bare ``…:SSZ`` after the one-shot normalize migration.
+        seen_at = _pad_bare_iso_z(seen_at)
         # Ensure the snapshot row exists before any sighting references it (P2-4).
         if write_sighting and snapshot_id:
             self._ensure_snapshot_for_sighting(snapshot_id, device_id)
