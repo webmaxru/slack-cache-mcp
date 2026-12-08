@@ -17,6 +17,7 @@ from slack_cache_mcp.store.sqlite.repo import (
     _dump_field_hlcs,
     _hlc_dominates,
     _load_field_hlcs,
+    _pad_bare_iso_z,
 )
 from slack_cache_mcp.sync.outbox import payload_sha256
 
@@ -286,12 +287,12 @@ def _apply_message_version(
         latest_reply=payload.get("latest_reply"),
         reply_users=list(payload.get("reply_users") or []),
     )
-    first_seen = str(payload.get("first_seen") or "")
-    last_seen = str(payload.get("last_seen") or first_seen or "")
+    first_seen = _pad_bare_iso_z(str(payload.get("first_seen") or ""))
+    last_seen = _pad_bare_iso_z(str(payload.get("last_seen") or first_seen or ""))
     # Prefer real bounds when present; avoid inventing 1970 when both missing —
     # sightings later repair version timestamps via merge_version_sighting_times.
     # ingest_observation skips thread_observations when seen_at is the epoch sentinel.
-    seen_at = last_seen or first_seen or "1970-01-01T00:00:00Z"
+    seen_at = _pad_bare_iso_z(last_seen or first_seen or "1970-01-01T00:00:00Z")
     repo.ingest_observation(
         obs,
         device_id=device_id,
@@ -657,8 +658,12 @@ def _apply_sighting(
     payload_device = str(payload.get("device_id") or "")
     if payload_device != authenticated_device_id:
         raise ValueError("sighting payload device_id does not match authenticated sender")
-    first_seen = str(payload.get("first_seen") or payload.get("last_seen") or "")
-    last_seen = str(payload.get("last_seen") or payload.get("first_seen") or "")
+    first_seen = _pad_bare_iso_z(
+        str(payload.get("first_seen") or payload.get("last_seen") or "")
+    )
+    last_seen = _pad_bare_iso_z(
+        str(payload.get("last_seen") or payload.get("first_seen") or "")
+    )
     if not last_seen:
         raise ValueError("sighting payload missing last_seen/first_seen")
     channel_id = str(payload["channel_id"])

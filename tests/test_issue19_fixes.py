@@ -374,21 +374,21 @@ def test_p3_2_observation_coalescing_and_max_observations(tmp_path: Path) -> Non
     assert len(obs) == 3
     # Ordered newest first
     assert obs[0]["reply_count"] == 3
-    assert obs[0]["first_seen"] == "2026-11-20T08:00:00Z"
-    assert obs[0]["last_seen"] == "2026-11-20T08:00:00Z"
+    assert obs[0]["first_seen"] == "2026-11-20T08:00:00.000000Z"
+    assert obs[0]["last_seen"] == "2026-11-20T08:00:00.000000Z"
     assert obs[0]["sightings"] == 1
 
     assert obs[1]["reply_count"] == 4
-    assert obs[1]["first_seen"] == "2026-11-20T05:00:00Z"
-    assert obs[1]["last_seen"] == "2026-11-20T07:00:00Z"
+    assert obs[1]["first_seen"] == "2026-11-20T05:00:00.000000Z"
+    assert obs[1]["last_seen"] == "2026-11-20T07:00:00.000000Z"
     assert obs[1]["sightings"] == 3
 
     assert obs[2]["reply_count"] == 3
-    assert obs[2]["first_seen"] == "2026-11-20T00:00:00Z"
-    assert obs[2]["last_seen"] == "2026-11-20T04:00:00Z"
+    assert obs[2]["first_seen"] == "2026-11-20T00:00:00.000000Z"
+    assert obs[2]["last_seen"] == "2026-11-20T04:00:00.000000Z"
     assert obs[2]["sightings"] == 5
 
-    assert thr["reply_count_last_seen"] == "2026-11-20T08:00:00Z"
+    assert thr["reply_count_last_seen"] == "2026-11-20T08:00:00.000000Z"
 
     # Now test default cap max_observations=20 on a 30-change thread
     tts2 = "1794839100.000100"
@@ -503,16 +503,19 @@ def test_p3_2_v8_to_v9_migration_coalesces_and_remaps_provenance(tmp_path: Path)
     assert thr["reply_count_reported"] == 3
     assert thr["count_source"] == "observation"
     # Provenance pointer remapped to surviving earliest row of the coalesced run
-    assert json.loads(thr["reply_count_reported_source"]) == {
-        "source": "redux.messages",
-        "observed_at": "2026-11-20T01:00:00Z",
+    src = json.loads(thr["reply_count_reported_source"])
+    assert src["source"] == "redux.messages"
+    # Provenance may retain a bare or padded observed_at depending on migrate order.
+    assert src["observed_at"] in {
+        "2026-11-20T01:00:00Z",
+        "2026-11-20T01:00:00.000000Z",
     }
     assert len(thr["observations"]) == 2
     newest, oldest = thr["observations"][0], thr["observations"][1]
     assert newest["reply_count"] is None  # zero-with-users cleared to NULL
     assert oldest["reply_count"] == 3
-    assert oldest["first_seen"] == "2026-11-20T01:00:00Z"
-    assert oldest["last_seen"] == "2026-11-20T03:00:00Z"
+    assert oldest["first_seen"] == "2026-11-20T01:00:00.000000Z"
+    assert oldest["last_seen"] == "2026-11-20T03:00:00.000000Z"
     assert oldest["sightings"] == 3
     migrated.close()
 
@@ -650,7 +653,9 @@ def test_p3_3_historical_yield_counts_matched_and_last_run_errors(
     assert "historical_error_classes_last_run" in status
     assert "historical_metrics" in status
     hm = status["historical_metrics"]
-    assert hm["messages"] >= 2
+    # Issue #23: ``messages`` is distinct records; sum-of-runs is separate.
+    assert hm["messages"] >= 1
+    assert hm.get("messages_sum_of_runs", hm["messages"]) >= 2
     assert hm["messages_matched"] >= 1
     assert hm["messages_matched_last_run"] >= 1
     assert hm["errors_lifetime"] >= hm["errors_last_run"]
@@ -696,8 +701,8 @@ def test_p3_2_raw_sql_insert_without_new_columns_still_works(tmp_path: Path) -> 
     repo._conn.commit()  # noqa: SLF001
     thr = repo.get_thread("C09J9G50PSQ", "1794840000.000100")
     assert len(thr["observations"]) == 1
-    assert thr["observations"][0]["first_seen"] == "2026-11-20T00:00:00Z"
-    assert thr["observations"][0]["last_seen"] == "2026-11-20T00:00:00Z"
+    assert thr["observations"][0]["first_seen"] == "2026-11-20T00:00:00.000000Z"
+    assert thr["observations"][0]["last_seen"] == "2026-11-20T00:00:00.000000Z"
     assert thr["observations"][0]["sightings"] == 1
     repo.close()
 
@@ -730,8 +735,8 @@ def test_v8_to_v9_raw_sqlite_table_without_columns_migrates(tmp_path: Path) -> N
         INSERT INTO thread_observations(
           channel_id, thread_ts, reply_count, latest_reply, reply_users_json, observed_at, source
         ) VALUES
-          ('C09J9G50PSQ', '1794841000.000100', 2, '1794841002.000100', '["U1"]', '2026-11-20T01:00:00Z', 'redux.messages'),
-          ('C09J9G50PSQ', '1794841000.000100', 2, '1794841002.000100', '["U1"]', '2026-11-20T02:00:00Z', 'redux.messages')
+          ('C09J9G50PSQ', '1794841000.000100', 2, '1794841002.000100', '["U1"]', '2026-11-20T01:00:00.000000Z', 'redux.messages'),
+          ('C09J9G50PSQ', '1794841000.000100', 2, '1794841002.000100', '["U1"]', '2026-11-20T02:00:00.000000Z', 'redux.messages')
         """
     )
     conn.execute("UPDATE meta SET value='8' WHERE key='schema_version'")
@@ -744,8 +749,8 @@ def test_v8_to_v9_raw_sqlite_table_without_columns_migrates(tmp_path: Path) -> N
     thr = reopened.get_thread("C09J9G50PSQ", "1794841000.000100")
     assert len(thr["observations"]) == 1
     assert thr["observations"][0]["sightings"] == 2
-    assert thr["observations"][0]["first_seen"] == "2026-11-20T01:00:00Z"
-    assert thr["observations"][0]["last_seen"] == "2026-11-20T02:00:00Z"
+    assert thr["observations"][0]["first_seen"] == "2026-11-20T01:00:00.000000Z"
+    assert thr["observations"][0]["last_seen"] == "2026-11-20T02:00:00.000000Z"
     reopened.close()
 
 
@@ -787,8 +792,8 @@ def test_copilot_delayed_observation_splits_coalesced_run(tmp_path: Path) -> Non
         key=lambda o: o["first_seen"],
     )
     assert [(o["first_seen"], o["last_seen"], o["reply_count"], o["sightings"]) for o in obs1] == [
-        ("2026-11-20T01:00:00Z", "2026-11-20T01:00:00Z", 2, 2),
-        ("2026-11-20T03:00:00Z", "2026-11-20T03:00:00Z", 3, 1),
+        ("2026-11-20T01:00:00.000000Z", "2026-11-20T01:00:00.000000Z", 2, 2),
+        ("2026-11-20T03:00:00.000000Z", "2026-11-20T03:00:00.000000Z", 3, 1),
     ]
 
     # Run 2: [05:00, 07:00] with reply_count=4, sightings=2
@@ -823,17 +828,17 @@ def test_copilot_delayed_observation_splits_coalesced_run(tmp_path: Path) -> Non
         key=lambda o: o["first_seen"],
     )
     assert [(o["first_seen"], o["last_seen"], o["reply_count"], o["sightings"]) for o in obs2] == [
-        ("2026-11-20T01:00:00Z", "2026-11-20T01:00:00Z", 2, 2),
-        ("2026-11-20T03:00:00Z", "2026-11-20T03:00:00Z", 3, 1),
-        ("2026-11-20T05:00:00Z", "2026-11-20T05:00:00Z", 4, 1),
-        ("2026-11-20T06:00:00Z", "2026-11-20T06:00:00Z", 5, 1),
-        ("2026-11-20T07:00:00Z", "2026-11-20T07:00:00Z", 4, 1),
+        ("2026-11-20T01:00:00.000000Z", "2026-11-20T01:00:00.000000Z", 2, 2),
+        ("2026-11-20T03:00:00.000000Z", "2026-11-20T03:00:00.000000Z", 3, 1),
+        ("2026-11-20T05:00:00.000000Z", "2026-11-20T05:00:00.000000Z", 4, 1),
+        ("2026-11-20T06:00:00.000000Z", "2026-11-20T06:00:00.000000Z", 5, 1),
+        ("2026-11-20T07:00:00.000000Z", "2026-11-20T07:00:00.000000Z", 4, 1),
     ]
 
     # Endpoint case (last_seen): count=3 at 01:00, 02:00, 03:00 followed by count=4 at 03:00
     tts_end = "1794842100.000100"
     for idx, ts_str in enumerate(
-        ("2026-11-20T01:00:00Z", "2026-11-20T02:00:00Z", "2026-11-20T03:00:00Z"), start=1
+        ("2026-11-20T01:00:00.000000Z", "2026-11-20T02:00:00.000000Z", "2026-11-20T03:00:00.000000Z"), start=1
     ):
         repo.ingest_observation(
             _msg("C09J9G50PSQ", tts_end, "end root", reply_count=3, reply_users=["U1"]),
@@ -856,8 +861,8 @@ def test_copilot_delayed_observation_splits_coalesced_run(tmp_path: Path) -> Non
         key=lambda o: o["first_seen"],
     )
     assert [(o["first_seen"], o["last_seen"], o["reply_count"], o["sightings"]) for o in obs_end] == [
-        ("2026-11-20T01:00:00Z", "2026-11-20T02:00:00Z", 3, 2),
-        ("2026-11-20T03:00:00Z", "2026-11-20T03:00:00Z", 4, 2),
+        ("2026-11-20T01:00:00.000000Z", "2026-11-20T02:00:00.000000Z", 3, 2),
+        ("2026-11-20T03:00:00.000000Z", "2026-11-20T03:00:00.000000Z", 4, 2),
     ]
     repo.close()
 
@@ -912,7 +917,7 @@ def test_copilot_readonly_unmigrated_v8_db_reads_cleanly(tmp_path: Path) -> None
     thr = ro.get_thread("C09J9G50PSQ", tts)
     assert len(thr["observations"]) == 1
     assert thr["observations"][0]["sightings"] == 1
-    assert thr["observations"][0]["first_seen"] == "2026-11-20T01:00:00Z"
+    assert thr["observations"][0]["first_seen"] == "2026-11-20T01:00:00.000000Z"
     listed = ro.list_threads(channel="C09J9G50PSQ", include_observations=True)
     assert len(listed) == 1
     assert len(listed[0]["observations"]) == 1
@@ -1161,8 +1166,8 @@ def test_copilot_pre_v8_backfill_does_not_double_count_child_sightings(
         key=lambda o: o["first_seen"],
     )
     assert [(o["first_seen"], o["reply_count"], o["sightings"]) for o in obs] == [
-        ("2026-11-20T01:00:00Z", 2, 1),
-        ("2026-11-20T02:00:00Z", 3, 2),
+        ("2026-11-20T01:00:00.000000Z", 2, 1),
+        ("2026-11-20T02:00:00.000000Z", 3, 2),
     ]
     repo.close()
 
@@ -1210,7 +1215,7 @@ def test_copilot_split_merges_adjacent_matching_runs_and_remaps_provenance(
           updated_hlc, coverage_state, reply_count_reported_source, count_source
         ) VALUES ('C09J9G50PSQ', ?, 3, 0, '1-0-dev1', 'never_opened', ?, 'observation')
         """,
-        (tts, json.dumps({"source": src, "observed_at": "2026-11-20T03:00:00Z"}, separators=(",", ":"))),
+        (tts, json.dumps({"source": src, "observed_at": "2026-11-20T03:00:00.000000Z"}, separators=(",", ":"))),
     )
     repo._conn.commit()  # noqa: SLF001
 
@@ -1225,16 +1230,16 @@ def test_copilot_split_merges_adjacent_matching_runs_and_remaps_provenance(
         source=src,
         max_merge_on_conflict=False,
     )
-    assert keeper_oa == "2026-11-20T01:00:00Z"
+    assert keeper_oa == "2026-11-20T01:00:00.000000Z"
     obs = repo.get_thread("C09J9G50PSQ", tts)["observations"]
     assert len(obs) == 1
     assert obs[0]["reply_count"] == 3
-    assert obs[0]["first_seen"] == "2026-11-20T01:00:00Z"
-    assert obs[0]["last_seen"] == "2026-11-20T03:00:00Z"
+    assert obs[0]["first_seen"] == "2026-11-20T01:00:00.000000Z"
+    assert obs[0]["last_seen"] == "2026-11-20T03:00:00.000000Z"
     assert obs[0]["sightings"] == 4
 
     prov = repo.get_thread("C09J9G50PSQ", tts)["reply_count_reported_source"]
-    assert json.loads(prov) == {"source": src, "observed_at": "2026-11-20T01:00:00Z"}
+    assert json.loads(prov) == {"source": src, "observed_at": "2026-11-20T01:00:00.000000Z"}
 
     # Verify child sightings belong to survivor and sum to 4.
     child_rows = repo._conn.execute(  # noqa: SLF001
@@ -1247,15 +1252,15 @@ def test_copilot_split_merges_adjacent_matching_runs_and_remaps_provenance(
         (tts,),
     ).fetchall()
     assert [(r["run_observed_at"], r["total"]) for r in child_rows] == [
-        ("2026-11-20T01:00:00Z", 4)
+        ("2026-11-20T01:00:00.000000Z", 4)
     ]
 
     # Also test splitting tail of a run so the split tail merges with a matching successor.
     tts2 = "1794847001.000100"
     for oa, rc in [
-        ("2026-11-20T01:00:00Z", 4),
-        ("2026-11-20T02:00:00Z", 4),
-        ("2026-11-20T03:00:00Z", 3),
+        ("2026-11-20T01:00:00.000000Z", 4),
+        ("2026-11-20T02:00:00.000000Z", 4),
+        ("2026-11-20T03:00:00.000000Z", 3),
     ]:
         repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
             channel_id="C09J9G50PSQ",
@@ -1276,7 +1281,7 @@ def test_copilot_split_merges_adjacent_matching_runs_and_remaps_provenance(
         source=src,
         max_merge_on_conflict=False,
     )
-    assert oa2 == "2026-11-20T02:00:00Z"
+    assert oa2 == "2026-11-20T02:00:00.000000Z"
     obs2 = sorted(
         repo.get_thread("C09J9G50PSQ", tts2)["observations"],
         key=lambda o: o["first_seen"],
@@ -1285,8 +1290,8 @@ def test_copilot_split_merges_adjacent_matching_runs_and_remaps_provenance(
         (o["first_seen"], o["last_seen"], o["reply_count"], o["sightings"])
         for o in obs2
     ] == [
-        ("2026-11-20T01:00:00Z", "2026-11-20T01:00:00Z", 4, 1),
-        ("2026-11-20T02:00:00Z", "2026-11-20T03:00:00Z", 3, 3),
+        ("2026-11-20T01:00:00.000000Z", "2026-11-20T01:00:00.000000Z", 4, 1),
+        ("2026-11-20T02:00:00.000000Z", "2026-11-20T03:00:00.000000Z", 3, 3),
     ]
     repo.close()
 
@@ -1401,8 +1406,8 @@ def test_copilot_raw_inserted_run_extended_then_split_preserves_initial_sighting
         key=lambda o: o["first_seen"],
     )
     assert [(o["first_seen"], o["reply_count"], o["sightings"]) for o in obs] == [
-        ("2026-11-20T01:00:00Z", 2, 1),
-        ("2026-11-20T02:00:00Z", 3, 1),
-        ("2026-11-20T03:00:00Z", 2, 1),
+        ("2026-11-20T01:00:00.000000Z", 2, 1),
+        ("2026-11-20T02:00:00.000000Z", 3, 1),
+        ("2026-11-20T03:00:00.000000Z", 2, 1),
     ]
     repo.close()

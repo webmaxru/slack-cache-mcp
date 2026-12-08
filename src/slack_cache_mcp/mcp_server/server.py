@@ -331,7 +331,11 @@ def build_server(
         workspace: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
-        """Messages first seen since a watermark (default: last call)."""
+        """Messages ingested since a watermark (default: last call).
+
+        Filters on write-time ``ingested_at`` / seq cursor, not capture-time
+        ``first_seen``, so vault/IDB backfills appear for incremental clients.
+        """
         with repo.read_txn():
             return repo.whats_new(
                 since=since,

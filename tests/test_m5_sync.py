@@ -57,7 +57,7 @@ def test_device_identity_persists(tmp_path: Path) -> None:
 
 def test_schema_version_has_sync_cursors(tmp_path: Path) -> None:
     repo = SqliteRepository(tmp_path / "a.db")
-    assert SCHEMA_VERSION >= "5"
+    assert int(SCHEMA_VERSION) >= 5
     row = repo._conn.execute(  # noqa: SLF001
         "SELECT name FROM sqlite_master WHERE type='table' AND name='sync_cursors'"
     ).fetchone()

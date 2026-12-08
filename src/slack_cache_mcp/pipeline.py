@@ -45,8 +45,51 @@ from slack_cache_mcp.store.sqlite.repo import SqliteRepository
 from slack_cache_mcp.vault.store import VaultStore
 
 
+def _format_iso_z(dt: datetime) -> str:
+    """UTC ISO-8601 with always-padded 6-digit fractional seconds.
+
+    Bare ``…:17Z`` sorts *after* ``…:17.000001Z`` lexicographically, so every
+    persisted observation timestamp must use the same fractional form.
+    """
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
+
+
 def _utc_now() -> str:
-    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return _format_iso_z(datetime.now(UTC).replace(microsecond=0))
+
+
+def _ordered_seen_at(base_seen_at: str, order_key: int) -> str:
+    """Derive a distinct, order-preserving ISO-8601 seen_at from a dense rank.
+
+    Keeps historical observation runs separable by IDB sequence order
+    (issue #23 P2-2) without inventing far-future capture times. ``order_key``
+    must be a dense rank (0, 1, 2, …) assigned after sorting by raw IDB seq —
+    not the raw LevelDB sequence itself.
+
+    Always emits a 6-digit fractional second so lexical order matches numeric
+    order and stays compatible with ``_utc_now()`` (same format family).
+    """
+    from datetime import timedelta
+
+    rank = max(0, int(order_key or 0))
+    try:
+        dt = datetime.fromisoformat(base_seen_at.replace("Z", "+00:00"))
+    except ValueError:
+        return base_seen_at
+    ordered = dt.replace(microsecond=0) + timedelta(microseconds=rank)
+    return _format_iso_z(ordered)
+
+
+def _hist_dense_rank_plan(
+    items: list[tuple[int, str]],
+) -> list[tuple[int, str, int]]:
+    """Sort ``(idb_seq, kind)`` pairs and assign dense ranks (0..n-1).
+
+    Used by historical harvest and regression tests so state and standalone
+    message records share one global IDB order.
+    """
+    ordered = sorted(items, key=lambda item: item[0])
+    return [(seq, kind, rank) for rank, (seq, kind) in enumerate(ordered)]
 
 
 def _source_id(device_id: str, path: Path) -> str:
@@ -268,15 +311,23 @@ def _record_sightings_from_state(
     state_sha256: str,
     seen_at: str,
     hlc: HLC,
-) -> tuple[int, dict[str, int]]:
-    """Extract messages and upsert sightings (used for new and known state generations)."""
+    record_thread_observations: bool = True,
+) -> tuple[int, dict[str, int], dict[str, int]]:
+    """Extract messages and upsert sightings (used for new and known state generations).
+
+    For known generations, pass ``record_thread_observations=False`` so thread
+    observation ``last_seen`` / sightings are not re-stamped (issue #23 P1-2).
+    """
     _ws, channels, _users, _files, messages, _reactions, _saved = redux.extract_all(clean)
     _channels, messages = _filter_dms(channels, messages, capture_dms=capture_dms)
     if edge_mode:
         _tag_edge_observations(messages)
     ingested = 0
     by_source: dict[str, int] = {}
+    extras: dict[str, int] = {"messages_new": 0, "messages_matched": 0}
+    # One transaction per state so readers never see a half-applied cycle (P2-1).
     for obs in messages:
+        existed = repo.has_message(obs.channel_id, obs.ts)
         if repo.ingest_observation(
             obs,
             device_id=device_id,
@@ -284,13 +335,20 @@ def _record_sightings_from_state(
             state_sha256=state_sha256,
             seen_at=seen_at,
             hlc=hlc.now(),
+            commit=False,
+            record_thread_observations=record_thread_observations,
         ):
             ingested += 1
             by_source[obs.source] = by_source.get(obs.source, 0) + 1
         else:
             # Version already known — sighting still recorded; count provenance bumps.
             by_source[obs.source] = by_source.get(obs.source, 0)
-    return ingested, by_source
+        if existed:
+            extras["messages_matched"] = extras.get("messages_matched", 0) + 1
+        else:
+            extras["messages_new"] = extras.get("messages_new", 0) + 1
+    repo._conn.commit()  # noqa: SLF001 — end per-state transaction
+    return ingested, by_source, extras
 
 
 def _ingest_profile(
@@ -410,8 +468,10 @@ def _ingest_profile(
                 if repo.has_state_generation(sha):
                     repo.touch_state_generation(sha, seen_at)
                     skipped_known += 1
-                    # Still record multi-source sightings (desktop vs Edge provenance).
-                    n_new, by_src = _record_sightings_from_state(
+                    # Presence / multi-source sightings only — do not re-stamp
+                    # thread observations or extend their last_seen (P1-2).
+                    force_rederive = repo.get_meta("issue23_needs_observation_rederive") == "1"
+                    n_new, by_src, extra = _record_sightings_from_state(
                         repo=repo,
                         clean=clean,
                         edge_mode=edge_mode,
@@ -421,11 +481,20 @@ def _ingest_profile(
                         state_sha256=sha,
                         seen_at=seen_at,
                         hlc=hlc,
+                        record_thread_observations=force_rederive,
                     )
                     messages_ingested += n_new
                     for src_name, n in by_src.items():
                         if n:
                             _bump(src_name, messages=n)
+                    primary_src = next(iter(by_src), "redux.messages")
+                    ext = yield_extras.setdefault(primary_src, {})
+                    ext["messages_new"] = int(ext.get("messages_new", 0)) + int(
+                        extra.get("messages_new", 0)
+                    )
+                    ext["messages_matched"] = int(ext.get("messages_matched", 0)) + int(
+                        extra.get("messages_matched", 0)
+                    )
                     continue
 
                 generations_new += 1
@@ -475,6 +544,7 @@ def _ingest_profile(
                     repo.upsert_saved_item(item, seen_at)
                     _bump("redux.saved", saved_items=1)
                 for obs in messages:
+                    existed_msg = repo.has_message(obs.channel_id, obs.ts)
                     if repo.ingest_observation(
                         obs,
                         device_id=device_id,
@@ -482,9 +552,18 @@ def _ingest_profile(
                         state_sha256=sha,
                         seen_at=seen_at,
                         hlc=hlc.now(),
+                        commit=False,
                     ):
                         messages_ingested += 1
                         _bump(obs.source, messages=1)
+                    else:
+                        _bump(obs.source, messages=0)
+                    ext = yield_extras.setdefault(obs.source, {})
+                    if existed_msg:
+                        ext["messages_matched"] = int(ext.get("messages_matched", 0)) + 1
+                    else:
+                        ext["messages_new"] = int(ext.get("messages_new", 0)) + 1
+                repo._conn.commit()  # noqa: SLF001 — per-state transaction (P2-1)
 
                 suspected_marked += _apply_coverage_and_suspected(
                     repo,
@@ -517,6 +596,10 @@ def _ingest_profile(
                 hist_err = 0
                 hist_hard_err = 0
                 canvas_rows: list[Any] = []
+                # Buffer Redux states / lone messages into one stream, sort by
+                # IDB seq, then assign dense ranks so global order is preserved
+                # across record types (issue #23 P2-2 / Copilot).
+                hist_ingest_recs: list[tuple[int, str, Any, dict[str, Any]]] = []
                 for rec in backend.iter_records(include_deleted=True):
                     if rec.error:
                         hist_err += 1
@@ -543,134 +626,155 @@ def _ingest_profile(
                     if isinstance(val_obj, dict) and (
                         "messages" in val_obj or "bootData" in val_obj
                     ):
-                        # Full Redux state found inline/historical — extract; always record sightings
                         clean = sanitize(val_obj)
                         assert isinstance(clean, dict)
-                        sha = _state_sha(clean)
-                        known = repo.has_state_generation(sha)
-                        if known:
-                            repo.touch_state_generation(sha, seen_at)
-                            skipped_known += 1
-                        ws, channels, users, files, messages, reactions, saved = redux.extract_all(
-                            clean
+                        hist_ingest_recs.append(
+                            (max(0, int(rec.seq or 0)), "state", rec, clean)
                         )
-                        if ws.workspace_key in teams:
-                            t = teams[ws.workspace_key]
-                            ws.name = ws.name or t.get("name")
-                            ws.domain = ws.domain or t.get("domain")
-                        if ws.workspace_key in root_ws:
-                            t = root_ws[ws.workspace_key]
-                            ws.name = ws.name or t.get("name")
-                            ws.domain = ws.domain or t.get("domain")
-                        channels, messages = _filter_dms(
-                            channels, messages, capture_dms=settings.capture_dms
+                    elif isinstance(val_obj, dict) and redux.is_message(val_obj):
+                        hist_ingest_recs.append(
+                            (max(0, int(rec.seq or 0)), "message", rec, val_obj)
                         )
-                        if not known:
-                            repo.insert_state_generation(
-                                sha,
-                                ws.workspace_key,
-                                ws.self_user_id,
-                                None,
-                                snapshot_id,
-                                seen_at,
-                                vault_path=None,
-                            )
-                            generations_new += 1
-                        is_live_idb = rec.state == "live"
-                        rev_rank = (
-                            (1_000_000_000_000 if is_live_idb else 0)
-                            + max(0, int(rec.seq or 0))
+
+                hist_ingest_recs.sort(key=lambda item: item[0])
+                rank_plan = _hist_dense_rank_plan(
+                    [(seq, kind) for seq, kind, _rec, _payload in hist_ingest_recs]
+                )
+                force_rederive = repo.get_meta("issue23_needs_observation_rederive") == "1"
+
+                for (idb_seq, kind, rec, payload), (_seq, _kind, dense_rank) in zip(
+                    hist_ingest_recs, rank_plan, strict=True
+                ):
+                    hist_seen = _ordered_seen_at(seen_at, dense_rank)
+                    if kind == "message":
+                        cid = payload.get("channel")
+                        if not cid:
+                            continue
+                        hist_obs = redux.observation_from_message(
+                            payload,
+                            channel_id=str(cid),
+                            workspace_key="unknown",
+                            source=hist_source,
                         )
-                        hist_dir_hlc = f"0-{rev_rank}-{device_id}"
-                        repo.upsert_workspace(
-                            ws,
+                        if hist_obs is None:
+                            continue
+                        existed_msg = repo.has_message(hist_obs.channel_id, hist_obs.ts)
+                        is_new_ver = repo.ingest_observation(
+                            hist_obs,
+                            device_id=device_id,
+                            snapshot_id=snapshot_id,
+                            state_sha256="idb-historical",
+                            seen_at=hist_seen,
+                            hlc=hlc.now(),
+                        )
+                        _bump(hist_source, messages=1)
+                        ext = yield_extras.setdefault(hist_source, {})
+                        if existed_msg:
+                            ext["messages_matched"] = int(ext.get("messages_matched", 0)) + 1
+                        else:
+                            ext["messages_new"] = int(ext.get("messages_new", 0)) + 1
+                        if is_new_ver:
+                            messages_ingested += 1
+                            ext["versions_new"] = int(ext.get("versions_new", 0)) + 1
+                        continue
+
+                    clean = payload
+                    sha = _state_sha(clean)
+                    known = repo.has_state_generation(sha)
+                    if known:
+                        repo.touch_state_generation(sha, seen_at)
+                        skipped_known += 1
+                    ws, channels, users, files, messages, reactions, saved = redux.extract_all(
+                        clean
+                    )
+                    if ws.workspace_key in teams:
+                        t = teams[ws.workspace_key]
+                        ws.name = ws.name or t.get("name")
+                        ws.domain = ws.domain or t.get("domain")
+                    if ws.workspace_key in root_ws:
+                        t = root_ws[ws.workspace_key]
+                        ws.name = ws.name or t.get("name")
+                        ws.domain = ws.domain or t.get("domain")
+                    channels, messages = _filter_dms(
+                        channels, messages, capture_dms=settings.capture_dms
+                    )
+                    if not known:
+                        repo.insert_state_generation(
+                            sha,
+                            ws.workspace_key,
+                            ws.self_user_id,
+                            None,
+                            snapshot_id,
+                            seen_at,
+                            vault_path=None,
+                        )
+                        generations_new += 1
+                    is_live_idb = rec.state == "live"
+                    rev_rank = (1_000_000_000_000 if is_live_idb else 0) + idb_seq
+                    hist_dir_hlc = f"0-{rev_rank}-{device_id}"
+                    repo.upsert_workspace(
+                        ws,
+                        hist_dir_hlc,
+                        seen_at,
+                        device_id=device_id,
+                        fill_nulls_only=not is_live_idb,
+                        historical=True,
+                    )
+                    for ch in channels:
+                        repo.upsert_channel(
+                            ch,
                             hist_dir_hlc,
                             seen_at,
                             device_id=device_id,
                             fill_nulls_only=not is_live_idb,
                             historical=True,
                         )
-                        for ch in channels:
-                            repo.upsert_channel(
-                                ch,
-                                hist_dir_hlc,
-                                seen_at,
-                                device_id=device_id,
-                                fill_nulls_only=not is_live_idb,
-                                historical=True,
-                            )
-                        for u in users:
-                            repo.upsert_user(
-                                u,
-                                hist_dir_hlc,
-                                seen_at,
-                                device_id=device_id,
-                                fill_nulls_only=not is_live_idb,
-                                historical=True,
-                            )
-                        for f in files:
-                            repo.upsert_file(f, hlc.now(), seen_at)
-                        for rx in reactions:
-                            repo.upsert_reaction(rx, hlc.now())
-                        for item in saved:
-                            repo.upsert_saved_item(item, seen_at)
-                        hist_base = (
-                            "idb.leveldb.historical"
-                            if rec.state == "deleted"
-                            else (rec.source or "idb.leveldb")
+                    for u in users:
+                        repo.upsert_user(
+                            u,
+                            hist_dir_hlc,
+                            seen_at,
+                            device_id=device_id,
+                            fill_nulls_only=not is_live_idb,
+                            historical=True,
                         )
-                        for obs in messages:
-                            obs.source = hist_base
-                            if edge_mode:
-                                obs.source = redux.edge_source_label(obs.source)
-                            obs.source_rank = redux.SOURCE_RANK.get(obs.source, obs.source_rank)
-                            existed_msg = repo.has_message(obs.channel_id, obs.ts)
-                            is_new_ver = repo.ingest_observation(
-                                obs,
-                                device_id=device_id,
-                                snapshot_id=snapshot_id,
-                                state_sha256=sha,
-                                seen_at=seen_at,
-                                hlc=hlc.now(),
-                            )
-                            _bump(obs.source, messages=1)
-                            ext = yield_extras.setdefault(obs.source, {})
-                            if existed_msg:
-                                ext["messages_matched"] = int(ext.get("messages_matched", 0)) + 1
-                            else:
-                                ext["messages_new"] = int(ext.get("messages_new", 0)) + 1
-                            if is_new_ver:
-                                messages_ingested += 1
-                                ext["versions_new"] = int(ext.get("versions_new", 0)) + 1
-                    # Message-shaped single values from historical records
-                    if isinstance(val_obj, dict) and redux.is_message(val_obj):
-                        cid = val_obj.get("channel")
-                        if cid:
-                            hist_obs = redux.observation_from_message(
-                                val_obj,
-                                channel_id=str(cid),
-                                workspace_key="unknown",
-                                source=hist_source,
-                            )
-                            if hist_obs is not None:
-                                existed_msg = repo.has_message(hist_obs.channel_id, hist_obs.ts)
-                                is_new_ver = repo.ingest_observation(
-                                    hist_obs,
-                                    device_id=device_id,
-                                    snapshot_id=snapshot_id,
-                                    state_sha256="idb-historical",
-                                    seen_at=seen_at,
-                                    hlc=hlc.now(),
-                                )
-                                _bump(hist_source, messages=1)
-                                ext = yield_extras.setdefault(hist_source, {})
-                                if existed_msg:
-                                    ext["messages_matched"] = int(ext.get("messages_matched", 0)) + 1
-                                else:
-                                    ext["messages_new"] = int(ext.get("messages_new", 0)) + 1
-                                if is_new_ver:
-                                    messages_ingested += 1
-                                    ext["versions_new"] = int(ext.get("versions_new", 0)) + 1
+                    for f in files:
+                        repo.upsert_file(f, hlc.now(), seen_at)
+                    for rx in reactions:
+                        repo.upsert_reaction(rx, hlc.now())
+                    for item in saved:
+                        repo.upsert_saved_item(item, seen_at)
+                    hist_base = (
+                        "idb.leveldb.historical"
+                        if rec.state == "deleted"
+                        else (rec.source or "idb.leveldb")
+                    )
+                    for obs in messages:
+                        obs.source = hist_base
+                        if edge_mode:
+                            obs.source = redux.edge_source_label(obs.source)
+                        obs.source_rank = redux.SOURCE_RANK.get(obs.source, obs.source_rank)
+                        existed_msg = repo.has_message(obs.channel_id, obs.ts)
+                        is_new_ver = repo.ingest_observation(
+                            obs,
+                            device_id=device_id,
+                            snapshot_id=snapshot_id,
+                            state_sha256=sha,
+                            seen_at=hist_seen,
+                            hlc=hlc.now(),
+                            commit=False,
+                            record_thread_observations=(not known) or force_rederive,
+                        )
+                        _bump(obs.source, messages=1)
+                        ext = yield_extras.setdefault(obs.source, {})
+                        if existed_msg:
+                            ext["messages_matched"] = int(ext.get("messages_matched", 0)) + 1
+                        else:
+                            ext["messages_new"] = int(ext.get("messages_new", 0)) + 1
+                        if is_new_ver:
+                            messages_ingested += 1
+                            ext["versions_new"] = int(ext.get("versions_new", 0)) + 1
+                    repo._conn.commit()  # noqa: SLF001 — per-state transaction
 
                 # Group canvas records by database
                 by_db: dict[str, list[Any]] = {}
@@ -890,6 +994,10 @@ def run_snapshot_cycle(settings: Settings, *, trigger: str = "manual") -> dict[s
 
     # Persist HLC so later cycles dominate any previously imported remote clocks.
     repo.set_hlc_watermark(hlc.now())
+    # Clear one-shot post-v10 observation rederive after a full cycle had a chance
+    # to re-emit thread observations from known generations / historical records.
+    if repo.get_meta("issue23_needs_observation_rederive") == "1":
+        repo.set_meta("issue23_needs_observation_rederive", "0")
     leaks = repo.scan_for_token_leak()
     vault_leaks = vault.scan_for_token_leak() if settings.vault_keep else []
     primary = next((p for p in valid if p.primary), valid[0])
