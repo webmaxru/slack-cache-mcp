@@ -1274,8 +1274,8 @@ def test_copilot_r2_sync_reconciles_folded_times_and_retargets_orphan_sighting(t
     ).fetchone()
     assert mv is not None
     # Reconciled from both 10:00-13:00 payload bounds and 09:00 pre-existing retargeted sighting.
-    assert mv["first_seen"] == "2026-12-01T09:00:00Z"
-    assert mv["last_seen"] == "2026-12-01T13:00:00Z"
+    assert mv["first_seen"] == "2026-12-01T09:00:00.000000Z"
+    assert mv["last_seen"] == "2026-12-01T13:00:00.000000Z"
 
     s_rows = peer._conn.execute(
         "SELECT content_sha256 FROM message_sightings WHERE channel_id=? AND ts=? AND device_id='dev2'",

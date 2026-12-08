@@ -141,9 +141,9 @@ def test_thread_observations_and_coverage(tmp_path: Path) -> None:
     assert thr["reply_count_reported"] == 57
     assert thr["replies_captured"] == 0
     assert thr["coverage_state"] == "never_opened"
-    assert thr["reply_count_observed_at"] == "2026-11-06T12:00:00Z"
+    assert thr["reply_count_observed_at"] == "2026-11-06T12:00:00.000000Z"
     # last_seen advances on re-observation even when count is unchanged
-    assert thr["reply_count_last_seen"] == "2026-11-07T12:00:00Z"
+    assert thr["reply_count_last_seen"] == "2026-11-07T12:00:00.000000Z"
     assert len(thr["observations"]) >= 1
 
     # Capture some replies → partial
@@ -380,8 +380,8 @@ def test_epoch_seen_at_skips_thread_observations(tmp_path: Path) -> None:
     ).fetchone()
     assert row is not None
     payload = json.loads(row["payload_json"])
-    assert payload["first_seen"] == "1970-01-01T00:00:00Z"
-    assert payload["last_seen"] == "1970-01-01T00:00:00Z"
+    assert payload["first_seen"] == "1970-01-01T00:00:00.000000Z"
+    assert payload["last_seen"] == "1970-01-01T00:00:00.000000Z"
     repo.close()
 
 
@@ -421,8 +421,8 @@ def test_reply_count_arrival_order_and_last_reply_lww(tmp_path: Path) -> None:
     )
     thr = repo.get_thread("C09J9G50PSQ", root_ts)
     assert thr["reply_count_reported"] == 56
-    assert thr["reply_count_observed_at"] == "2026-11-08T12:00:00Z"
-    assert thr["reply_count_last_seen"] == "2026-11-08T12:00:00Z"
+    assert thr["reply_count_observed_at"] == "2026-11-08T12:00:00.000000Z"
+    assert thr["reply_count_last_seen"] == "2026-11-08T12:00:00.000000Z"
     row = repo._conn.execute(  # noqa: SLF001
         "SELECT last_reply_ts FROM threads WHERE channel_id=? AND thread_ts=?",
         ("C09J9G50PSQ", root_ts),
@@ -484,8 +484,8 @@ def test_reply_count_watermark_blocks_stale_after_unchanged_resight(
     )
     thr = repo.get_thread("C09J9G50PSQ", root_ts)
     assert thr["reply_count_reported"] == 57
-    assert thr["reply_count_observed_at"] == "2026-11-06T12:00:00Z"
-    assert thr["reply_count_last_seen"] == "2026-11-08T12:00:00Z"
+    assert thr["reply_count_observed_at"] == "2026-11-06T12:00:00.000000Z"
+    assert thr["reply_count_last_seen"] == "2026-11-08T12:00:00.000000Z"
     repo.close()
 
 
@@ -527,12 +527,12 @@ def test_stale_later_obs_with_older_latest_reply_does_not_lower(
     )
     thr = repo.get_thread("C09J9G50PSQ", root_ts)
     assert thr["reply_count_reported"] == 61
-    assert thr["reply_count_observed_at"] == "2026-11-30T21:11:00Z"
-    assert thr["reply_count_last_seen"] == "2026-12-01T10:00:00Z"
+    assert thr["reply_count_observed_at"] == "2026-11-30T21:11:00.000000Z"
+    assert thr["reply_count_last_seen"] == "2026-12-01T10:00:00.000000Z"
     src = thr.get("reply_count_reported_source")
     assert src
     parsed = json.loads(src) if isinstance(src, str) else src
-    assert parsed["observed_at"] == "2026-11-30T21:11:00Z"
+    assert parsed["observed_at"] == "2026-11-30T21:11:00.000000Z"
     repo.close()
 
 
@@ -845,9 +845,9 @@ def test_sync_dated_version_stamps_thread_observation(
     )
     thr = repo.get_thread("C09J9G50PSQ", root_ts)
     assert thr["reply_count_reported"] == 3
-    assert thr["reply_count_observed_at"] == "2026-11-06T12:00:00Z"
-    assert thr["reply_count_last_seen"] == "2026-11-06T12:00:00Z"
-    assert any(o["observed_at"] == "2026-11-06T12:00:00Z" for o in thr["observations"])
+    assert thr["reply_count_observed_at"] == "2026-11-06T12:00:00.000000Z"
+    assert thr["reply_count_last_seen"] == "2026-11-06T12:00:00.000000Z"
+    assert any(o["observed_at"] == "2026-11-06T12:00:00.000000Z" for o in thr["observations"])
     repo.close()
 
 
@@ -1026,7 +1026,7 @@ def test_sync_sighting_then_undated_version_does_not_borrow_sighting_time(
     )
     thr2 = repo.get_thread("C09J9G50PSQ", root_ts)
     assert thr2["reply_count_reported"] == 6
-    assert thr2["reply_count_last_seen"] == "2026-11-07T12:00:00Z"
+    assert thr2["reply_count_last_seen"] == "2026-11-07T12:00:00.000000Z"
     repo.close()
 
 
@@ -1153,7 +1153,7 @@ def test_sighting_alone_does_not_fabricate_reply_count_observation(
     )
     thr3 = repo.get_thread("C09J9G50PSQ", root_ts)
     assert thr3["reply_count_reported"] == 7
-    assert thr3["reply_count_last_seen"] == "2026-11-07T12:00:00Z"
+    assert thr3["reply_count_last_seen"] == "2026-11-07T12:00:00.000000Z"
     repo.close()
 
 
@@ -1172,7 +1172,7 @@ def test_reply_count_last_seen_backfill_on_upgrade(tmp_path: Path) -> None:
           reply_count_observed_at, reply_count_last_seen
         ) VALUES (?, ?, 5, 0, NULL, NULL, '1-0-dev1', 'never_opened', ?, NULL)
         """,
-        ("C09J9G50PSQ", root_ts, "2026-11-05T12:00:00Z"),
+        ("C09J9G50PSQ", root_ts, "2026-11-05T12:00:00.000000Z"),
     )
     repo._conn.execute(  # noqa: SLF001
         """
@@ -1180,8 +1180,8 @@ def test_reply_count_last_seen_backfill_on_upgrade(tmp_path: Path) -> None:
           channel_id, thread_ts, reply_count, latest_reply,
           reply_users_json, observed_at, source
         ) VALUES
-          (?, ?, 5, NULL, NULL, '2026-11-05T12:00:00Z', 'sync'),
-          (?, ?, 5, NULL, NULL, '2026-11-07T12:00:00Z', 'sync')
+          (?, ?, 5, NULL, NULL, '2026-11-05T12:00:00.000000Z', 'sync'),
+          (?, ?, 5, NULL, NULL, '2026-11-07T12:00:00.000000Z', 'sync')
         """,
         ("C09J9G50PSQ", root_ts, "C09J9G50PSQ", root_ts),
     )
@@ -1199,7 +1199,7 @@ def test_reply_count_last_seen_backfill_on_upgrade(tmp_path: Path) -> None:
     ).fetchone()
     assert row is not None
     # Must prefer later count observation over older reply_count_observed_at.
-    assert row["reply_count_last_seen"] == "2026-11-07T12:00:00Z"
+    assert row["reply_count_last_seen"] == "2026-11-07T12:00:00.000000Z"
     assert repo2.get_meta("reply_count_last_seen_backfill_v8") == "1"
     repo2.close()
 
@@ -1229,8 +1229,8 @@ def test_older_threads_active_via_count_observation_in_window(
           channel_id, thread_ts, reply_count, latest_reply,
           reply_users_json, observed_at, source
         ) VALUES
-          (?, ?, 0, NULL, NULL, '2025-11-02T12:00:00Z', 'desktop'),
-          (?, ?, 3, NULL, NULL, '2025-11-15T12:00:00Z', 'desktop')
+          (?, ?, 0, NULL, NULL, '2025-11-02T12:00:00.000000Z', 'desktop'),
+          (?, ?, 3, NULL, NULL, '2025-11-15T12:00:00.000000Z', 'desktop')
         """,
         ("C09J9G50PSQ", root_ts, "C09J9G50PSQ", root_ts),
     )
@@ -1268,8 +1268,8 @@ def test_unchanged_count_observation_not_period_activity(tmp_path: Path) -> None
           channel_id, thread_ts, reply_count, latest_reply,
           reply_users_json, observed_at, source
         ) VALUES
-          (?, ?, 3, NULL, NULL, '2025-10-15T12:00:00Z', 'desktop'),
-          (?, ?, 3, NULL, NULL, '2025-11-15T12:00:00Z', 'desktop')
+          (?, ?, 3, NULL, NULL, '2025-10-15T12:00:00.000000Z', 'desktop'),
+          (?, ?, 3, NULL, NULL, '2025-11-15T12:00:00.000000Z', 'desktop')
         """,
         ("C09J9G50PSQ", root_ts, "C09J9G50PSQ", root_ts),
     )

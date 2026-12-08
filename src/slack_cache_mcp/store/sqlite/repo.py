@@ -1192,7 +1192,7 @@ class SqliteRepository:
         ``first_seen > last_seen`` inversions left by mixed-format coalescing.
         Idempotent via meta flag ``issue23_normalize_iso_frac_v10_safe3``.
         """
-        if self.get_meta("issue23_normalize_iso_frac_v10_safe3") == "1":
+        if self.get_meta("issue23_normalize_iso_frac_v10_safe4") == "1":
             return 0
 
         total = 0
@@ -1247,6 +1247,7 @@ class SqliteRepository:
             ).rowcount
 
         for k, v in (
+            ("issue23_normalize_iso_frac_v10_safe4", "1"),
             ("issue23_normalize_iso_frac_v10_safe3", "1"),
             ("issue23_normalize_iso_frac_v10_safe2", "1"),
             ("issue23_normalize_iso_frac_v10_safe", "1"),
@@ -1316,7 +1317,8 @@ class SqliteRepository:
             elif bare_complete and not pad_complete:
                 m_rc, m_lr, m_ru = b_rc, b_lr, b_ru
             elif bare_complete and pad_complete:
-                m_rc, m_lr, m_ru = p_rc, p_lr, p_ru or b_ru
+                # Keep the chosen pair and its users together (no cross-row mix).
+                m_rc, m_lr, m_ru = p_rc, p_lr, p_ru
             else:
                 m_rc = p_rc if p_rc is not None else b_rc
                 m_lr = p_lr if p_lr else b_lr
@@ -1392,9 +1394,39 @@ class SqliteRepository:
                     """,
                     (row["channel_id"], row["thread_ts"], row["source"], bare_oa),
                 )
-                # Bare aggregate with no children: seed a child so coalescing
-                # does not lose the bare run's sighting mass.
-                if remapped_kids == 0 and bare_sg > 0:
+                # If the padded run also has no children after remap, seed the
+                # full merged aggregate so coalescing does not lose sighting mass.
+                pad_kids = self._conn.execute(
+                    """
+                    SELECT COALESCE(SUM(sighting_count), 0) AS total
+                    FROM thread_observation_sightings
+                    WHERE channel_id=? AND thread_ts=? AND source=? AND run_observed_at=?
+                    """,
+                    (row["channel_id"], row["thread_ts"], row["source"], padded_oa),
+                ).fetchone()
+                child_total = int(pad_kids["total"] or 0) if pad_kids else 0
+                if child_total == 0 and sg > 0:
+                    self._conn.execute(
+                        """
+                        INSERT INTO thread_observation_sightings(
+                          channel_id, thread_ts, source, run_observed_at,
+                          sighting_at, sighting_count
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(channel_id, thread_ts, source, run_observed_at, sighting_at)
+                        DO UPDATE SET
+                          sighting_count = sighting_count + excluded.sighting_count
+                        """,
+                        (
+                            row["channel_id"],
+                            row["thread_ts"],
+                            row["source"],
+                            padded_oa,
+                            fs,
+                            sg,
+                        ),
+                    )
+                elif remapped_kids == 0 and bare_sg > 0:
+                    # Padded already had children; add bare aggregate as a child.
                     self._conn.execute(
                         """
                         INSERT INTO thread_observation_sightings(
@@ -7580,6 +7612,10 @@ class SqliteRepository:
                 reply_users_json=row.get("reply_users_json"),
             ):
                 row["reply_count"] = None
+            for key in ("observed_at", "first_seen", "last_seen"):
+                val = row.get(key)
+                if isinstance(val, str) and val:
+                    row[key] = _pad_bare_iso_z(val)
         return rows
 
     def get_thread(
@@ -7666,8 +7702,16 @@ class SqliteRepository:
             "count_source": count_source,
             "count_verified": count_verified,
             "coverage_state": coverage,
-            "reply_count_observed_at": meta["reply_count_observed_at"] if meta else None,
-            "reply_count_last_seen": meta["reply_count_last_seen"] if meta else None,
+            "reply_count_observed_at": (
+                _pad_bare_iso_z(str(meta["reply_count_observed_at"]))
+                if meta and meta["reply_count_observed_at"]
+                else None
+            ),
+            "reply_count_last_seen": (
+                _pad_bare_iso_z(str(meta["reply_count_last_seen"]))
+                if meta and meta["reply_count_last_seen"]
+                else None
+            ),
             "observations": observations,
         }
 

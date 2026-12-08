@@ -658,8 +658,12 @@ def _apply_sighting(
     payload_device = str(payload.get("device_id") or "")
     if payload_device != authenticated_device_id:
         raise ValueError("sighting payload device_id does not match authenticated sender")
-    first_seen = str(payload.get("first_seen") or payload.get("last_seen") or "")
-    last_seen = str(payload.get("last_seen") or payload.get("first_seen") or "")
+    first_seen = _pad_bare_iso_z(
+        str(payload.get("first_seen") or payload.get("last_seen") or "")
+    )
+    last_seen = _pad_bare_iso_z(
+        str(payload.get("last_seen") or payload.get("first_seen") or "")
+    )
     if not last_seen:
         raise ValueError("sighting payload missing last_seen/first_seen")
     channel_id = str(payload["channel_id"])

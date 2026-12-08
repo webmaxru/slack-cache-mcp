@@ -707,6 +707,7 @@ def test_v10_migration_normalizes_bare_iso_timestamps(tmp_path: Path) -> None:
         "issue23_normalize_iso_frac_v10_safe",
         "issue23_normalize_iso_frac_v10_safe2",
         "issue23_normalize_iso_frac_v10_safe3",
+        "issue23_normalize_iso_frac_v10_safe4",
     ):
         repo._conn.execute("DELETE FROM meta WHERE key=?", (key,))  # noqa: SLF001
     # Bare row + already-padded collision on the same PK stem, plus a snapshot.
@@ -749,7 +750,7 @@ def test_v10_migration_normalizes_bare_iso_timestamps(tmp_path: Path) -> None:
     repo.close()
 
     migrated = SqliteRepository(db)
-    assert migrated.get_meta("issue23_normalize_iso_frac_v10_safe3") == "1"
+    assert migrated.get_meta("issue23_normalize_iso_frac_v10_safe4") == "1"
     rows = migrated._conn.execute(  # noqa: SLF001
         """
         SELECT observed_at, first_seen, last_seen, sightings, reply_count, latest_reply
