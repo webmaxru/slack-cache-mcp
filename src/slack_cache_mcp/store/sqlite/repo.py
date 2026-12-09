@@ -10503,13 +10503,15 @@ class SqliteRepository:
             # observed reply_count between the since-edge and until-edge pairs,
             # minus replies already captured inside the window.
             # Open since → baseline 0 (do not use the all-time max as a floor).
-            if since_epoch is None:
-                before_rc, _before_lr = 0, None
-            else:
-                before_rc, _before_lr = _obs_pair_at_or_before(cid, tts, since_epoch)
             until_rc, _until_lr = _obs_pair_at_or_before(cid, tts, until_epoch)
             if until_rc is not None:
-                base_rc = int(before_rc or 0)
+                if since_epoch is None:
+                    base_rc = 0
+                else:
+                    before_rc, _before_lr = _obs_pair_at_or_before(
+                        cid, tts, since_epoch
+                    )
+                    base_rc = int(before_rc or 0)
                 obs_growth = max(0, int(until_rc) - base_rc)
                 obs_max = max(0, obs_growth - captured_in_win)
                 max_c = min(max_c, obs_max)
