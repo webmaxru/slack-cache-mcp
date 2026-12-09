@@ -120,6 +120,8 @@ def _ensure_peer_source(repo: SqliteRepository, device_id: str) -> None:
 
 def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> bool:
     """True when local already stores this version's canonical content + reply meta."""
+    from slack_cache_mcp.store.sqlite.repo import _is_epoch_seen_at
+
     channel_id = str(payload.get("channel_id") or "")
     ts = str(payload.get("ts") or "")
     sha = str(payload.get("content_sha256") or "")
@@ -127,7 +129,8 @@ def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> b
         return False
     row = repo._conn.execute(  # noqa: SLF001
         """
-        SELECT reply_count, latest_reply, is_partial, is_deletion, source_rank, raw_json
+        SELECT reply_count, latest_reply, is_partial, is_deletion, source_rank,
+               raw_json, first_seen, last_seen
         FROM message_versions
         WHERE channel_id=? AND ts=? AND content_sha256=?
         """,
@@ -173,24 +176,39 @@ def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> b
         )
         if list(incoming_users) != local_users:
             return False
+    # Epoch-sentinel local bounds are not covered — force normal apply so
+    # first_seen/last_seen merge and reproject (issue #25 Copilot R4).
+    incoming_fs = str(payload.get("first_seen") or "")
+    incoming_ls = str(payload.get("last_seen") or "")
+    local_fs = str(row["first_seen"] or "")
+    local_ls = str(row["last_seen"] or "")
+    if _is_epoch_seen_at(local_fs) or _is_epoch_seen_at(local_ls):
+        if (incoming_fs and not _is_epoch_seen_at(incoming_fs)) or (
+            incoming_ls and not _is_epoch_seen_at(incoming_ls)
+        ):
+            return False
     return True
 
 
 def _needs_dated_thread_observation(
     repo: SqliteRepository, payload: dict[str, Any]
 ) -> bool:
-    """True when reply meta is dated but local lacks that observation pair."""
+    """True when reply meta is dated but local lacks that observation coverage."""
+    from slack_cache_mcp.store.sqlite.repo import _is_epoch_seen_at
+
     rc = payload.get("reply_count")
     lr = payload.get("latest_reply")
     if rc is None and not lr:
         return False
     seen = str(payload.get("last_seen") or payload.get("first_seen") or "")
-    if not seen or seen.startswith("1970-01-01"):
+    if not seen or _is_epoch_seen_at(seen):
         return False
     channel_id = str(payload.get("channel_id") or "")
     thread_ts = str(payload.get("thread_ts") or payload.get("ts") or "")
     if not channel_id or not thread_ts:
         return False
+    source = str(payload.get("source") or "")
+    # Require same source and an observation interval covering ``seen``.
     row = repo._conn.execute(  # noqa: SLF001
         """
         SELECT 1 FROM thread_observations
@@ -199,9 +217,11 @@ def _needs_dated_thread_observation(
           AND source NOT LIKE 'derived.%'
           AND IFNULL(reply_count, -1)=IFNULL(?, -1)
           AND IFNULL(latest_reply, '')=IFNULL(?, '')
+          AND (? = '' OR source = ?)
+          AND first_seen <= ? AND last_seen >= ?
         LIMIT 1
         """,
-        (channel_id, thread_ts, rc, lr),
+        (channel_id, thread_ts, rc, lr, source, source, seen, seen),
     ).fetchone()
     return row is None
 

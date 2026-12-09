@@ -1490,3 +1490,399 @@ def test_copilot_r3_peer_apply_merges_deletion(tmp_path: Path) -> None:
     ).fetchone()
     assert int(row["is_deletion"]) == 1
     repo.close()
+
+
+def test_copilot_r4_v10_equal_tip_survives_until_v11(tmp_path: Path) -> None:
+    """v10 cleanup must use strict tip > so equal-tip higher-rc reaches v11."""
+    db = tmp_path / "v10-equal.db"
+    repo = SqliteRepository(db)
+    _setup(repo)
+    tts = "1792577991.986489"
+    lr = "1795532997.450469"
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO threads(
+          channel_id, thread_ts, reply_count_reported, replies_captured,
+          last_reply_ts, updated_hlc, coverage_state
+        ) VALUES (?, ?, 30, 20, ?, '1-0-dev1', 'partial')
+        """,
+        ("C09J9G50PSQ", tts, lr),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO thread_observations(
+          channel_id, thread_ts, reply_count, latest_reply, reply_users_json,
+          observed_at, source, first_seen, last_seen, sightings
+        ) VALUES
+          (?, ?, 29, ?, NULL, '2026-12-04T22:16:42.000000Z', 'redux.messages',
+           '2026-12-04T22:16:42.000000Z', '2026-12-04T22:16:42.000000Z', 1),
+          (?, ?, 30, ?, NULL, '2026-12-04T22:17:00.000000Z', 'redux.messages',
+           '2026-12-04T22:17:00.000000Z', '2026-12-04T22:17:00.000000Z', 1)
+        """,
+        ("C09J9G50PSQ", tts, lr, "C09J9G50PSQ", tts, lr),
+    )
+    # Simulate pre-v10 archive: clear both completion markers.
+    repo._conn.execute("DELETE FROM meta WHERE key LIKE 'issue23%'")  # noqa: SLF001
+    repo._conn.execute("DELETE FROM meta WHERE key LIKE 'issue25%'")  # noqa: SLF001
+    repo._conn.commit()  # noqa: SLF001
+    # Run v10 cleanup alone (as upgrade path before v11).
+    deleted = repo._delete_chimera_thread_observations_v10()  # noqa: SLF001
+    assert deleted == 0
+    pairs = {
+        (r["reply_count"], r["latest_reply"])
+        for r in repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT reply_count, latest_reply FROM thread_observations
+            WHERE channel_id=? AND thread_ts=? AND source='redux.messages'
+            """,
+            ("C09J9G50PSQ", tts),
+        ).fetchall()
+    }
+    assert (30, lr) in pairs
+    assert (29, lr) in pairs
+    repo.close()
+
+
+def test_copilot_r4_keeps_lower_rc_newer_tip_history(tmp_path: Path) -> None:
+    """(5,100) then (4,200) must both survive — deletions can lower reported counts."""
+    db = tmp_path / "lower-newer.db"
+    repo = SqliteRepository(db)
+    _setup(repo)
+    tts = "100.000001"
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO threads(
+          channel_id, thread_ts, reply_count_reported, replies_captured,
+          last_reply_ts, updated_hlc, coverage_state
+        ) VALUES (?, ?, 4, 2, '200.000001', '1-0-dev1', 'partial')
+        """,
+        ("C09J9G50PSQ", tts),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO thread_observations(
+          channel_id, thread_ts, reply_count, latest_reply, reply_users_json,
+          observed_at, source, first_seen, last_seen, sightings
+        ) VALUES
+          (?, ?, 5, '100.000001', NULL, '2026-12-01T00:00:00.000000Z', 'redux.messages',
+           '2026-12-01T00:00:00.000000Z', '2026-12-01T00:00:00.000000Z', 1),
+          (?, ?, 4, '200.000001', NULL, '2026-12-02T00:00:00.000000Z', 'redux.messages',
+           '2026-12-02T00:00:00.000000Z', '2026-12-02T00:00:00.000000Z', 1)
+        """,
+        ("C09J9G50PSQ", tts, "C09J9G50PSQ", tts),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "DELETE FROM meta WHERE key='issue25_observation_integrity_v11'"
+    )
+    repo._conn.commit()  # noqa: SLF001
+    repo.close()
+    migrated = SqliteRepository(db)
+    pairs = {
+        (int(r["reply_count"]), r["latest_reply"])
+        for r in migrated._conn.execute(  # noqa: SLF001
+            """
+            SELECT reply_count, latest_reply FROM thread_observations
+            WHERE channel_id=? AND thread_ts=? AND source='redux.messages'
+            """,
+            ("C09J9G50PSQ", tts),
+        ).fetchall()
+    }
+    assert (5, "100.000001") in pairs
+    assert (4, "200.000001") in pairs
+    migrated.close()
+
+
+def test_copilot_r4_rehash_alias_keeps_peer_replay_idempotent(tmp_path: Path) -> None:
+    """Pre-v11 payload hashes remain seen after canonical rehash."""
+    db = tmp_path / "rehash-alias.db"
+    repo = SqliteRepository(db)
+    _setup(repo)
+    ts = "1795443569.208079"
+    sha = content_sha256({"text": "body", "user": "U1", "ts": ts})
+    payload = {
+        "channel_id": "C09J9G50PSQ",
+        "ts": ts,
+        "content_sha256": sha,
+        "text": "body",
+        "raw": {"text": "body", "user": "U1", "ts": ts},
+        "source_rank": 80,
+        "first_seen": "2026-12-01T00:00:00.000000Z",
+        "last_seen": "2026-12-01T00:00:00.000000Z",
+        "source": "redux.messages",
+    }
+    legacy_sha = "deadbeef" * 8
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO change_log(
+          hlc, device_id, entity, entity_key, op, payload_json, payload_sha256
+        ) VALUES (?, 'dev1', 'message_version', ?, 'upsert', ?, ?)
+        """,
+        (
+            "1000-0-dev1",
+            f"C09J9G50PSQ|{ts}|{sha}",
+            __import__("json").dumps(payload),
+            legacy_sha,
+        ),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "DELETE FROM meta WHERE key='issue25_observation_integrity_v11'"
+    )
+    repo._conn.commit()  # noqa: SLF001
+    repo.close()
+    migrated = SqliteRepository(db)
+    assert migrated.has_change_log(
+        device_id="dev1",
+        entity="message_version",
+        entity_key=f"C09J9G50PSQ|{ts}|{sha}",
+        payload_sha256=legacy_sha,
+    )
+    # Peer replay with the original transport hash must not re-apply.
+    applied, _ = apply_change_row(
+        migrated,
+        {
+            "device_id": "dev1",
+            "entity": "message_version",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha}",
+            "op": "upsert",
+            "hlc": "1000-0-dev1",
+            "payload_sha256": legacy_sha,
+            "payload": payload,
+        },
+        record_outbox=True,
+    )
+    assert applied is False
+    migrated.close()
+
+
+def test_copilot_r4_aba_b_second_return_salts_for_live(tmp_path: Path) -> None:
+    """Live A→B→A→B with a newer last_seen must still emit the final B."""
+    repo = SqliteRepository(tmp_path / "abab.db")
+    _setup(repo)
+    key = "C09J9G50PSQ|1.0|sha"
+    base = {
+        "channel_id": "C09J9G50PSQ",
+        "ts": "1.0",
+        "content_sha256": "sha",
+        "text": "x",
+        "raw": {"text": "x"},
+        "source_rank": 80,
+        "source": "redux.messages",
+        "first_seen": "2026-12-01T00:00:00.000000Z",
+    }
+    a1 = {
+        **base,
+        "reply_count": 3,
+        "latest_reply": "10.0",
+        "last_seen": "2026-12-01T01:00:00.000000Z",
+    }
+    b1 = {
+        **base,
+        "reply_count": 4,
+        "latest_reply": "20.0",
+        "last_seen": "2026-12-01T02:00:00.000000Z",
+    }
+    a2 = {**a1, "last_seen": "2026-12-01T03:00:00.000000Z"}
+    b2 = {**b1, "last_seen": "2026-12-01T04:00:00.000000Z"}
+    assert repo.append_entity_change(
+        hlc="1-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=key,
+        payload=a1,
+        commit=True,
+    )
+    assert repo.append_entity_change(
+        hlc="2-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=key,
+        payload=b1,
+        commit=True,
+    )
+    assert repo.append_entity_change(
+        hlc="3-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=key,
+        payload=a2,
+        commit=True,
+    )
+    assert repo.append_entity_change(
+        hlc="4-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=key,
+        payload=b2,
+        commit=True,
+    )
+    n = repo._conn.execute(  # noqa: SLF001
+        "SELECT COUNT(*) AS c FROM change_log WHERE entity_key=?", (key,)
+    ).fetchone()["c"]
+    assert int(n) == 4
+    repo.close()
+
+
+def test_copilot_r4_atomic_reply_pair_clears_stale_tip(tmp_path: Path) -> None:
+    """Incoming (6, None) must not leave stored tip from (5, tip_A)."""
+    repo = SqliteRepository(tmp_path / "atomic.db")
+    _setup(repo)
+    tts = "1795443569.208079"
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            tts,
+            "root",
+            reply_count=5,
+            latest_reply="100.0",
+            reply_users=["U1"],
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-12-01T00:00:00Z",
+        hlc="1000-0-dev1",
+    )
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            tts,
+            "root",
+            reply_count=6,
+            latest_reply=None,
+            reply_users=["U1"],
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-12-01T01:00:00Z",
+        hlc="1001-0-dev1",
+    )
+    row = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT reply_count, latest_reply FROM message_versions
+        WHERE channel_id=? AND ts=?
+        """,
+        ("C09J9G50PSQ", tts),
+    ).fetchone()
+    assert int(row["reply_count"]) == 6
+    assert row["latest_reply"] is None
+    repo.close()
+
+
+def test_copilot_r4_rejected_tip_does_not_advance_last_reply(tmp_path: Path) -> None:
+    """Lag rejection must not MAX-merge threads.last_reply_ts."""
+    repo = SqliteRepository(tmp_path / "tip-reject.db")
+    _setup(repo)
+    tts = "100.000001"
+    # Complete thread with 2 live replies; tip 200 with rc=1 is lag.
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO threads(
+          channel_id, thread_ts, reply_count_reported, replies_captured,
+          last_reply_ts, updated_hlc, coverage_state
+        ) VALUES (?, ?, 2, 2, '150.000001', '1-0-dev1', 'complete')
+        """,
+        ("C09J9G50PSQ", tts),
+    )
+    for rts in ("120.000001", "150.000001"):
+        repo._conn.execute(  # noqa: SLF001
+            """
+            INSERT INTO messages(
+              channel_id, ts, ts_num, workspace_key, user_id, bot_id, username,
+              thread_ts, is_reply, subtype, text, search_text, current_sha256,
+              version_count, edited_ts, deleted_state, reply_count, latest_reply,
+              reply_users_json, has_files, has_links, content_kind, file_ids_json,
+              is_edit_artifact, first_seen, last_seen, ingested_at
+            ) VALUES (
+              'C09J9G50PSQ', ?, ?, 'T09J9G50P00', 'U1', NULL, NULL, ?, 1, NULL,
+              'r', 'r', 'sha', 1, NULL, 'none', NULL, NULL, NULL, 0, 0, NULL, NULL,
+              0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+            )
+            """,
+            (rts, float(rts), tts),
+        )
+    repo._conn.commit()  # noqa: SLF001
+    repo._upsert_thread_reply_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        seen_at="2026-12-02T00:00:00.000000Z",
+        reply_count=1,
+        latest_reply="200.000001",
+        reply_users=None,
+        source="redux.messages",
+        hlc="2-0-dev1",
+    )
+    tip = repo._conn.execute(  # noqa: SLF001
+        "SELECT last_reply_ts FROM threads WHERE channel_id=? AND thread_ts=?",
+        ("C09J9G50PSQ", tts),
+    ).fetchone()["last_reply_ts"]
+    assert tip == "150.000001"
+    repo.close()
+
+
+def test_copilot_r4_peer_apply_merges_epoch_bounds(tmp_path: Path) -> None:
+    """Matching content with epoch local bounds must still merge real last_seen."""
+    repo = SqliteRepository(tmp_path / "epoch-bounds.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    sha = content_sha256({"text": "body", "user": "U1", "ts": ts})
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO message_versions(
+          channel_id, ts, content_sha256, edited_ts, is_deletion, is_partial,
+          source_rank, user_id, thread_ts, subtype, text, search_text, raw_json,
+          reply_count, latest_reply, first_seen, last_seen, ingested_at
+        ) VALUES (
+          'C09J9G50PSQ', ?, ?, NULL, 0, 0, 80, 'U1', NULL, NULL, 'body', 'body',
+          '{}', NULL, NULL, '1970-01-01T00:00:00.000000Z',
+          '1970-01-01T00:00:00.000000Z', '2026-12-01T00:00:00.000000Z'
+        )
+        """,
+        (ts, sha),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    applied, _ = apply_change_row(
+        repo,
+        {
+            "device_id": "peer1",
+            "entity": "message_version",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha}",
+            "op": "upsert",
+            "hlc": "3000-0-peer1",
+            "payload": {
+                "channel_id": "C09J9G50PSQ",
+                "ts": ts,
+                "content_sha256": sha,
+                "text": "body",
+                "raw": {"text": "body", "user": "U1", "ts": ts},
+                "source_rank": 80,
+                "first_seen": "2026-12-01T00:00:00.000000Z",
+                "last_seen": "2026-12-02T00:00:00.000000Z",
+            },
+        },
+        record_outbox=True,
+    )
+    assert applied is True
+    row = repo._conn.execute(  # noqa: SLF001
+        "SELECT last_seen FROM message_versions WHERE ts=? AND content_sha256=?",
+        (ts, sha),
+    ).fetchone()
+    assert str(row["last_seen"]).startswith("2026-12-02")
+    repo.close()
+
+
+def test_copilot_r4_v11_records_backup_meta(tmp_path: Path) -> None:
+    """v11 migration records a best-effort backup path in meta."""
+    db = tmp_path / "backup-meta.db"
+    repo = SqliteRepository(db)
+    _setup(repo)
+    # Force re-run of v11.
+    repo._conn.execute(  # noqa: SLF001
+        "DELETE FROM meta WHERE key='issue25_observation_integrity_v11'"
+    )
+    repo._conn.commit()  # noqa: SLF001
+    repo.close()
+    migrated = SqliteRepository(db)
+    path = migrated.get_meta("issue25_v11_backup_path")
+    assert path is not None
+    migrated.close()
