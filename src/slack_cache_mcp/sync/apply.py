@@ -138,11 +138,14 @@ def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> b
     incoming_lr = payload.get("latest_reply")
     local_rc = row["reply_count"]
     local_lr = row["latest_reply"]
-    # Treat missing as equal to missing; concrete mismatches need a real apply.
-    if incoming_rc is not None and local_rc is not None and int(incoming_rc) != int(local_rc):
-        return False
-    if incoming_lr and local_lr and str(incoming_lr) != str(local_lr):
-        return False
+    # Missing↔missing matches; concrete incoming must not be dropped when local
+    # is NULL or differs (metadata upgrades / higher source-rank fills).
+    if incoming_rc is not None:
+        if local_rc is None or int(incoming_rc) != int(local_rc):
+            return False
+    if incoming_lr:
+        if local_lr is None or str(incoming_lr) != str(local_lr):
+            return False
     return True
 
 

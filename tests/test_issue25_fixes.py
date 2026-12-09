@@ -611,3 +611,163 @@ def test_p2_hlc_monotonic_per_device(tmp_path: Path) -> None:
     ).fetchone()["hlc"]
     assert peer_hlc.startswith("500-")
     repo.close()
+
+
+def test_copilot_r1_open_since_missing_max_uses_zero_baseline(tmp_path: Path) -> None:
+    """Open ``since`` must not treat the all-time max observation as a baseline."""
+    repo = SqliteRepository(tmp_path / "bounds.db")
+    _setup(repo)
+    tts = "1794478796.142119"
+    # Root + 1 captured reply; reported 15 via observation pair before until.
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", tts, "root", reply_count=15, latest_reply="1796048079.000001"),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-11-28T12:00:00Z",
+        hlc="1000-0-dev1",
+    )
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", "1796048079.000001", "r1", thread_ts=tts),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-11-28T12:01:00Z",
+        hlc="1000-1-dev1",
+    )
+    # until=Dec 1; since omitted → baseline 0, so obs growth stays positive.
+    stats = repo.stats("legora", until="2026-12-01T00:00:00Z")
+    assert int(stats["missing_replies"]["max"]) >= 1
+    repo.close()
+
+
+def test_copilot_r1_peer_apply_merges_null_local_reply_meta(tmp_path: Path) -> None:
+    repo = SqliteRepository(tmp_path / "peer-meta.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    sha = content_sha256({"text": "body", "user": "U1", "ts": ts})
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO message_versions(
+          channel_id, ts, content_sha256, edited_ts, is_deletion, is_partial,
+          source_rank, user_id, thread_ts, subtype, text, search_text, raw_json,
+          reply_count, latest_reply, first_seen, last_seen, ingested_at
+        ) VALUES (
+          'C09J9G50PSQ', ?, ?, NULL, 0, 0, 1, 'U1', NULL, NULL, 'body', 'body',
+          '{}', NULL, NULL, '2026-12-01T00:00:00.000000Z', '2026-12-01T00:00:00.000000Z',
+          '2026-12-01T00:00:00.000000Z'
+        )
+        """,
+        (ts, sha),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    applied, _ = apply_change_row(
+        repo,
+        {
+            "device_id": "peer1",
+            "entity": "message_version",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha}",
+            "op": "upsert",
+            "hlc": "3000-0-peer1",
+            "payload": {
+                "channel_id": "C09J9G50PSQ",
+                "ts": ts,
+                "content_sha256": sha,
+                "text": "body",
+                "raw": {"text": "body", "user": "U1", "ts": ts},
+                "reply_count": 5,
+                "latest_reply": "1795444000.000001",
+            },
+        },
+        record_outbox=True,
+    )
+    assert applied is True
+    row = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT reply_count, latest_reply FROM message_versions
+        WHERE channel_id='C09J9G50PSQ' AND ts=? AND content_sha256=?
+        """,
+        (ts, sha),
+    ).fetchone()
+    assert int(row["reply_count"]) == 5
+    assert row["latest_reply"] == "1795444000.000001"
+    repo.close()
+
+
+def test_copilot_r1_change_log_rehash_on_v11(tmp_path: Path) -> None:
+    repo = SqliteRepository(tmp_path / "rehash.db")
+    _setup(repo)
+    payload = {
+        "channel_id": "C09J9G50PSQ",
+        "ts": "1790000001.000001",
+        "content_sha256": "abc",
+        "text": "x",
+        "first_seen": "a",
+        "last_seen": "b",
+        "raw": {"text": "x", "__meta__": {"lastUpdatedTs": 1}, "version": 9},
+    }
+    legacy_blob = __import__("json").dumps(payload, sort_keys=True, separators=(",", ":"))
+    legacy_sha = __import__("hashlib").sha256(legacy_blob.encode()).hexdigest()
+    canonical = payload_sha256(payload)
+    assert legacy_sha != canonical
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO change_log(
+          hlc, device_id, entity, entity_key, op, payload_json, payload_sha256
+        ) VALUES ('1-0-dev1', 'dev1', 'message_version', 'C09J9G50PSQ|1790000001.000001|abc',
+                  'upsert', ?, ?)
+        """,
+        (__import__("json").dumps(payload), legacy_sha),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "DELETE FROM meta WHERE key='issue25_observation_integrity_v11'"
+    )
+    repo._conn.commit()  # noqa: SLF001
+    db = tmp_path / "rehash.db"
+    repo.close()
+    migrated = SqliteRepository(db)
+    row = migrated._conn.execute(  # noqa: SLF001
+        """
+        SELECT payload_sha256 FROM change_log
+        WHERE entity_key='C09J9G50PSQ|1790000001.000001|abc'
+        """
+    ).fetchone()
+    assert row["payload_sha256"] == canonical
+    assert migrated.get_meta("issue25_change_log_rehashed") is not None
+    migrated.close()
+
+
+def test_copilot_r1_auto_sighting_not_latest_cycle(tmp_path: Path) -> None:
+    repo = SqliteRepository(tmp_path / "auto-snap.db")
+    _setup(repo)
+    repo._conn.execute("DELETE FROM snapshots")  # noqa: SLF001
+    # Real capture cycle must outrank any later auto_sighting placeholder.
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO snapshots(
+          snapshot_id, source_id, started_at, finished_at, trigger, stats_json, status
+        ) VALUES (
+          'real-cycle', 'src1', '2026-12-08T10:00:00.000000Z', '2026-12-08T10:01:00.000000Z',
+          'scheduled', '{"cycle_id":"c1"}', 'ok'
+        )
+        """
+    )
+    repo._conn.commit()  # noqa: SLF001
+    repo._ensure_snapshot_for_sighting("orphan-peer-snap", "peer1")  # noqa: SLF001
+    # Even if a placeholder is stamped "now", it must not win latest-cycle selection.
+    repo._conn.execute(  # noqa: SLF001
+        """
+        UPDATE snapshots
+        SET started_at='2099-01-01T00:00:00.000000Z',
+            finished_at='2099-01-01T00:00:00.000000Z'
+        WHERE snapshot_id='orphan-peer-snap'
+        """
+    )
+    repo._conn.commit()  # noqa: SLF001
+    latest = repo._latest_cycle_snapshot_ids()  # noqa: SLF001
+    assert latest == {"real-cycle"}
+    started = repo._conn.execute(  # noqa: SLF001
+        "SELECT trigger FROM snapshots WHERE snapshot_id='orphan-peer-snap'"
+    ).fetchone()
+    assert started["trigger"] == "auto_sighting"
+    repo.close()

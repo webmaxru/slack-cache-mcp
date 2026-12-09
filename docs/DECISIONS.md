@@ -166,10 +166,10 @@ Offline probe of Edge IDB showed reply **bodies** for threads where the desktop 
 Verified on S1: Slack `reply_count` includes `bot_message` and `thread_broadcast`. Lag rows (`rc = captured_le_lr − 1`) and same-rc wrong-`latest_reply` chimeras are deleted in `_migrate_issue25_schema`. The write path rejects lag (`rc < captured_le_lr`) always, and same-rc wrong-lr only when `replies_captured >= rc` already proves the tip under-covers; incomplete capture with `rc > captured_le_lr` is allowed.
 
 ### change_log identity
-`payload_sha256` hashes `canonical_payload_identity` (strips `first_seen`/`last_seen`/`snapshot_id`/`state_sha256`/`source`/`source_rank` and `raw.__meta__`/`raw.version`). `message_version` outbox rows emit only on new version insert; sightings rely on INSERT OR IGNORE with that identity. Peer apply skips unchanged canonical content and registers the peer in `sources`.
+`payload_sha256` hashes `canonical_payload_identity` (strips `first_seen`/`last_seen`/`snapshot_id`/`state_sha256`/`source`/`source_rank` and `raw.__meta__`/`raw.version`). `message_version` outbox rows emit on new insert and on reply-meta / attachment upgrades; idle unchanged content inserts 0 rows via that identity. Sightings likewise INSERT OR IGNORE. Peer apply skips only when local already dominates incoming mergeable metadata, and registers the peer in `sources`. v11 rehashes existing `change_log.payload_sha256` values to the canonical identity.
 
 ### Observation re-stamp
-Identical `(reply_count, latest_reply, source)` merges into the existing run. Edge/historical sources never extend `last_seen` on re-sight. `_ordered_seen_at` dense-rank remains for initial historical harvest only.
+Covering and adjacent same-signature runs merge re-sights (no fabricated µs). Non-adjacent same-signature stays distinct so A→B→A transitions survive. Edge/historical sources never extend `last_seen` on re-sight. `_ordered_seen_at` dense-rank remains for initial historical harvest only.
 
 ### ingested_at
-v10 backfill used MAX HLC; v11 re-backfills with MIN(HLC wall, first_seen). `SCHEMA_VERSION=11`.
+v10 backfill used MAX HLC; v11 re-backfills with MIN(local HLC wall, first_seen). Peer device HLCs are excluded from the MIN walk. `SCHEMA_VERSION=11`.

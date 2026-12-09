@@ -1696,12 +1696,14 @@ class SqliteRepository:
         ingested_fixed = self._rebackfill_ingested_at_min_v11()
         orphans_fixed = self._repair_orphan_snapshot_refs_v11()
         hlc_fixed = self._repair_change_log_hlc_monotonic_v10()
+        rehashed = self._rehash_change_log_canonical_identity_v11()
         for k, v in (
             ("issue25_observation_integrity_v11", "1"),
             ("issue25_chimeras_deleted", str(deleted)),
             ("issue25_ingested_at_rebackfilled", str(ingested_fixed)),
             ("issue25_orphan_snapshots_repaired", str(orphans_fixed)),
             ("issue25_hlc_monotonic_fixed", str(hlc_fixed)),
+            ("issue25_change_log_rehashed", str(rehashed)),
         ):
             self._conn.execute(
                 """
@@ -1799,7 +1801,11 @@ class SqliteRepository:
         return deleted
 
     def _rebackfill_ingested_at_min_v11(self) -> int:
-        """Force ingested_at to the earliest version HLC / first_seen (issue #25 P1-4)."""
+        """Force ingested_at to the earliest *local* version HLC / first_seen (issue #25 P1-4).
+
+        Peer change_log HLCs record the peer's write clock, not this archive's
+        ingestion time, so they are excluded from the MIN walk.
+        """
         updated = 0
         # Seed empty from first_seen.
         for table in ("messages", "message_versions", "message_sightings"):
@@ -1819,15 +1825,23 @@ class SqliteRepository:
                 END
                 """
             )
-        # Walk message_version change_log in seq order; keep MIN wall time per message.
+        # Walk local message_version change_log in seq order; keep MIN wall time.
         earliest: dict[tuple[str, str], str] = {}
         version_earliest: dict[tuple[str, str, str], str] = {}
         rows = self._conn.execute(
             """
-            SELECT seq, hlc, entity_key, payload_json
-            FROM change_log
-            WHERE entity='message_version'
-            ORDER BY seq ASC
+            SELECT cl.seq, cl.hlc, cl.entity_key, cl.payload_json
+            FROM change_log cl
+            WHERE cl.entity='message_version'
+              AND NOT EXISTS (
+                SELECT 1 FROM sources s
+                WHERE s.device_id=cl.device_id AND s.kind='peer'
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM devices d
+                WHERE d.device_id=cl.device_id AND d.label='peer'
+              )
+            ORDER BY cl.seq ASC
             """
         ).fetchall()
         for r in rows:
@@ -1876,6 +1890,49 @@ class SqliteRepository:
                 """,
                 (iso, channel_id, ts, sha, iso),
             )
+        return updated
+
+    def _rehash_change_log_canonical_identity_v11(self) -> int:
+        """Rewrite change_log.payload_sha256 with canonical_payload_identity (issue #25)."""
+        from slack_cache_mcp.sync.outbox import payload_sha256 as _payload_sha256
+
+        rows = self._conn.execute(
+            """
+            SELECT seq, device_id, entity, entity_key, payload_json, payload_sha256
+            FROM change_log
+            ORDER BY seq ASC
+            """
+        ).fetchall()
+        updated = 0
+        for r in rows:
+            try:
+                payload = json.loads(r["payload_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            new_sha = _payload_sha256(payload)
+            old_sha = str(r["payload_sha256"] or "")
+            if new_sha == old_sha:
+                continue
+            clash = self._conn.execute(
+                """
+                SELECT 1 FROM change_log
+                WHERE device_id=? AND entity=? AND entity_key=? AND payload_sha256=?
+                  AND seq!=?
+                """,
+                (r["device_id"], r["entity"], r["entity_key"], new_sha, r["seq"]),
+            ).fetchone()
+            if clash:
+                # Prefer the already-canonical duplicate; drop this legacy hash row.
+                self._conn.execute("DELETE FROM change_log WHERE seq=?", (r["seq"],))
+                updated += 1
+                continue
+            self._conn.execute(
+                "UPDATE change_log SET payload_sha256=? WHERE seq=?",
+                (new_sha, r["seq"]),
+            )
+            updated += 1
         return updated
 
     def _repair_orphan_snapshot_refs_v11(self) -> int:
@@ -2607,8 +2664,13 @@ class SqliteRepository:
                     """,
                     (observed_at, channel_id, thread_ts, keeper_oa, source),
                 )
-                # Child sighting uses the run's own last_seen (not a fabricated stamp).
-                seed_at = str(r["last_seen"] or keeper_oa)
+                if _is_edge_or_historical(source):
+                    # Keep child stamp inside the producing generation window.
+                    seed_at = str(r["last_seen"] or keeper_oa)
+                else:
+                    # Ordinary out-of-order merge into a successor: preserve the
+                    # real earlier observation time so a later split can recover it.
+                    seed_at = observed_at
                 _record_sighting(keeper_oa, seed_at, 1)
             return keeper_oa
 
@@ -4924,7 +4986,9 @@ class SqliteRepository:
         snap_cols = {
             row[1] for row in self._conn.execute("PRAGMA table_info(snapshots)").fetchall()
         }
-        now = _utc_now()
+        # Anchor placeholders in the past so they never become the "latest cycle"
+        # for cache_status / source_yield reporting (issue #25 Copilot).
+        placeholder_at = "1970-01-01T00:00:00.000000Z"
         stats = json.dumps(
             {"status": "ok", "auto_created_for_sighting": True},
             separators=(",", ":"),
@@ -4936,7 +5000,7 @@ class SqliteRepository:
                   snapshot_id, source_id, started_at, finished_at, trigger, stats_json, status
                 ) VALUES (?, ?, ?, ?, 'auto_sighting', ?, 'ok')
                 """,
-                (snapshot_id, source_id, now, now, stats),
+                (snapshot_id, source_id, placeholder_at, placeholder_at, stats),
             )
         else:
             self._conn.execute(
@@ -4945,7 +5009,7 @@ class SqliteRepository:
                   snapshot_id, source_id, started_at, finished_at, trigger, stats_json
                 ) VALUES (?, ?, ?, ?, 'auto_sighting', ?)
                 """,
-                (snapshot_id, source_id, now, now, stats),
+                (snapshot_id, source_id, placeholder_at, placeholder_at, stats),
             )
 
     def abort_unfinished_snapshots(self, *, reason: str = "superseded_by_new_cycle") -> int:
@@ -7094,20 +7158,66 @@ class SqliteRepository:
                 ),
             )
         if write_change_log:
-            # P1-2: emit message_version change_log only on new version insert.
-            # Sightings use canonical payload identity so volatile watermarks
-            # (first_seen/last_seen/snapshot_id/state_sha256) do not churn.
-            if inserted_new:
-                if folded_row is not None:
+            # P1-2: emit message_version on new insert *and* on reply-meta /
+            # attachment upgrades. Canonical payload identity strips volatile
+            # watermarks so idle cycles with unchanged content insert 0 rows.
+            if folded_row is not None:
+                try:
+                    folded_raw = json.loads(folded_row["raw_json"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    folded_raw = {}
+                if not isinstance(folded_raw, dict):
+                    folded_raw = {}
+                folded_reply_users = (
+                    list(folded_raw["reply_users"])
+                    if isinstance(folded_raw.get("reply_users"), list)
+                    else obs.reply_users
+                )
+                version_payload = {
+                    "channel_id": obs.channel_id,
+                    "ts": obs.ts,
+                    "workspace_key": obs.workspace_key,
+                    "content_sha256": target_sha,
+                    "edited_ts": folded_row["edited_ts"],
+                    "is_deletion": bool(folded_row["is_deletion"]),
+                    "is_partial": bool(folded_row["is_partial"]),
+                    "source_rank": int(folded_row["source_rank"]),
+                    "user_id": folded_row["user_id"],
+                    "thread_ts": folded_row["thread_ts"],
+                    "subtype": folded_row["subtype"],
+                    "text": folded_row["text"],
+                    "search_text": folded_row["search_text"],
+                    "raw": folded_raw,
+                    "source": obs.source,
+                    "reply_count": folded_row["reply_count"],
+                    "latest_reply": folded_row["latest_reply"],
+                    "reply_users": folded_reply_users,
+                    "first_seen": folded_row["first_seen"],
+                    "last_seen": folded_row["last_seen"],
+                }
+            else:
+                # Prefer the stored row after COALESCE updates so reply-meta
+                # upgrades (inserted_new=False) still emit a canonical fact.
+                stored = self._conn.execute(
+                    """
+                    SELECT edited_ts, is_deletion, is_partial, source_rank,
+                           user_id, thread_ts, subtype, text, search_text,
+                           raw_json, reply_count, latest_reply, first_seen, last_seen
+                    FROM message_versions
+                    WHERE channel_id=? AND ts=? AND content_sha256=?
+                    """,
+                    (obs.channel_id, obs.ts, target_sha),
+                ).fetchone()
+                if stored is not None:
                     try:
-                        folded_raw = json.loads(folded_row["raw_json"] or "{}")
+                        stored_raw = json.loads(stored["raw_json"] or "{}")
                     except (TypeError, json.JSONDecodeError):
-                        folded_raw = {}
-                    if not isinstance(folded_raw, dict):
-                        folded_raw = {}
-                    folded_reply_users = (
-                        list(folded_raw["reply_users"])
-                        if isinstance(folded_raw.get("reply_users"), list)
+                        stored_raw = {}
+                    if not isinstance(stored_raw, dict):
+                        stored_raw = obs.raw if isinstance(obs.raw, dict) else {}
+                    stored_reply_users = (
+                        list(stored_raw["reply_users"])
+                        if isinstance(stored_raw.get("reply_users"), list)
                         else obs.reply_users
                     )
                     version_payload = {
@@ -7115,22 +7225,22 @@ class SqliteRepository:
                         "ts": obs.ts,
                         "workspace_key": obs.workspace_key,
                         "content_sha256": target_sha,
-                        "edited_ts": folded_row["edited_ts"],
-                        "is_deletion": bool(folded_row["is_deletion"]),
-                        "is_partial": bool(folded_row["is_partial"]),
-                        "source_rank": int(folded_row["source_rank"]),
-                        "user_id": folded_row["user_id"],
-                        "thread_ts": folded_row["thread_ts"],
-                        "subtype": folded_row["subtype"],
-                        "text": folded_row["text"],
-                        "search_text": folded_row["search_text"],
-                        "raw": folded_raw,
+                        "edited_ts": stored["edited_ts"],
+                        "is_deletion": bool(stored["is_deletion"]),
+                        "is_partial": bool(stored["is_partial"]),
+                        "source_rank": int(stored["source_rank"]),
+                        "user_id": stored["user_id"],
+                        "thread_ts": stored["thread_ts"],
+                        "subtype": stored["subtype"],
+                        "text": stored["text"],
+                        "search_text": stored["search_text"],
+                        "raw": stored_raw,
                         "source": obs.source,
-                        "reply_count": folded_row["reply_count"],
-                        "latest_reply": folded_row["latest_reply"],
-                        "reply_users": folded_reply_users,
-                        "first_seen": folded_row["first_seen"],
-                        "last_seen": folded_row["last_seen"],
+                        "reply_count": stored["reply_count"],
+                        "latest_reply": stored["latest_reply"],
+                        "reply_users": stored_reply_users,
+                        "first_seen": stored["first_seen"],
+                        "last_seen": stored["last_seen"],
                     }
                 else:
                     version_payload = {
@@ -7155,15 +7265,15 @@ class SqliteRepository:
                         "first_seen": seen_at,
                         "last_seen": seen_at,
                     }
-                entity_key = f"{obs.channel_id}|{obs.ts}|{target_sha}"
-                self.append_entity_change(
-                    hlc=hlc,
-                    device_id=device_id,
-                    entity="message_version",
-                    entity_key=entity_key,
-                    payload=version_payload,
-                    commit=False,
-                )
+            entity_key = f"{obs.channel_id}|{obs.ts}|{target_sha}"
+            self.append_entity_change(
+                hlc=hlc,
+                device_id=device_id,
+                entity="message_version",
+                entity_key=entity_key,
+                payload=version_payload,
+                commit=False,
+            )
             if write_sighting:
                 sighting_payload = {
                     "channel_id": obs.channel_id,
@@ -8345,6 +8455,7 @@ class SqliteRepository:
             """
             SELECT snapshot_id, stats_json
             FROM snapshots
+            WHERE COALESCE(trigger, '') != 'auto_sighting'
             ORDER BY COALESCE(started_at, '') DESC, rowid DESC
             LIMIT 1
             """
@@ -8363,7 +8474,8 @@ class SqliteRepository:
             """
             SELECT snapshot_id
             FROM snapshots
-            WHERE json_valid(stats_json)
+            WHERE COALESCE(trigger, '') != 'auto_sighting'
+              AND json_valid(stats_json)
               AND json_extract(stats_json, '$.cycle_id') = ?
             """,
             (latest_cycle,),
@@ -10390,7 +10502,11 @@ class SqliteRepository:
             # Count replies that can fall inside the window as the growth in
             # observed reply_count between the since-edge and until-edge pairs,
             # minus replies already captured inside the window.
-            before_rc, _before_lr = _obs_pair_at_or_before(cid, tts, since_epoch)
+            # Open since → baseline 0 (do not use the all-time max as a floor).
+            if since_epoch is None:
+                before_rc, _before_lr = 0, None
+            else:
+                before_rc, _before_lr = _obs_pair_at_or_before(cid, tts, since_epoch)
             until_rc, _until_lr = _obs_pair_at_or_before(cid, tts, until_epoch)
             if until_rc is not None:
                 base_rc = int(before_rc or 0)
