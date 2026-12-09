@@ -1,0 +1,613 @@
+"""Issue #25 acceptance & regression tests: chimera/lag, change_log, restamp, ingested_at."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from slack_cache_mcp.domain.models import Channel, MessageObservation, Workspace
+from slack_cache_mcp.ingest.hashing import content_sha256
+from slack_cache_mcp.store.sqlite.repo import SCHEMA_VERSION, SqliteRepository
+from slack_cache_mcp.sync.apply import apply_change_row
+from slack_cache_mcp.sync.outbox import canonical_payload_identity, payload_sha256
+
+
+def _setup(repo: SqliteRepository) -> None:
+    repo.upsert_device("dev1", "test")
+    repo.upsert_source("src1", "dev1", "desktop", "/tmp/slack", None)
+    repo.upsert_workspace(
+        Workspace(
+            workspace_key="T09J9G50P00",
+            team_id="T09J9G50P00",
+            enterprise_id=None,
+            name="Legora",
+            domain="legora",
+            self_user_id="U1",
+            self_is_guest=False,
+            raw={"id": "T09J9G50P00", "name": "Legora"},
+        ),
+        "1-0-dev1",
+        "2026-11-20T00:00:00Z",
+        device_id="dev1",
+    )
+    repo.upsert_channel(
+        Channel(
+            channel_id="C09J9G50PSQ",
+            workspace_key="T09J9G50P00",
+            context_team_id=None,
+            name="general",
+            kind="public",
+            is_ext_shared=False,
+            is_archived=False,
+            is_member=True,
+            topic=None,
+            purpose=None,
+            im_user_id=None,
+            raw={"id": "C09J9G50PSQ", "name": "general"},
+        ),
+        "1-0-dev1",
+        "2026-11-20T00:00:00Z",
+        device_id="dev1",
+    )
+    repo.begin_snapshot("snap1", "src1", "test")
+
+
+def _msg(
+    channel_id: str,
+    ts: str,
+    text: str,
+    *,
+    thread_ts: str | None = None,
+    reply_count: int | None = None,
+    latest_reply: str | None = None,
+    reply_users: list[str] | None = None,
+    source: str = "redux.messages",
+    raw_extra: dict[str, object] | None = None,
+) -> MessageObservation:
+    raw: dict[str, object] = {"ts": ts, "user": "U1", "text": text, "type": "message"}
+    if thread_ts:
+        raw["thread_ts"] = thread_ts
+    if reply_count is not None:
+        raw["reply_count"] = reply_count
+    if latest_reply is not None:
+        raw["latest_reply"] = latest_reply
+    if reply_users is not None:
+        raw["reply_users"] = reply_users
+    if raw_extra:
+        raw.update(raw_extra)
+    return MessageObservation(
+        channel_id=channel_id,
+        ts=ts,
+        workspace_key="T09J9G50P00",
+        user_id="U1",
+        thread_ts=thread_ts,
+        subtype=None,
+        text=text,
+        search_text=text,
+        content_sha256=content_sha256(raw),
+        edited_ts=None,
+        is_deletion=False,
+        is_partial=False,
+        source=source,
+        source_rank=80,
+        raw=raw,
+        reply_count=reply_count,
+        latest_reply=latest_reply,
+        reply_users=reply_users or [],
+        file_ids=[],
+    )
+
+
+_NEW_CHIMERA_SQL = """
+SELECT o.channel_id, o.thread_ts, o.reply_count, o.latest_reply, o.source
+FROM thread_observations o
+JOIN threads t ON t.channel_id=o.channel_id AND t.thread_ts=o.thread_ts
+WHERE t.coverage_state='complete'
+  AND o.source NOT IN ('captured_floor','recovered_backup') AND o.source NOT LIKE 'derived.%'
+  AND o.reply_count IS NOT NULL AND o.latest_reply IS NOT NULL
+  AND o.reply_count > (SELECT COUNT(*) FROM messages m
+                       WHERE m.channel_id=o.channel_id AND m.thread_ts=o.thread_ts
+                         AND m.is_reply=1 AND COALESCE(m.is_edit_artifact,0)=0
+                         AND m.ts_num <= CAST(o.latest_reply AS REAL))
+"""
+
+_LAG_SQL = """
+SELECT o.channel_id, o.thread_ts, o.reply_count, o.latest_reply, o.source
+FROM thread_observations o
+JOIN threads t ON t.channel_id=o.channel_id AND t.thread_ts=o.thread_ts
+WHERE t.coverage_state='complete'
+  AND o.source NOT IN ('captured_floor','recovered_backup') AND o.source NOT LIKE 'derived.%'
+  AND o.reply_count IS NOT NULL AND o.latest_reply IS NOT NULL
+  AND o.reply_count != (SELECT COUNT(*) FROM messages m
+                        WHERE m.channel_id=o.channel_id AND m.thread_ts=o.thread_ts
+                          AND m.is_reply=1 AND COALESCE(m.is_edit_artifact,0)=0
+                          AND m.ts_num <= CAST(o.latest_reply AS REAL))
+"""
+
+
+def test_schema_version_is_11(tmp_path: Path) -> None:
+    repo = SqliteRepository(tmp_path / "v11.db")
+    assert SCHEMA_VERSION == "11"
+    assert repo.get_meta("schema_version") == "11"
+    assert repo.get_meta("issue25_observation_integrity_v11") == "1"
+    repo.close()
+
+
+def test_p1_1_same_rc_wrong_latest_reply_rejected(tmp_path: Path) -> None:
+    """rc=12 with latest_reply that only covers 11 replies must not be stored."""
+    repo = SqliteRepository(tmp_path / "same_rc.db")
+    _setup(repo)
+    tts = "1792671527.891619"
+    true_lr = "1795444241.229239"
+    wrong_lr = "1795443569.208079"
+    # Root + 12 replies; wrong_lr is the 11th reply ts.
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", tts, "root", reply_count=12, latest_reply=true_lr),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-12-03T09:00:00Z",
+        hlc="1000-0-dev1",
+    )
+    reply_ts_list = [f"179544350{i}.000001" for i in range(10)]
+    reply_ts_list.append(wrong_lr)
+    reply_ts_list.append(true_lr)
+    for i, rts in enumerate(reply_ts_list):
+        repo.ingest_observation(
+            _msg("C09J9G50PSQ", rts, f"r{i}", thread_ts=tts),
+            device_id="dev1",
+            snapshot_id="snap1",
+            state_sha256="s1",
+            seen_at="2026-12-03T09:01:00Z",
+            hlc=f"1000-{i + 1}-dev1",
+        )
+    # Attempt chimera write after replies exist.
+    repo._upsert_thread_reply_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        seen_at="2026-12-03T10:00:00Z",
+        reply_count=12,
+        latest_reply=wrong_lr,
+        reply_users=["U1"],
+        source="redux.messages",
+        hlc="2000-0-dev1",
+    )
+    pairs = {
+        (r["reply_count"], r["latest_reply"])
+        for r in repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT reply_count, latest_reply FROM thread_observations
+            WHERE channel_id=? AND thread_ts=? AND source='redux.messages'
+            """,
+            ("C09J9G50PSQ", tts),
+        ).fetchall()
+    }
+    assert (12, wrong_lr) not in pairs
+    assert (12, true_lr) in pairs
+    assert repo._conn.execute(_NEW_CHIMERA_SQL).fetchall() == []  # noqa: SLF001
+    repo.close()
+
+
+def test_p1_1_lag_rows_deleted_by_migration(tmp_path: Path) -> None:
+    """rc lags captured_le_lr (artefact) — v11 migration deletes them."""
+    db = tmp_path / "lag.db"
+    repo = SqliteRepository(db)
+    _setup(repo)
+    tts = "1792577991.986489"
+    lr = "1795532997.450469"
+    # Plant complete thread with 30 replies ≤ lr but lag observation rc=29.
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO threads(
+          channel_id, thread_ts, reply_count_reported, replies_captured,
+          last_reply_ts, updated_hlc, coverage_state
+        ) VALUES (?, ?, 30, 30, ?, '1-0-dev1', 'complete')
+        """,
+        ("C09J9G50PSQ", tts, lr),
+    )
+    for i in range(30):
+        rts = f"17955329{i:02d}.000001" if i < 29 else lr
+        repo._conn.execute(  # noqa: SLF001
+            """
+            INSERT INTO messages(
+              channel_id, ts, ts_num, workspace_key, user_id, bot_id, username,
+              thread_ts, is_reply, subtype, text, search_text, current_sha256,
+              version_count, edited_ts, deleted_state, reply_count, latest_reply,
+              reply_users_json, has_files, has_links, content_kind, file_ids_json,
+              is_edit_artifact, first_seen, last_seen, ingested_at
+            ) VALUES (
+              'C09J9G50PSQ', ?, ?, 'T09J9G50P00', 'U1', NULL, NULL, ?, 1, NULL,
+              'r', 'r', 'sha', 1, NULL, 'none', NULL, NULL, NULL, 0, 0, NULL, NULL,
+              0, '2026-12-04T22:16:42Z', '2026-12-04T22:16:42Z', '2026-12-04T22:16:42Z'
+            )
+            """,
+            (rts, float(rts), tts),
+        )
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO thread_observations(
+          channel_id, thread_ts, reply_count, latest_reply, reply_users_json,
+          observed_at, source, first_seen, last_seen, sightings
+        ) VALUES
+          (?, ?, 29, ?, NULL, '2026-12-04T22:16:42.000000Z', 'idb.leveldb.historical',
+           '2026-12-04T22:16:42.000000Z', '2026-12-04T22:16:42.000000Z', 1),
+          (?, ?, 30, ?, NULL, '2026-12-04T22:17:00.000000Z', 'idb.leveldb.historical',
+           '2026-12-04T22:17:00.000000Z', '2026-12-04T22:17:00.000000Z', 1)
+        """,
+        ("C09J9G50PSQ", tts, lr, "C09J9G50PSQ", tts, lr),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "DELETE FROM meta WHERE key='issue25_observation_integrity_v11'"
+    )
+    repo._conn.commit()  # noqa: SLF001
+    before = len(repo._conn.execute(_LAG_SQL).fetchall())  # noqa: SLF001
+    assert before >= 1
+    repo.close()
+
+    migrated = SqliteRepository(db)
+    assert migrated.get_meta("issue25_observation_integrity_v11") == "1"
+    deleted = int(migrated.get_meta("issue25_chimeras_deleted") or "0")
+    assert deleted >= 1
+    assert migrated._conn.execute(_LAG_SQL).fetchall() == []  # noqa: SLF001
+    pairs = {
+        (r["reply_count"], r["latest_reply"])
+        for r in migrated._conn.execute(  # noqa: SLF001
+            """
+            SELECT reply_count, latest_reply FROM thread_observations
+            WHERE channel_id=? AND thread_ts=? AND source='idb.leveldb.historical'
+            """,
+            ("C09J9G50PSQ", tts),
+        ).fetchall()
+    }
+    assert (29, lr) not in pairs
+    assert (30, lr) in pairs
+    migrated.close()
+
+
+def test_p1_2_idle_reingest_no_change_log_churn(tmp_path: Path) -> None:
+    repo = SqliteRepository(tmp_path / "churn.db")
+    _setup(repo)
+    obs = _msg("C09J9G50PSQ", "1794928809.000001", "hello")
+    repo.ingest_observation(
+        obs,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="state-a",
+        seen_at="2026-12-07T17:15:15Z",
+        hlc="1000-0-dev1",
+    )
+    before = repo.change_log_count()
+    # Second cycle: same content, new snapshot / seen_at / state hash.
+    repo.begin_snapshot("snap2", "src1", "test")
+    repo.ingest_observation(
+        obs,
+        device_id="dev1",
+        snapshot_id="snap2",
+        state_sha256="state-b",
+        seen_at="2026-12-08T21:00:00Z",
+        hlc="2000-0-dev1",
+    )
+    after = repo.change_log_count()
+    assert after == before
+    repo.close()
+
+
+def test_p1_2_meta_and_source_flip_do_not_create_version(tmp_path: Path) -> None:
+    repo = SqliteRepository(tmp_path / "meta.db")
+    _setup(repo)
+    base = _msg(
+        "C09J9G50PSQ",
+        "1794928809.111111",
+        "stable",
+        raw_extra={"__meta__": {"lastUpdatedTs": 100}, "version": "1"},
+    )
+    repo.ingest_observation(
+        base,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-12-07T17:15:15Z",
+        hlc="1000-0-dev1",
+    )
+    flipped = _msg(
+        "C09J9G50PSQ",
+        "1794928809.111111",
+        "stable",
+        source="idb.leveldb.historical",
+        raw_extra={"__meta__": {"lastUpdatedTs": 999}, "version": "2"},
+    )
+    # Same canonical content hash despite __meta__/version/source flip.
+    assert flipped.content_sha256 == base.content_sha256
+    inserted = repo.ingest_observation(
+        flipped,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at="2026-12-08T17:15:15Z",
+        hlc="2000-0-dev1",
+    )
+    assert inserted is False
+    n_versions = repo._conn.execute(  # noqa: SLF001
+        "SELECT COUNT(*) AS c FROM message_versions WHERE ts=?",
+        ("1794928809.111111",),
+    ).fetchone()["c"]
+    assert n_versions == 1
+    # Canonical payload identity ignores volatiles.
+    a = {
+        "channel_id": "C",
+        "ts": "1",
+        "content_sha256": "x",
+        "text": "hi",
+        "source": "redux.messages",
+        "first_seen": "a",
+        "raw": {"text": "hi", "__meta__": {"t": 1}, "version": "1"},
+    }
+    b = {
+        "channel_id": "C",
+        "ts": "1",
+        "content_sha256": "x",
+        "text": "hi",
+        "source": "idb.leveldb",
+        "first_seen": "b",
+        "raw": {"text": "hi", "__meta__": {"t": 2}, "version": "9"},
+    }
+    assert payload_sha256(a) == payload_sha256(b)
+    assert "source" not in canonical_payload_identity(a)
+    assert "__meta__" not in canonical_payload_identity(a)["raw"]
+    repo.close()
+
+
+def test_p1_2_peer_replay_skips_unchanged_and_registers_source(tmp_path: Path) -> None:
+    repo = SqliteRepository(tmp_path / "peer.db")
+    _setup(repo)
+    obs = _msg("C09J9G50PSQ", "1794928809.222222", "peer-body")
+    repo.ingest_observation(
+        obs,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-12-07T17:15:15Z",
+        hlc="1000-0-dev1",
+    )
+    peer = "01M8H2C5M5H22G3RHCCM1BR98V"
+    payload = {
+        "channel_id": obs.channel_id,
+        "ts": obs.ts,
+        "workspace_key": obs.workspace_key,
+        "content_sha256": obs.content_sha256,
+        "edited_ts": None,
+        "is_deletion": False,
+        "is_partial": False,
+        "source_rank": 80,
+        "user_id": "U1",
+        "thread_ts": None,
+        "subtype": None,
+        "text": obs.text,
+        "search_text": obs.text,
+        "raw": obs.raw,
+        "source": "redux.messages",
+        "reply_count": None,
+        "latest_reply": None,
+        "reply_users": [],
+        "first_seen": "2026-12-07T17:15:15Z",
+        "last_seen": "2026-12-08T21:00:00Z",
+    }
+    row = {
+        "device_id": peer,
+        "entity": "message_version",
+        "entity_key": f"{obs.channel_id}|{obs.ts}|{obs.content_sha256}",
+        "op": "upsert",
+        "hlc": "3000-0-" + peer,
+        "payload_json": payload,
+        "payload_sha256": payload_sha256(payload),
+    }
+    ok1, _ = apply_change_row(repo, row)
+    assert ok1 is False  # canonical content already local
+    src = repo._conn.execute(  # noqa: SLF001
+        "SELECT 1 FROM sources WHERE device_id=?", (peer,)
+    ).fetchone()
+    assert src is not None
+    # Second replay adds 0 rows.
+    before = repo.change_log_count()
+    ok2, _ = apply_change_row(repo, row)
+    assert ok2 is False
+    assert repo.change_log_count() == before
+    repo.close()
+
+
+def test_p1_3_replay_known_pair_merges_run(tmp_path: Path) -> None:
+    repo = SqliteRepository(tmp_path / "restamp.db")
+    _setup(repo)
+    tts = "1794478796.142119"
+    pair_lr = "1794574486.058199"
+    first = "2026-11-30T21:11:00Z"
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            tts,
+            "root",
+            reply_count=10,
+            latest_reply=pair_lr,
+            source="edge.redux.messages",
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="edge-sha",
+        seen_at=first,
+        hlc="1000-0-dev1",
+    )
+    runs_before = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT COUNT(*) AS c FROM thread_observations
+        WHERE channel_id=? AND thread_ts=? AND source='edge.redux.messages'
+          AND reply_count=10 AND latest_reply=?
+        """,
+        ("C09J9G50PSQ", tts, pair_lr),
+    ).fetchone()["c"]
+    assert runs_before == 1
+    # Fabricated µs replay stamps must merge, not open new runs.
+    for i, stamp in enumerate(
+        (
+            "2026-12-08T16:28:46.000001Z",
+            "2026-12-08T16:53:32.000050Z",
+            "2026-12-08T20:46:21.000116Z",
+        )
+    ):
+        repo._upsert_thread_reply_observation(  # noqa: SLF001
+            channel_id="C09J9G50PSQ",
+            thread_ts=tts,
+            seen_at=stamp,
+            reply_count=10,
+            latest_reply=pair_lr,
+            reply_users=None,
+            source="edge.redux.messages",
+            hlc=f"2000-{i}-dev1",
+        )
+    runs_after = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT observed_at, last_seen, sightings FROM thread_observations
+        WHERE channel_id=? AND thread_ts=? AND source='edge.redux.messages'
+          AND reply_count=10 AND latest_reply=?
+        """,
+        ("C09J9G50PSQ", tts, pair_lr),
+    ).fetchall()
+    assert len(runs_after) == 1
+    assert runs_after[0]["last_seen"] == "2026-11-30T21:11:00.000000Z"
+    assert int(runs_after[0]["sightings"]) > 1
+    repo.close()
+
+
+def test_p1_4_ingested_at_keeps_earliest_across_versions(tmp_path: Path) -> None:
+    repo = SqliteRepository(tmp_path / "ingest.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    early = "2026-11-27T12:00:00Z"
+    late = "2026-12-08T17:01:00Z"
+    # HLC wall times aligned with early/late so MIN backfill stays realistic.
+    early_hlc = "1795773600000-0-dev1"  # ~2026-11-27T12:00:00Z
+    late_hlc = "1796746860000-0-dev1"  # ~2026-12-08T17:01:00Z
+    v1 = _msg("C09J9G50PSQ", ts, "first")
+    repo.ingest_observation(
+        v1,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=early,
+        hlc=early_hlc,
+        ingested_at=early,
+    )
+    v2 = _msg("C09J9G50PSQ", ts, "edited later")
+    assert v2.content_sha256 != v1.content_sha256
+    repo.ingest_observation(
+        v2,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at=late,
+        hlc=late_hlc,
+        ingested_at=late,
+    )
+    row = repo._conn.execute(  # noqa: SLF001
+        "SELECT ingested_at FROM messages WHERE ts=?", (ts,)
+    ).fetchone()
+    assert row["ingested_at"] == early
+    # Simulate bad MAX backfill then re-open for v11 MIN repair.
+    repo._conn.execute(  # noqa: SLF001
+        "UPDATE messages SET ingested_at=? WHERE ts=?",
+        (late, ts),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "DELETE FROM meta WHERE key='issue25_observation_integrity_v11'"
+    )
+    repo._conn.commit()  # noqa: SLF001
+    db = tmp_path / "ingest.db"
+    repo.close()
+    migrated = SqliteRepository(db)
+    fixed = migrated._conn.execute(  # noqa: SLF001
+        "SELECT ingested_at FROM messages WHERE ts=?", (ts,)
+    ).fetchone()
+    assert fixed["ingested_at"] <= early or fixed["ingested_at"].startswith("2026-11-27")
+    # whats_new since after first_seen must not treat early-first messages as new
+    # when ingested_at was repaired back to the early HLC/first_seen.
+    result = migrated.whats_new(since="2026-12-07T20:44:00Z", workspace="T09J9G50P00", limit=50)
+    assert ts not in {m["ts"] for m in result["messages"]}
+    migrated.close()
+
+
+def test_p2_orphan_snapshot_refs_repaired(tmp_path: Path) -> None:
+    db = tmp_path / "orphan.db"
+    repo = SqliteRepository(db)
+    _setup(repo)
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", "1790000001.000001", "x"),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s",
+        seen_at="2026-12-03T12:00:00Z",
+        hlc="1000-0-dev1",
+    )
+    # Plant an orphan snapshot id on the sighting.
+    repo._conn.execute(  # noqa: SLF001
+        """
+        UPDATE message_sightings
+        SET last_snapshot_id='01M9BT57EEWY9NGFKZMEAF731R'
+        WHERE channel_id='C09J9G50PSQ' AND ts='1790000001.000001'
+        """
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "DELETE FROM meta WHERE key='issue25_observation_integrity_v11'"
+    )
+    repo._conn.commit()  # noqa: SLF001
+    repo.close()
+    migrated = SqliteRepository(db)
+    assert (
+        migrated._conn.execute(  # noqa: SLF001
+            "SELECT 1 FROM snapshots WHERE snapshot_id='01M9BT57EEWY9NGFKZMEAF731R'"
+        ).fetchone()
+        is not None
+    )
+    migrated.close()
+
+
+def test_p2_hlc_monotonic_per_device(tmp_path: Path) -> None:
+    repo = SqliteRepository(tmp_path / "hlc.db")
+    _setup(repo)
+    repo.append_entity_change(
+        hlc="2000-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key="C|1|a",
+        payload={"channel_id": "C", "ts": "1", "content_sha256": "a", "text": "a"},
+    )
+    repo.append_entity_change(
+        hlc="1000-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key="C|2|b",
+        payload={"channel_id": "C", "ts": "2", "content_sha256": "b", "text": "b"},
+    )
+    # Peer device with an older wall clock must not be forced past local seq HLC
+    # globally — only within its own device stream.
+    repo.append_entity_change(
+        hlc="500-0-peer",
+        device_id="peer",
+        entity="message_version",
+        entity_key="C|3|c",
+        payload={"channel_id": "C", "ts": "3", "content_sha256": "c", "text": "c"},
+    )
+    bad = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT COUNT(*) AS c FROM change_log a
+        JOIN change_log b
+          ON b.device_id=a.device_id AND b.seq > a.seq
+        WHERE NOT EXISTS (
+          SELECT 1 FROM change_log m
+          WHERE m.device_id=a.device_id AND m.seq > a.seq AND m.seq < b.seq
+        ) AND b.hlc <= a.hlc
+        """
+    ).fetchone()["c"]
+    assert bad == 0
+    peer_hlc = repo._conn.execute(  # noqa: SLF001
+        "SELECT hlc FROM change_log WHERE device_id='peer'"
+    ).fetchone()["hlc"]
+    assert peer_hlc.startswith("500-")
+    repo.close()

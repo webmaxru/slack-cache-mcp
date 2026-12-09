@@ -122,10 +122,12 @@ WHERE o.source NOT IN ('captured_floor','recovered_backup') AND o.source NOT LIK
 
 
 def test_schema_version_is_10(tmp_path: Path) -> None:
+    """v10 migration still runs; current schema is v11 (issue #25)."""
     repo = SqliteRepository(tmp_path / "v10.db")
-    assert SCHEMA_VERSION == "10"
-    assert repo.get_meta("schema_version") == "10"
+    assert SCHEMA_VERSION == "11"
+    assert repo.get_meta("schema_version") == "11"
     assert repo.get_meta("issue23_observation_integrity_v10") == "1"
+    assert repo.get_meta("issue25_observation_integrity_v11") == "1"
     cols = {
         r[1] for r in repo._conn.execute("PRAGMA table_info(messages)").fetchall()  # noqa: SLF001
     }

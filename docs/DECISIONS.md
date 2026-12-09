@@ -159,3 +159,17 @@ Offline probe of Edge IDB showed reply **bodies** for threads where the desktop 
 - Edge never drives suspected-deletion; desktop coverage skips ts that already have `edge.*` sightings.
 - Known state generations still record multi-source sightings (desktop vs Edge provenance).
 - Doctor inventories Session/Local Storage / HTTP cache only on desktop profiles; Edge is Slack-IDB-only.
+
+## 2026-12-09 — Issue #25 schema v11 (Bug report #7)
+
+### P1-1(b) reply_count lag = artefact
+Verified on S1: Slack `reply_count` includes `bot_message` and `thread_broadcast`. Lag rows (`rc = captured_le_lr − 1`) and same-rc wrong-`latest_reply` chimeras are deleted in `_migrate_issue25_schema`; the write path rejects `rc ≠ captured_le_lr` when replies ≤ `latest_reply` are already present.
+
+### change_log identity
+`payload_sha256` hashes `canonical_payload_identity` (strips `first_seen`/`last_seen`/`snapshot_id`/`state_sha256`/`source`/`source_rank` and `raw.__meta__`/`raw.version`). `message_version` outbox rows emit only on new version insert; sightings rely on INSERT OR IGNORE with that identity. Peer apply skips unchanged canonical content and registers the peer in `sources`.
+
+### Observation re-stamp
+Identical `(reply_count, latest_reply, source)` merges into the existing run. Edge/historical sources never extend `last_seen` on re-sight. `_ordered_seen_at` dense-rank remains for initial historical harvest only.
+
+### ingested_at
+v10 backfill used MAX HLC; v11 re-backfills with MIN(HLC wall, first_seen). `SCHEMA_VERSION=11`.
