@@ -163,13 +163,16 @@ Offline probe of Edge IDB showed reply **bodies** for threads where the desktop 
 ## 2026-12-09 — Issue #25 schema v11 (Bug report #7)
 
 ### P1-1(b) reply_count lag = artefact
-Verified on S1: Slack `reply_count` includes `bot_message` and `thread_broadcast`. Lag rows (`rc = captured_le_lr − 1`) and same-rc wrong-`latest_reply` chimeras are deleted in `_migrate_issue25_schema`. The write path rejects lag (`rc < captured_le_lr`) always, and same-rc wrong-lr only when `replies_captured >= rc` already proves the tip under-covers; incomplete capture with `rc > captured_le_lr` is allowed.
+Verified on S1: Slack `reply_count` includes `bot_message` and `thread_broadcast`. Lag rows (`rc = captured_le_lr − 1`) and same-rc wrong-`latest_reply` chimeras are deleted in `_migrate_issue25_schema`. The write path rejects lag (`rc < live captured_le_lr`) always, rejects tip-before-all-replies, and rejects under-covered tips only when `coverage_state='complete'`; incomplete capture with `rc > captured_le_lr` is allowed.
 
 ### change_log identity
-`payload_sha256` hashes `canonical_payload_identity` (strips `first_seen`/`last_seen`/`snapshot_id`/`state_sha256`/`source`/`source_rank` and `raw.__meta__`/`raw.version`). `message_version` outbox rows emit on new insert and on reply-meta / attachment upgrades; idle unchanged content inserts 0 rows via that identity. Sightings likewise INSERT OR IGNORE. Peer apply skips only when local already dominates incoming mergeable metadata, and registers the peer in `sources`. v11 rehashes existing `change_log.payload_sha256` values to the canonical identity.
+`payload_sha256` hashes `canonical_payload_identity` (strips `first_seen`/`last_seen`/`snapshot_id`/`state_sha256`/`source` and `raw.__meta__`/`raw.version`; keeps `source_rank` so rank upgrades mint new facts). `message_version` outbox rows emit on new insert and on reply-meta / attachment upgrades; idle unchanged content inserts 0 rows via that identity. A→B→A reply-meta returns uniquify the final hash with `|hlc` when the canonical identity already exists after an intervening fact. Sightings likewise INSERT OR IGNORE. Peer apply skips only when local already dominates incoming mergeable metadata (reply pair, partial flag, rank, reply_users), and registers the peer in `sources`. v11 rehashes existing `change_log.payload_sha256` values to the canonical identity.
 
 ### Observation re-stamp
 Covering and adjacent same-signature runs merge re-sights (no fabricated µs). Non-adjacent same-signature stays distinct so A→B→A transitions survive. Edge/historical sources never extend `last_seen` on re-sight. `_ordered_seen_at` dense-rank remains for initial historical harvest only.
 
 ### ingested_at
-v10 backfill used MAX HLC; v11 re-backfills with MIN(local HLC wall, first_seen). Peer device HLCs are excluded from the MIN walk. `SCHEMA_VERSION=11`.
+v10 backfill used MAX HLC; v11 re-backfills with MIN(local HLC wall, first_seen). Only devices with `sources.kind IN ('desktop','edge','test')` contribute HLC walls (positive local-capture filter; negative `kind='peer'` misses unlabeled peers). `SCHEMA_VERSION=11`.
+
+### Write-path lag / chimera (Copilot R2)
+Lag reject counts `deleted_state='none'` replies only. Under-covered tips are rejected only on `coverage_state='complete'`. Tips that precede every live reply with `rc>0` are rejected. Strengthened v6 cleanup requires a strictly newer tip (`>`), so equal-tip lag leftovers on incomplete threads do not delete the genuine higher-rc row.

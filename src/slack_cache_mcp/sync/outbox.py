@@ -17,7 +17,8 @@ _VOLATILE_IDENTITY_FIELDS = frozenset(
         "snapshot_id",
         "state_sha256",
         "source",
-        "source_rank",
+        # source_rank stays in identity: choose_current ranks on it, so a later
+        # higher-rank upgrade must mint a new outbox fact (issue #25 Copilot R2).
     }
 )
 

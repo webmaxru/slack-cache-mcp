@@ -107,6 +107,7 @@ WHERE t.coverage_state='complete'
   AND o.reply_count > (SELECT COUNT(*) FROM messages m
                        WHERE m.channel_id=o.channel_id AND m.thread_ts=o.thread_ts
                          AND m.is_reply=1 AND COALESCE(m.is_edit_artifact,0)=0
+                         AND m.deleted_state='none'
                          AND m.ts_num <= CAST(o.latest_reply AS REAL))
 """
 
@@ -120,6 +121,7 @@ WHERE t.coverage_state='complete'
   AND o.reply_count != (SELECT COUNT(*) FROM messages m
                         WHERE m.channel_id=o.channel_id AND m.thread_ts=o.thread_ts
                           AND m.is_reply=1 AND COALESCE(m.is_edit_artifact,0)=0
+                          AND m.deleted_state='none'
                           AND m.ts_num <= CAST(o.latest_reply AS REAL))
 """
 
@@ -770,4 +772,375 @@ def test_copilot_r1_auto_sighting_not_latest_cycle(tmp_path: Path) -> None:
         "SELECT trigger FROM snapshots WHERE snapshot_id='orphan-peer-snap'"
     ).fetchone()
     assert started["trigger"] == "auto_sighting"
+    repo.close()
+
+
+def test_copilot_r2_v6_equal_tip_keeps_higher_rc_on_partial(tmp_path: Path) -> None:
+    """Equal-tip lag leftover must not delete the genuine higher-rc row."""
+    db = tmp_path / "partial-lag.db"
+    repo = SqliteRepository(db)
+    _setup(repo)
+    tts = "1792577991.986489"
+    lr = "1795532997.450469"
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO threads(
+          channel_id, thread_ts, reply_count_reported, replies_captured,
+          last_reply_ts, updated_hlc, coverage_state
+        ) VALUES (?, ?, 30, 20, ?, '1-0-dev1', 'partial')
+        """,
+        ("C09J9G50PSQ", tts, lr),
+    )
+    for i in range(20):
+        rts = f"17955329{i:02d}.000001" if i < 19 else lr
+        repo._conn.execute(  # noqa: SLF001
+            """
+            INSERT INTO messages(
+              channel_id, ts, ts_num, workspace_key, user_id, bot_id, username,
+              thread_ts, is_reply, subtype, text, search_text, current_sha256,
+              version_count, edited_ts, deleted_state, reply_count, latest_reply,
+              reply_users_json, has_files, has_links, content_kind, file_ids_json,
+              is_edit_artifact, first_seen, last_seen, ingested_at
+            ) VALUES (
+              'C09J9G50PSQ', ?, ?, 'T09J9G50P00', 'U1', NULL, NULL, ?, 1, NULL,
+              'r', 'r', 'sha', 1, NULL, 'none', NULL, NULL, NULL, 0, 0, NULL, NULL,
+              0, '2026-12-04T22:16:42Z', '2026-12-04T22:16:42Z', '2026-12-04T22:16:42Z'
+            )
+            """,
+            (rts, float(rts), tts),
+        )
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO thread_observations(
+          channel_id, thread_ts, reply_count, latest_reply, reply_users_json,
+          observed_at, source, first_seen, last_seen, sightings
+        ) VALUES
+          (?, ?, 29, ?, NULL, '2026-12-04T22:16:42.000000Z', 'redux.messages',
+           '2026-12-04T22:16:42.000000Z', '2026-12-04T22:16:42.000000Z', 1),
+          (?, ?, 30, ?, NULL, '2026-12-04T22:17:00.000000Z', 'redux.messages',
+           '2026-12-04T22:17:00.000000Z', '2026-12-04T22:17:00.000000Z', 1)
+        """,
+        ("C09J9G50PSQ", tts, lr, "C09J9G50PSQ", tts, lr),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "DELETE FROM meta WHERE key='issue25_observation_integrity_v11'"
+    )
+    repo._conn.commit()  # noqa: SLF001
+    repo.close()
+    migrated = SqliteRepository(db)
+    pairs = {
+        (r["reply_count"], r["latest_reply"])
+        for r in migrated._conn.execute(  # noqa: SLF001
+            """
+            SELECT reply_count, latest_reply FROM thread_observations
+            WHERE channel_id=? AND thread_ts=? AND source='redux.messages'
+            """,
+            ("C09J9G50PSQ", tts),
+        ).fetchall()
+    }
+    assert (30, lr) in pairs
+    migrated.close()
+
+
+def test_copilot_r2_ingested_at_ignores_unlabeled_peer_hlc(tmp_path: Path) -> None:
+    """Peer devices without kind='peer' must not backdate local ingested_at."""
+    db = tmp_path / "peer-hlc.db"
+    repo = SqliteRepository(db)
+    _setup(repo)
+    ts = "1795443569.208079"
+    local_iso = "2026-12-08T17:01:00Z"
+    local_hlc = "1796746860000-0-dev1"
+    peer = "01PEERDEVICE00000000000001"
+    # Peer has a custom label and no kind='peer' source — old negative filters miss it.
+    repo._conn.execute(  # noqa: SLF001
+        "INSERT INTO devices(device_id, label, created_at) VALUES (?, 'URN4', ?)",
+        (peer, local_iso),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO sources(source_id, device_id, kind, path_hint, slack_version,
+                            first_seen, last_seen)
+        VALUES ('peer-src', ?, 'sync', 'bundle', NULL, ?, ?)
+        """,
+        (peer, local_iso, local_iso),
+    )
+    obs = _msg("C09J9G50PSQ", ts, "body")
+    repo.ingest_observation(
+        obs,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=local_iso,
+        hlc=local_hlc,
+        ingested_at=local_iso,
+    )
+    early_peer_hlc = "1795773600000-0-" + peer  # ~2026-11-27
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO change_log(
+          hlc, device_id, entity, entity_key, op, payload_json, payload_sha256
+        ) VALUES (?, ?, 'message_version', ?, 'upsert', ?, 'peer-sha')
+        """,
+        (
+            early_peer_hlc,
+            peer,
+            f"C09J9G50PSQ|{ts}|{obs.content_sha256}",
+            __import__("json").dumps(
+                {
+                    "channel_id": "C09J9G50PSQ",
+                    "ts": ts,
+                    "content_sha256": obs.content_sha256,
+                    "text": "body",
+                }
+            ),
+        ),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "UPDATE messages SET ingested_at=? WHERE ts=?",
+        (local_iso, ts),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "DELETE FROM meta WHERE key='issue25_observation_integrity_v11'"
+    )
+    repo._conn.commit()  # noqa: SLF001
+    repo.close()
+    migrated = SqliteRepository(db)
+    fixed = migrated._conn.execute(  # noqa: SLF001
+        "SELECT ingested_at FROM messages WHERE ts=?", (ts,)
+    ).fetchone()
+    assert not str(fixed["ingested_at"]).startswith("2026-11-27")
+    migrated.close()
+
+
+def test_copilot_r2_deletion_aware_lag_reject(tmp_path: Path) -> None:
+    """Deleted archived replies must not inflate captured_le_lr lag rejection."""
+    repo = SqliteRepository(tmp_path / "del-lag.db")
+    _setup(repo)
+    tts = "1792671527.891619"
+    lr = "1795444241.229239"
+    # Two live replies ≤ lr + one deleted → live count 2; Slack rc=2 is valid.
+    for rts, deleted in (
+        ("1795443500.000001", "none"),
+        ("1795443600.000001", "deleted"),
+        (lr, "none"),
+    ):
+        repo._conn.execute(  # noqa: SLF001
+            """
+            INSERT INTO messages(
+              channel_id, ts, ts_num, workspace_key, user_id, bot_id, username,
+              thread_ts, is_reply, subtype, text, search_text, current_sha256,
+              version_count, edited_ts, deleted_state, reply_count, latest_reply,
+              reply_users_json, has_files, has_links, content_kind, file_ids_json,
+              is_edit_artifact, first_seen, last_seen, ingested_at
+            ) VALUES (
+              'C09J9G50PSQ', ?, ?, 'T09J9G50P00', 'U1', NULL, NULL, ?, 1, NULL,
+              'r', 'r', 'sha', 1, NULL, ?, NULL, NULL, NULL, 0, 0, NULL, NULL,
+              0, '2026-12-03T09:00:00Z', '2026-12-03T09:00:00Z', '2026-12-03T09:00:00Z'
+            )
+            """,
+            (rts, float(rts), tts, deleted),
+        )
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO threads(
+          channel_id, thread_ts, reply_count_reported, replies_captured,
+          last_reply_ts, updated_hlc, coverage_state
+        ) VALUES (?, ?, 2, 3, ?, '1-0-dev1', 'partial')
+        """,
+        ("C09J9G50PSQ", tts, lr),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    repo._upsert_thread_reply_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        seen_at="2026-12-03T10:00:00Z",
+        reply_count=2,
+        latest_reply=lr,
+        reply_users=["U1"],
+        source="redux.messages",
+        hlc="2000-0-dev1",
+    )
+    pairs = {
+        (r["reply_count"], r["latest_reply"])
+        for r in repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT reply_count, latest_reply FROM thread_observations
+            WHERE channel_id=? AND thread_ts=? AND source='redux.messages'
+            """,
+            ("C09J9G50PSQ", tts),
+        ).fetchall()
+    }
+    assert (2, lr) in pairs
+    repo.close()
+
+
+def test_copilot_r2_missing_max_skips_tip_before_window(tmp_path: Path) -> None:
+    """Until-edge tip before since must not zero out conservative missing_max."""
+    repo = SqliteRepository(tmp_path / "bounds2.db")
+    _setup(repo)
+    tts = "1794478796.142119"
+    # Reported 6 via tip after window; older tip (2,90) is before since.
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", tts, "root", reply_count=2, latest_reply="90.000001"),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-11-01T12:00:00Z",
+        hlc="1000-0-dev1",
+    )
+    repo._upsert_thread_reply_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        seen_at="2026-11-20T12:00:00Z",
+        reply_count=6,
+        latest_reply="250.000001",
+        reply_users=None,
+        source="redux.messages",
+        hlc="1001-0-dev1",
+    )
+    for rts in ("80.000001", "90.000001", "110.000001"):
+        repo.ingest_observation(
+            _msg("C09J9G50PSQ", rts, "r", thread_ts=tts),
+            device_id="dev1",
+            snapshot_id="snap1",
+            state_sha256="s1",
+            seen_at="2026-11-15T12:00:00Z",
+            hlc="1002-0-dev1",
+        )
+    # Force reported=6 with only 3 captured → miss >= 3; tip-before-window must
+    # not clamp max to 0.
+    repo._conn.execute(  # noqa: SLF001
+        """
+        UPDATE threads SET reply_count_reported=6, replies_captured=3,
+               coverage_state='partial', last_reply_ts='250.000001'
+        WHERE channel_id=? AND thread_ts=?
+        """,
+        ("C09J9G50PSQ", tts),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    stats = repo.stats(
+        "legora",
+        since="2026-01-01T00:00:00Z",
+        until="2026-12-01T00:00:00Z",
+    )
+    # Window uses Slack ts epochs as floats for latest_reply edges in helpers;
+    # ensure we did not collapse max to 0 via the pre-window tip.
+    assert int(stats["missing_replies"]["max"]) >= 1
+    repo.close()
+
+
+def test_copilot_r2_source_rank_in_identity_and_aba_outbox(tmp_path: Path) -> None:
+    """Rank upgrades change identity; A→B→A reply-meta emits a unique final row."""
+    low = {
+        "channel_id": "C",
+        "ts": "1",
+        "content_sha256": "x",
+        "text": "hi",
+        "source_rank": 20,
+        "reply_count": 3,
+        "latest_reply": "10.0",
+    }
+    high = {**low, "source_rank": 80}
+    assert payload_sha256(low) != payload_sha256(high)
+    assert "source_rank" in canonical_payload_identity(low)
+
+    repo = SqliteRepository(tmp_path / "aba.db")
+    _setup(repo)
+    key = "C09J9G50PSQ|1794928809.000001|sha-aba"
+    payload_a = {
+        "channel_id": "C09J9G50PSQ",
+        "ts": "1794928809.000001",
+        "content_sha256": "sha-aba",
+        "text": "hi",
+        "source_rank": 80,
+        "reply_count": 3,
+        "latest_reply": "10.0",
+    }
+    payload_b = {**payload_a, "reply_count": 4, "latest_reply": "20.0"}
+    assert repo.append_entity_change(
+        hlc="1000-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=key,
+        payload=payload_a,
+    )
+    assert repo.append_entity_change(
+        hlc="2000-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=key,
+        payload=payload_b,
+    )
+    assert repo.append_entity_change(
+        hlc="3000-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=key,
+        payload=payload_a,
+    )
+    rows = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT payload_sha256 FROM change_log
+        WHERE entity_key=? ORDER BY seq
+        """,
+        (key,),
+    ).fetchall()
+    assert len(rows) == 3
+    assert rows[0]["payload_sha256"] != rows[2]["payload_sha256"]
+    repo.close()
+
+
+def test_copilot_r2_peer_apply_merges_partial_and_rank(tmp_path: Path) -> None:
+    repo = SqliteRepository(tmp_path / "peer-rank.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    sha = content_sha256({"text": "body", "user": "U1", "ts": ts})
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO message_versions(
+          channel_id, ts, content_sha256, edited_ts, is_deletion, is_partial,
+          source_rank, user_id, thread_ts, subtype, text, search_text, raw_json,
+          reply_count, latest_reply, first_seen, last_seen, ingested_at
+        ) VALUES (
+          'C09J9G50PSQ', ?, ?, NULL, 0, 1, 20, 'U1', NULL, NULL, 'body', 'body',
+          '{}', 2, '1795444000.000001', '2026-12-01T00:00:00.000000Z',
+          '2026-12-01T00:00:00.000000Z', '2026-12-01T00:00:00.000000Z'
+        )
+        """,
+        (ts, sha),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    applied, _ = apply_change_row(
+        repo,
+        {
+            "device_id": "peer1",
+            "entity": "message_version",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha}",
+            "op": "upsert",
+            "hlc": "3000-0-peer1",
+            "payload": {
+                "channel_id": "C09J9G50PSQ",
+                "ts": ts,
+                "content_sha256": sha,
+                "text": "body",
+                "raw": {"text": "body", "user": "U1", "ts": ts},
+                "is_partial": False,
+                "source_rank": 80,
+                "reply_count": 2,
+                "latest_reply": "1795444000.000001",
+                "reply_users": ["U2"],
+            },
+        },
+        record_outbox=True,
+    )
+    assert applied is True
+    row = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT is_partial, source_rank FROM message_versions
+        WHERE channel_id='C09J9G50PSQ' AND ts=? AND content_sha256=?
+        """,
+        (ts, sha),
+    ).fetchone()
+    assert int(row["is_partial"]) == 0
+    assert int(row["source_rank"]) >= 80
     repo.close()

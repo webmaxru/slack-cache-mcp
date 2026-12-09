@@ -1542,13 +1542,19 @@ class SqliteRepository:
             """
         )
         # Prefer change_log HLC wall time ordered by seq for message_version entities.
+        # Restrict to local capture devices (desktop/edge/test), same as v11 MIN.
         updated = 0
         rows = self._conn.execute(
             """
-            SELECT seq, hlc, entity_key, payload_json
-            FROM change_log
-            WHERE entity='message_version'
-            ORDER BY seq ASC
+            SELECT cl.seq, cl.hlc, cl.entity_key, cl.payload_json
+            FROM change_log cl
+            WHERE cl.entity='message_version'
+              AND EXISTS (
+                SELECT 1 FROM sources s
+                WHERE s.device_id=cl.device_id
+                  AND s.kind IN ('desktop', 'edge', 'test')
+              )
+            ORDER BY cl.seq ASC
             """
         ).fetchall()
         prev_monotonic_iso: str | None = None
@@ -1769,6 +1775,7 @@ class SqliteRepository:
                 SELECT COUNT(*) FROM messages m
                 WHERE m.channel_id=o.channel_id AND m.thread_ts=o.thread_ts
                   AND m.is_reply=1 AND COALESCE(m.is_edit_artifact,0)=0
+                  AND m.deleted_state='none'
                   AND m.ts_num <= CAST(o.latest_reply AS REAL)
               )
             """
@@ -1776,6 +1783,8 @@ class SqliteRepository:
         _delete_rows(lag_or_chimera)
 
         # Strengthened v6 leftovers on any coverage state (after lag cleanup).
+        # Strict tip inequality: equal tips with higher rc are the genuine pair
+        # left behind when lag cleanup skipped incomplete threads.
         v6_rows = self._conn.execute(
             """
             SELECT o.channel_id, o.thread_ts, o.observed_at, o.source
@@ -1790,7 +1799,7 @@ class SqliteRepository:
                   AND p.source NOT LIKE 'derived.%'
                   AND p.reply_count IS NOT NULL
                   AND p.reply_count < o.reply_count
-                  AND CAST(p.latest_reply AS REAL) >= CAST(o.latest_reply AS REAL)
+                  AND CAST(p.latest_reply AS REAL) > CAST(o.latest_reply AS REAL)
               )
             """
         ).fetchall()
@@ -1828,18 +1837,17 @@ class SqliteRepository:
         # Walk local message_version change_log in seq order; keep MIN wall time.
         earliest: dict[tuple[str, str], str] = {}
         version_earliest: dict[tuple[str, str, str], str] = {}
+        # Positive local-capture filter: only devices that wrote via desktop/edge/test
+        # sources. Negative peer filters miss peers that never got kind='peer'.
         rows = self._conn.execute(
             """
             SELECT cl.seq, cl.hlc, cl.entity_key, cl.payload_json
             FROM change_log cl
             WHERE cl.entity='message_version'
-              AND NOT EXISTS (
+              AND EXISTS (
                 SELECT 1 FROM sources s
-                WHERE s.device_id=cl.device_id AND s.kind='peer'
-              )
-              AND NOT EXISTS (
-                SELECT 1 FROM devices d
-                WHERE d.device_id=cl.device_id AND d.label='peer'
+                WHERE s.device_id=cl.device_id
+                  AND s.kind IN ('desktop', 'edge', 'test')
               )
             ORDER BY cl.seq ASC
             """
@@ -2565,7 +2573,9 @@ class SqliteRepository:
                         """,
                         (observed_at, channel_id, thread_ts, cov_oa, source),
                     )
-                    seed_at = str(covering["last_seen"] or cov_oa)
+                    # Preserve earlier / in-window evidence; clamp later replays.
+                    cov_last = str(covering["last_seen"] or cov_oa)
+                    seed_at = observed_at if observed_at <= cov_last else cov_last
                     _record_sighting(cov_oa, seed_at, 1)
                 else:
                     self._conn.execute(
@@ -2665,8 +2675,12 @@ class SqliteRepository:
                     (observed_at, channel_id, thread_ts, keeper_oa, source),
                 )
                 if _is_edge_or_historical(source):
-                    # Keep child stamp inside the producing generation window.
-                    seed_at = str(r["last_seen"] or keeper_oa)
+                    # Preserve earlier / in-window child times; clamp later
+                    # fabricated µs replays to the producing generation end.
+                    keeper_last = str(r["last_seen"] or keeper_oa)
+                    seed_at = (
+                        observed_at if observed_at <= keeper_last else keeper_last
+                    )
                 else:
                     # Ordinary out-of-order merge into a successor: preserve the
                     # real earlier observation time so a later split can recover it.
@@ -4904,7 +4918,12 @@ class SqliteRepository:
         op: str = "upsert",
         commit: bool = True,
     ) -> bool:
+        import hashlib
+
         from slack_cache_mcp.desktop.sanitize import sanitize
+        from slack_cache_mcp.sync.outbox import (
+            canonical_payload_identity as _canonical_identity,
+        )
         from slack_cache_mcp.sync.outbox import payload_sha256 as _payload_sha256
 
         clean = sanitize(payload)
@@ -4912,6 +4931,40 @@ class SqliteRepository:
             raise TypeError("change_log payload must sanitize to a dict")
         # Identity excludes volatile watermarks / __meta__ / source flips (issue #25 P1-2).
         sha = _payload_sha256(clean)
+        # A→B→A reply-meta (or rank) transitions: the final A would collide with
+        # the first outbox row under INSERT OR IGNORE. When the latest fact for
+        # this key differs and this identity already exists historically, mint a
+        # unique sha so peers still receive the return transition.
+        if entity == "message_version":
+            latest = self._conn.execute(
+                """
+                SELECT payload_json, payload_sha256 FROM change_log
+                WHERE device_id=? AND entity=? AND entity_key=?
+                ORDER BY seq DESC LIMIT 1
+                """,
+                (device_id, entity, entity_key),
+            ).fetchone()
+            if latest is not None:
+                try:
+                    latest_payload = json.loads(latest["payload_json"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    latest_payload = {}
+                same_identity = (
+                    isinstance(latest_payload, dict)
+                    and _canonical_identity(latest_payload) == _canonical_identity(clean)
+                )
+                if not same_identity:
+                    prior = self._conn.execute(
+                        """
+                        SELECT 1 FROM change_log
+                        WHERE device_id=? AND entity=? AND entity_key=?
+                          AND payload_sha256=?
+                        LIMIT 1
+                        """,
+                        (device_id, entity, entity_key, sha),
+                    ).fetchone()
+                    if prior is not None:
+                        sha = hashlib.sha256(f"{sha}|{hlc}".encode()).hexdigest()
         return self.insert_change_log_row(
             hlc=hlc,
             device_id=device_id,
@@ -6557,24 +6610,55 @@ class SqliteRepository:
                     and latest_reply
                     and norm_rc is not None
                 ):
+                    # Deletion-aware: Slack reply_count excludes deleted replies
+                    # that remain archived in messages.
                     le_lr = self._conn.execute(
                         """
                         SELECT COUNT(*) AS c FROM messages
                         WHERE channel_id=? AND thread_ts=?
                           AND is_reply=1 AND COALESCE(is_edit_artifact,0)=0
+                          AND deleted_state='none'
                           AND ts_num <= CAST(? AS REAL)
                         """,
                         (channel_id, thread_ts, latest_reply),
                     ).fetchone()
                     captured_le_lr = int(le_lr["c"] or 0) if le_lr else 0
-                    if captured_le_lr > 0:
-                        rc_i = int(norm_rc)
-                        if rc_i < captured_le_lr:
-                            # Lag artefact: tip covers more replies than claimed.
-                            skip_obs = True
-                        elif rc_i > captured_le_lr and captured >= rc_i:
-                            # Same-rc wrong-lr: full inventory exists but tip stops short.
-                            skip_obs = True
+                    active_row = self._conn.execute(
+                        """
+                        SELECT COUNT(*) AS c FROM messages
+                        WHERE channel_id=? AND thread_ts=?
+                          AND is_reply=1 AND COALESCE(is_edit_artifact,0)=0
+                          AND deleted_state='none'
+                        """,
+                        (channel_id, thread_ts),
+                    ).fetchone()
+                    active_captured = int(active_row["c"] or 0) if active_row else 0
+                    cov_row = self._conn.execute(
+                        """
+                        SELECT coverage_state FROM threads
+                        WHERE channel_id=? AND thread_ts=?
+                        """,
+                        (channel_id, thread_ts),
+                    ).fetchone()
+                    coverage_state = (
+                        str(cov_row["coverage_state"] or "") if cov_row else ""
+                    )
+                    rc_i = int(norm_rc)
+                    if captured_le_lr == 0 and rc_i > 0 and active_captured > 0:
+                        # Tip precedes every live reply — invalid for positive rc.
+                        skip_obs = True
+                    elif captured_le_lr > 0 and rc_i < captured_le_lr:
+                        # Lag artefact: tip covers more live replies than claimed.
+                        skip_obs = True
+                    elif (
+                        captured_le_lr > 0
+                        and rc_i > captured_le_lr
+                        and active_captured >= rc_i
+                        and coverage_state == "complete"
+                    ):
+                        # Under-covered tip on a complete inventory only
+                        # (historical gaps on incomplete threads are kept).
+                        skip_obs = True
             if not skip_obs:
                 # derived.* and explicit floor sources may MAX-merge; raw Slack
                 # sources must never frankenstein distinct signatures.
@@ -7168,11 +7252,28 @@ class SqliteRepository:
                     folded_raw = {}
                 if not isinstance(folded_raw, dict):
                     folded_raw = {}
-                folded_reply_users = (
-                    list(folded_raw["reply_users"])
-                    if isinstance(folded_raw.get("reply_users"), list)
-                    else obs.reply_users
+                emit_rc = (
+                    obs.reply_count
+                    if obs.reply_count is not None
+                    else folded_row["reply_count"]
                 )
+                emit_lr = (
+                    obs.latest_reply
+                    if obs.latest_reply
+                    else folded_row["latest_reply"]
+                )
+                emit_users = (
+                    list(obs.reply_users)
+                    if obs.reply_users
+                    else (
+                        list(folded_raw["reply_users"])
+                        if isinstance(folded_raw.get("reply_users"), list)
+                        else []
+                    )
+                )
+                emit_raw = dict(folded_raw)
+                if obs.reply_users:
+                    emit_raw["reply_users"] = list(obs.reply_users)
                 version_payload = {
                     "channel_id": obs.channel_id,
                     "ts": obs.ts,
@@ -7181,19 +7282,21 @@ class SqliteRepository:
                     "edited_ts": folded_row["edited_ts"],
                     "is_deletion": bool(folded_row["is_deletion"]),
                     "is_partial": bool(folded_row["is_partial"]),
-                    "source_rank": int(folded_row["source_rank"]),
+                    "source_rank": max(
+                        int(folded_row["source_rank"] or 0), int(obs.source_rank or 0)
+                    ),
                     "user_id": folded_row["user_id"],
                     "thread_ts": folded_row["thread_ts"],
                     "subtype": folded_row["subtype"],
                     "text": folded_row["text"],
                     "search_text": folded_row["search_text"],
-                    "raw": folded_raw,
+                    "raw": emit_raw,
                     "source": obs.source,
-                    "reply_count": folded_row["reply_count"],
-                    "latest_reply": folded_row["latest_reply"],
-                    "reply_users": folded_reply_users,
+                    "reply_count": emit_rc,
+                    "latest_reply": emit_lr,
+                    "reply_users": emit_users,
                     "first_seen": folded_row["first_seen"],
-                    "last_seen": folded_row["last_seen"],
+                    "last_seen": seen_at,
                 }
             else:
                 # Prefer the stored row after COALESCE updates so reply-meta
@@ -7215,11 +7318,31 @@ class SqliteRepository:
                         stored_raw = {}
                     if not isinstance(stored_raw, dict):
                         stored_raw = obs.raw if isinstance(obs.raw, dict) else {}
-                    stored_reply_users = (
-                        list(stored_raw["reply_users"])
-                        if isinstance(stored_raw.get("reply_users"), list)
-                        else obs.reply_users
+                    # Keep stored quality fields, but emit reply pair / users /
+                    # time from this observation so peers never get a frankensteined
+                    # COALESCE mix (Copilot R2).
+                    emit_rc = (
+                        obs.reply_count
+                        if obs.reply_count is not None
+                        else stored["reply_count"]
                     )
+                    emit_lr = (
+                        obs.latest_reply
+                        if obs.latest_reply
+                        else stored["latest_reply"]
+                    )
+                    emit_users = (
+                        list(obs.reply_users)
+                        if obs.reply_users
+                        else (
+                            list(stored_raw["reply_users"])
+                            if isinstance(stored_raw.get("reply_users"), list)
+                            else []
+                        )
+                    )
+                    emit_raw = dict(stored_raw)
+                    if obs.reply_users:
+                        emit_raw["reply_users"] = list(obs.reply_users)
                     version_payload = {
                         "channel_id": obs.channel_id,
                         "ts": obs.ts,
@@ -7228,19 +7351,21 @@ class SqliteRepository:
                         "edited_ts": stored["edited_ts"],
                         "is_deletion": bool(stored["is_deletion"]),
                         "is_partial": bool(stored["is_partial"]),
-                        "source_rank": int(stored["source_rank"]),
+                        "source_rank": max(
+                            int(stored["source_rank"] or 0), int(obs.source_rank or 0)
+                        ),
                         "user_id": stored["user_id"],
                         "thread_ts": stored["thread_ts"],
                         "subtype": stored["subtype"],
                         "text": stored["text"],
                         "search_text": stored["search_text"],
-                        "raw": stored_raw,
+                        "raw": emit_raw,
                         "source": obs.source,
-                        "reply_count": stored["reply_count"],
-                        "latest_reply": stored["latest_reply"],
-                        "reply_users": stored_reply_users,
+                        "reply_count": emit_rc,
+                        "latest_reply": emit_lr,
+                        "reply_users": emit_users,
                         "first_seen": stored["first_seen"],
-                        "last_seen": stored["last_seen"],
+                        "last_seen": seen_at,
                     }
                 else:
                     version_payload = {
@@ -10499,22 +10624,25 @@ class SqliteRepository:
                 min_c = 0
             max_c = max(0, miss - 1) if last_uncap and last_out_win else miss
             # Tighten max using observation pairs at window edges (issue #25 P2-3).
-            # Count replies that can fall inside the window as the growth in
-            # observed reply_count between the since-edge and until-edge pairs,
-            # minus replies already captured inside the window.
+            # Only when the until-edge tip itself reaches into the window does
+            # observed growth upper-bound in-window missing replies; a tip that
+            # stops before ``since`` is only a lower bound (Copilot R2).
             # Open since → baseline 0 (do not use the all-time max as a floor).
-            until_rc, _until_lr = _obs_pair_at_or_before(cid, tts, until_epoch)
-            if until_rc is not None:
-                if since_epoch is None:
-                    base_rc = 0
-                else:
-                    before_rc, _before_lr = _obs_pair_at_or_before(
-                        cid, tts, since_epoch
-                    )
-                    base_rc = int(before_rc or 0)
-                obs_growth = max(0, int(until_rc) - base_rc)
-                obs_max = max(0, obs_growth - captured_in_win)
-                max_c = min(max_c, obs_max)
+            until_rc, until_lr = _obs_pair_at_or_before(cid, tts, until_epoch)
+            if until_rc is not None and until_lr is not None:
+                until_lr_num = _ts_num(str(until_lr))
+                tip_reaches_window = since_epoch is None or until_lr_num >= since_epoch
+                if tip_reaches_window:
+                    if since_epoch is None:
+                        base_rc = 0
+                    else:
+                        before_rc, _before_lr = _obs_pair_at_or_before(
+                            cid, tts, since_epoch
+                        )
+                        base_rc = int(before_rc or 0)
+                    obs_growth = max(0, int(until_rc) - base_rc)
+                    obs_max = max(0, obs_growth - captured_in_win)
+                    max_c = min(max_c, obs_max)
             max_c = max(max_c, min_c)
             return min_c, max_c
 

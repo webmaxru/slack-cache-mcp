@@ -127,7 +127,8 @@ def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> b
         return False
     row = repo._conn.execute(  # noqa: SLF001
         """
-        SELECT reply_count, latest_reply, raw_json FROM message_versions
+        SELECT reply_count, latest_reply, is_partial, source_rank, raw_json
+        FROM message_versions
         WHERE channel_id=? AND ts=? AND content_sha256=?
         """,
         (channel_id, ts, sha),
@@ -145,6 +146,29 @@ def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> b
             return False
     if incoming_lr:
         if local_lr is None or str(incoming_lr) != str(local_lr):
+            return False
+    # Partial→complete and higher source_rank must still merge.
+    if "is_partial" in payload and bool(row["is_partial"]) and not bool(
+        payload.get("is_partial")
+    ):
+        return False
+    if payload.get("source_rank") is not None and int(
+        payload.get("source_rank") or 0
+    ) > int(row["source_rank"] or 0):
+        return False
+    incoming_users = payload.get("reply_users")
+    if isinstance(incoming_users, list) and incoming_users:
+        try:
+            local_raw = json.loads(row["raw_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            local_raw = {}
+        local_users = (
+            list(local_raw["reply_users"])
+            if isinstance(local_raw, dict)
+            and isinstance(local_raw.get("reply_users"), list)
+            else []
+        )
+        if list(incoming_users) != local_users:
             return False
     return True
 
