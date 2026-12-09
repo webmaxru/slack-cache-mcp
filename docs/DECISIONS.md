@@ -163,7 +163,7 @@ Offline probe of Edge IDB showed reply **bodies** for threads where the desktop 
 ## 2026-12-09 — Issue #25 schema v11 (Bug report #7)
 
 ### P1-1(b) reply_count lag = artefact
-Verified on S1: Slack `reply_count` includes `bot_message` and `thread_broadcast`. Lag rows (`rc = captured_le_lr − 1`) and same-rc wrong-`latest_reply` chimeras are deleted in `_migrate_issue25_schema`; the write path rejects `rc ≠ captured_le_lr` when replies ≤ `latest_reply` are already present.
+Verified on S1: Slack `reply_count` includes `bot_message` and `thread_broadcast`. Lag rows (`rc = captured_le_lr − 1`) and same-rc wrong-`latest_reply` chimeras are deleted in `_migrate_issue25_schema`. The write path rejects lag (`rc < captured_le_lr`) always, and same-rc wrong-lr only when `replies_captured >= rc` already proves the tip under-covers; incomplete capture with `rc > captured_le_lr` is allowed.
 
 ### change_log identity
 `payload_sha256` hashes `canonical_payload_identity` (strips `first_seen`/`last_seen`/`snapshot_id`/`state_sha256`/`source`/`source_rank` and `raw.__meta__`/`raw.version`). `message_version` outbox rows emit only on new version insert; sightings rely on INSERT OR IGNORE with that identity. Peer apply skips unchanged canonical content and registers the peer in `sources`.

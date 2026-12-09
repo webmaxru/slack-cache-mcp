@@ -2617,12 +2617,10 @@ class SqliteRepository:
         if succ is not None and _row_sig(succ) == sig:
             return _merge_into_existing_run(succ, extend_last=False)
 
-        # P1-3: known (pair, source) anywhere for this thread must merge — never
-        # open a new run with a fabricated µs timestamp from replay/peer apply.
-        same_sig = next((r for r in existing if _row_sig(r) == sig), None)
-        if same_sig is not None:
-            return _merge_into_existing_run(same_sig, extend_last=True)
-
+        # Non-adjacent same-signature runs stay distinct: a later return to an
+        # earlier (rc, lr) is a real transition (issue #19 P3-2), not a re-stamp.
+        # Covering + adjacent merge above already absorb true re-sights without
+        # fabricating µs timestamps (issue #25 P1-3).
         return _insert_run(sig, [(observed_at, 1)])
 
     def _upsert_synthetic_thread_observation(
@@ -6459,8 +6457,9 @@ class SqliteRepository:
         ) and not _is_epoch_seen_at(seen_at):
             # P2-3: reject raw-source writes that leak replies_captured into a raw
             # row when a higher decoded reply_count already exists for the thread.
-            # P1-1: reject rc≠captured_le_lr when replies ≤ latest_reply are present
-            # (same-rc wrong-lr chimeras and rc-lags-by-one artefacts).
+            # P1-1: reject lag (rc < captured_le_lr) always; reject same-rc wrong-lr
+            # only when inventory already proves the tip under-covers (replies_captured
+            # >= rc). Incomplete capture with rc > captured_le_lr must still land.
             skip_obs = False
             if (
                 norm_rc is not None
@@ -6504,8 +6503,14 @@ class SqliteRepository:
                         (channel_id, thread_ts, latest_reply),
                     ).fetchone()
                     captured_le_lr = int(le_lr["c"] or 0) if le_lr else 0
-                    if captured_le_lr > 0 and int(norm_rc) != captured_le_lr:
-                        skip_obs = True
+                    if captured_le_lr > 0:
+                        rc_i = int(norm_rc)
+                        if rc_i < captured_le_lr:
+                            # Lag artefact: tip covers more replies than claimed.
+                            skip_obs = True
+                        elif rc_i > captured_le_lr and captured >= rc_i:
+                            # Same-rc wrong-lr: full inventory exists but tip stops short.
+                            skip_obs = True
             if not skip_obs:
                 # derived.* and explicit floor sources may MAX-merge; raw Slack
                 # sources must never frankenstein distinct signatures.
