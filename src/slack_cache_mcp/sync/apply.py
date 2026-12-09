@@ -127,7 +127,7 @@ def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> b
         return False
     row = repo._conn.execute(  # noqa: SLF001
         """
-        SELECT reply_count, latest_reply, is_partial, source_rank, raw_json
+        SELECT reply_count, latest_reply, is_partial, is_deletion, source_rank, raw_json
         FROM message_versions
         WHERE channel_id=? AND ts=? AND content_sha256=?
         """,
@@ -147,6 +147,9 @@ def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> b
     if incoming_lr:
         if local_lr is None or str(incoming_lr) != str(local_lr):
             return False
+    # Deletion upgrades must still merge (same content hash is common).
+    if bool(payload.get("is_deletion")) and not bool(row["is_deletion"]):
+        return False
     # Partial→complete and higher source_rank must still merge.
     if "is_partial" in payload and bool(row["is_partial"]) and not bool(
         payload.get("is_partial")
@@ -171,6 +174,36 @@ def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> b
         if list(incoming_users) != local_users:
             return False
     return True
+
+
+def _needs_dated_thread_observation(
+    repo: SqliteRepository, payload: dict[str, Any]
+) -> bool:
+    """True when reply meta is dated but local lacks that observation pair."""
+    rc = payload.get("reply_count")
+    lr = payload.get("latest_reply")
+    if rc is None and not lr:
+        return False
+    seen = str(payload.get("last_seen") or payload.get("first_seen") or "")
+    if not seen or seen.startswith("1970-01-01"):
+        return False
+    channel_id = str(payload.get("channel_id") or "")
+    thread_ts = str(payload.get("thread_ts") or payload.get("ts") or "")
+    if not channel_id or not thread_ts:
+        return False
+    row = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT 1 FROM thread_observations
+        WHERE channel_id=? AND thread_ts=?
+          AND source NOT IN ('captured_floor','recovered_backup')
+          AND source NOT LIKE 'derived.%'
+          AND IFNULL(reply_count, -1)=IFNULL(?, -1)
+          AND IFNULL(latest_reply, '')=IFNULL(?, '')
+        LIMIT 1
+        """,
+        (channel_id, thread_ts, rc, lr),
+    ).fetchone()
+    return row is None
 
 
 def apply_change_row(
@@ -209,9 +242,12 @@ def apply_change_row(
         )
     elif entity == "sighting":
         payload = _translate_sighting_payload(repo, original_payload, remap=hash_remap)
-    # Always hash canonical identity so volatile peer watermarks cannot force
-    # a second apply of the same content (issue #25 P1-2).
-    payload_sha = payload_sha256(original_payload)
+    # Prefer the peer-provided sha so A→B→A transition salts survive import
+    # (issue #25 Copilot R3). Fall back to canonical identity for local emits.
+    provided_sha = row.get("payload_sha256")
+    payload_sha = (
+        str(provided_sha) if provided_sha else payload_sha256(original_payload)
+    )
     reproject: set[tuple[str, str]] = set()
 
     if hlc_clock is not None:
@@ -230,8 +266,13 @@ def apply_change_row(
                 repo._conn.commit()  # noqa: SLF001
         return False, reproject
 
-    # Skip apply when local already holds identical canonical content.
-    if entity == "message_version" and _local_version_matches(repo, payload):
+    # Skip apply when local already holds identical canonical content — unless a
+    # dated thread observation is still missing from an earlier undated import.
+    if (
+        entity == "message_version"
+        and _local_version_matches(repo, payload)
+        and not _needs_dated_thread_observation(repo, payload)
+    ):
         if record_outbox:
             try:
                 if not repo._conn.in_transaction:  # noqa: SLF001

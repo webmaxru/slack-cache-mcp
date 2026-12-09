@@ -172,7 +172,7 @@ Verified on S1: Slack `reply_count` includes `bot_message` and `thread_broadcast
 Covering and adjacent same-signature runs merge re-sights (no fabricated µs). Non-adjacent same-signature stays distinct so A→B→A transitions survive. Edge/historical sources never extend `last_seen` on re-sight. `_ordered_seen_at` dense-rank remains for initial historical harvest only.
 
 ### ingested_at
-v10 backfill used MAX HLC; v11 re-backfills with MIN(local HLC wall, first_seen). Only devices with `sources.kind IN ('desktop','edge','test')` contribute HLC walls (positive local-capture filter; negative `kind='peer'` misses unlabeled peers). `SCHEMA_VERSION=11`.
+v10 backfill used MAX HLC; v11 re-backfills with MIN(local HLC wall, first_seen). Only devices with real Slack profile kinds (`win-store`/`win-direct`/`win-edge`/`mac-*`/`linux*`/`override`/`test`, plus legacy `desktop`/`edge`) contribute HLC walls. `SCHEMA_VERSION=11`.
 
-### Write-path lag / chimera (Copilot R2)
-Lag reject counts `deleted_state='none'` replies only. Under-covered tips are rejected only on `coverage_state='complete'`. Tips that precede every live reply with `rc>0` are rejected. Strengthened v6 cleanup requires a strictly newer tip (`>`), so equal-tip lag leftovers on incomplete threads do not delete the genuine higher-rc row.
+### Write-path lag / chimera (Copilot R2/R3)
+Lag reject counts `deleted_state='none'` replies only. Migration lag uses live counts; under-cover uses all archived replies through the tip (including deleted). Under-covered / tip-before-all rejects require `coverage_state='complete'`. Strengthened v6 cleanup requires a strictly newer tip (`>`). Rejected reply pairs are withheld from version COALESCE and outbox emit. A→B→A outbox returns keep a salted sha; rehash migration salts instead of deleting returns; peer import preserves provided `payload_sha256`.
