@@ -384,14 +384,30 @@ def _ingest_profile(
     idb_backend_kind = "unknown"
 
     def _classify_hist_error(err: str) -> str:
-        """Collapse decode error strings into stable classes (issue #12 P2-4)."""
+        """Collapse decode error strings into stable classes (issue #12/#25 P2-4)."""
         e = (err or "").strip()
         if not e:
             return "unknown"
-        if e == "deleted_no_value":
+        low = e.lower()
+        # Common Chromium / Slack IDB patterns → stable buckets.
+        if e == "deleted_no_value" or "deleted_no_value" in low:
             return "deleted_no_value"
-        if e == "empty":
+        if "deleted_blob_missing" in low or "blob missing" in low:
+            return "deleted_blob_missing"
+        if e == "empty" or low in {"empty", "empty value", "no value"}:
             return "empty"
+        if "snappy" in low or "decompress" in low:
+            return "snappy_decompress"
+        if "v8" in low and ("deserial" in low or "version" in low):
+            return "v8_deserialize"
+        if "json" in low and ("decode" in low or "expect" in low or "parse" in low):
+            return "json_decode"
+        if "permission" in low or "sharing violation" in low or "winerror 32" in low:
+            return "file_lock"
+        if "truncated" in low or "incomplete" in low:
+            return "truncated_value"
+        if "not a dict" in low or "expected dict" in low:
+            return "not_a_dict"
         # "ExcType: message" → ExcType
         if ":" in e:
             head = e.split(":", 1)[0].strip()

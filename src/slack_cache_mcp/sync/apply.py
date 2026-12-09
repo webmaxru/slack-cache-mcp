@@ -87,6 +87,65 @@ def _translate_sighting_payload(
     return out
 
 
+def _ensure_peer_source(repo: SqliteRepository, device_id: str) -> None:
+    """Register a peer device in ``sources`` when missing (issue #25 P1-2)."""
+    if not device_id:
+        return
+    existing = repo._conn.execute(  # noqa: SLF001
+        "SELECT 1 FROM sources WHERE device_id=? LIMIT 1",
+        (device_id,),
+    ).fetchone()
+    if existing is not None:
+        return
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT OR IGNORE INTO devices(device_id, label, created_at)
+        VALUES (?, 'peer', datetime('now') || '.000000Z')
+        """,
+        (device_id,),
+    )
+    # Avoid full upsert_source commit mid-apply; write directly.
+    from slack_cache_mcp.store.sqlite.repo import _utc_now
+
+    now = _utc_now()
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT OR IGNORE INTO sources(
+          source_id, device_id, kind, path_hint, slack_version, first_seen, last_seen
+        ) VALUES (?, ?, 'peer', 'peer-sync', NULL, ?, ?)
+        """,
+        (f"peer-{device_id}", device_id, now, now),
+    )
+
+
+def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> bool:
+    """True when local already stores this version's canonical content + reply meta."""
+    channel_id = str(payload.get("channel_id") or "")
+    ts = str(payload.get("ts") or "")
+    sha = str(payload.get("content_sha256") or "")
+    if not channel_id or not ts or not sha:
+        return False
+    row = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT reply_count, latest_reply, raw_json FROM message_versions
+        WHERE channel_id=? AND ts=? AND content_sha256=?
+        """,
+        (channel_id, ts, sha),
+    ).fetchone()
+    if row is None:
+        return False
+    incoming_rc = payload.get("reply_count")
+    incoming_lr = payload.get("latest_reply")
+    local_rc = row["reply_count"]
+    local_lr = row["latest_reply"]
+    # Treat missing as equal to missing; concrete mismatches need a real apply.
+    if incoming_rc is not None and local_rc is not None and int(incoming_rc) != int(local_rc):
+        return False
+    if incoming_lr and local_lr and str(incoming_lr) != str(local_lr):
+        return False
+    return True
+
+
 def apply_change_row(
     repo: SqliteRepository,
     row: dict[str, Any],
@@ -123,7 +182,9 @@ def apply_change_row(
         )
     elif entity == "sighting":
         payload = _translate_sighting_payload(repo, original_payload, remap=hash_remap)
-    payload_sha = str(row.get("payload_sha256") or payload_sha256(original_payload))
+    # Always hash canonical identity so volatile peer watermarks cannot force
+    # a second apply of the same content (issue #25 P1-2).
+    payload_sha = payload_sha256(original_payload)
     reproject: set[tuple[str, str]] = set()
 
     if hlc_clock is not None:
@@ -142,10 +203,45 @@ def apply_change_row(
                 repo._conn.commit()  # noqa: SLF001
         return False, reproject
 
+    # Skip apply when local already holds identical canonical content.
+    if entity == "message_version" and _local_version_matches(repo, payload):
+        if record_outbox:
+            try:
+                if not repo._conn.in_transaction:  # noqa: SLF001
+                    repo._conn.execute("BEGIN")  # noqa: SLF001
+                _ensure_peer_source(repo, device_id)
+                _persist_hash_alias(repo, original_payload, old_sha, new_sha)
+                inserted = repo.insert_change_log_row(
+                    hlc=hlc,
+                    device_id=device_id,
+                    entity=entity,
+                    entity_key=entity_key,
+                    op=op,
+                    payload=original_payload,
+                    payload_sha256=payload_sha,
+                    commit=False,
+                )
+                if inserted:
+                    repo._conn.commit()  # noqa: SLF001
+                else:
+                    repo._conn.rollback()  # noqa: SLF001
+            except Exception:
+                with contextlib.suppress(Exception):
+                    repo._conn.rollback()  # noqa: SLF001
+                raise
+        else:
+            _ensure_peer_source(repo, device_id)
+            _persist_hash_alias(repo, original_payload, old_sha, new_sha)
+            with contextlib.suppress(Exception):
+                repo._conn.commit()  # noqa: SLF001
+        return False, reproject
+
     # Marker + fact updates in one transaction; rollback on any failure so a
     # failed FK/apply cannot permanently skip the row.
     try:
-        repo._conn.execute("BEGIN")  # noqa: SLF001
+        if not repo._conn.in_transaction:  # noqa: SLF001
+            repo._conn.execute("BEGIN")  # noqa: SLF001
+        _ensure_peer_source(repo, device_id)
         if entity == "message_version":
             _persist_hash_alias(repo, original_payload, old_sha, new_sha)
         if record_outbox:

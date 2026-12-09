@@ -8,9 +8,46 @@ from typing import Any
 
 from slack_cache_mcp.desktop.sanitize import sanitize
 
+# Volatile / provenance fields that must not create a new outbox fact on every
+# idle cycle or peer replay (issue #25 P1-2).
+_VOLATILE_IDENTITY_FIELDS = frozenset(
+    {
+        "first_seen",
+        "last_seen",
+        "snapshot_id",
+        "state_sha256",
+        "source",
+        "source_rank",
+    }
+)
+
+
+def canonical_payload_identity(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return stable content used only for change-log identity.
+
+    Observation watermarks and snapshot provenance still travel in payload_json,
+    but they must not create a new outbox fact on every cache cycle.
+    """
+    stable = {
+        key: value for key, value in payload.items() if key not in _VOLATILE_IDENTITY_FIELDS
+    }
+    raw = stable.get("raw")
+    if isinstance(raw, dict):
+        stable["raw"] = {
+            key: value
+            for key, value in raw.items()
+            if key not in {"__meta__", "version"}
+        }
+    return stable
+
 
 def payload_sha256(payload: dict[str, Any]) -> str:
-    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    blob = json.dumps(
+        canonical_payload_identity(payload),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
