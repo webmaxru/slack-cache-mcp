@@ -3461,34 +3461,23 @@ def test_copilot_r11_directory_aba_salts_is_deleted_return(
     ).fetchall()
     assert len(rows) == 3
     assert rows[0]["payload_sha256"] != rows[2]["payload_sha256"]
-    # Same last_seen idle restamp must not churn.
+    # Idle restamp of the revived identity must not churn (incl. last_seen bump).
     assert (
         repo.append_entity_change(
             hlc="4-0-dev1",
             device_id="dev1",
             entity="user",
             entity_key=key,
-            payload=dict(revived),
-        )
-        is False
-    )
-    # Newer last_seen with identical identity salts flag-resolution clocks (R13 #2).
-    assert (
-        repo.append_entity_change(
-            hlc="5-0-dev1",
-            device_id="dev1",
-            entity="user",
-            entity_key=key,
             payload={**revived, "last_seen": "2026-12-01T04:00:00.000000Z"},
         )
-        is True
+        is False
     )
     assert (
         repo._conn.execute(  # noqa: SLF001
             "SELECT COUNT(*) AS c FROM change_log WHERE entity='user' AND entity_key=?",
             (key,),
         ).fetchone()["c"]
-        == 4
+        == 3
     )
     repo.close()
 
@@ -4025,10 +4014,10 @@ def test_copilot_r13_corrective_prefers_persisted_reply_users(
     repo.close()
 
 
-def test_copilot_r13_directory_same_identity_salts_on_last_seen(
+def test_copilot_r13_directory_same_identity_coalesces_last_seen(
     tmp_path: Path,
 ) -> None:
-    """Same is_deleted value with a newer last_seen must still emit (flag clock)."""
+    """Identical directory tip must drop watermark-only restamps (R14 #7 coalesce)."""
     repo = SqliteRepository(tmp_path / "r13-dir-clock.db")
     _setup(repo)
     key = "U_SPARSE_CLOCK"
@@ -4056,8 +4045,8 @@ def test_copilot_r13_directory_same_identity_salts_on_last_seen(
         entity_key=key,
         payload=_payload(False, "2026-12-01T01:00:00.000000Z"),
     )
-    # Newer last_seen with identical identity: salt/export for peers.
-    assert repo.append_entity_change(
+    # Newer last_seen with identical identity: still drop (capture-cycle churn).
+    assert not repo.append_entity_change(
         hlc="3-0-dev1",
         device_id="dev1",
         entity="user",
@@ -4068,7 +4057,7 @@ def test_copilot_r13_directory_same_identity_salts_on_last_seen(
         "SELECT COUNT(*) AS c FROM change_log WHERE entity='user' AND entity_key=?",
         (key,),
     ).fetchone()["c"]
-    assert int(n) == 2
+    assert int(n) == 1
     repo.close()
 
 
@@ -4323,6 +4312,7 @@ def test_copilot_r13_historical_reply_meta_exports_stable_watermark(
     assert tip["latest_reply"] == lr2
     assert tip["last_seen"] == t1
     assert tip["last_seen"] != t_hist
+    assert tip["reply_observed_at"] == t_hist
     repo.close()
 
 
@@ -4403,4 +4393,212 @@ def test_copilot_r13_empty_reply_users_clears_on_apply(
         ).fetchone()["raw_json"]
     )
     assert raw.get("reply_users") == []
+    repo.close()
+
+
+def test_copilot_r14_loser_watermark_still_exports(tmp_path: Path) -> None:
+    """Advancing last_seen must salt even when this SHA loses locally (R14 #3)."""
+    import json
+
+    repo = SqliteRepository(tmp_path / "r14-loser-wm.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    obs_a = _msg("C09J9G50PSQ", ts, "A")
+    obs_b = _msg("C09J9G50PSQ", ts, "B")
+    sha_a = obs_a.content_sha256
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    repo.ingest_observation(
+        obs_b,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at=t2,
+        hlc="2-0-dev1",
+    )
+    # Advance A's tip watermark while B still wins locally.
+    tip_a = json.loads(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT payload_json FROM change_log
+            WHERE entity='message_version' AND entity_key=?
+            ORDER BY seq DESC LIMIT 1
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha_a}",),
+        ).fetchone()["payload_json"]
+    )
+    tip_a["last_seen"] = "2026-12-01T01:30:00.000000Z"
+    tip_a["source"] = "redux.messages"
+    assert (
+        repo.append_entity_change(
+            hlc="3-0-dev1",
+            device_id="dev1",
+            entity="message_version",
+            entity_key=f"C09J9G50PSQ|{ts}|{sha_a}",
+            payload=tip_a,
+            commit=True,
+        )
+        is True
+    )
+    n = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT COUNT(*) AS c FROM change_log
+        WHERE entity='message_version' AND entity_key=?
+        """,
+        (f"C09J9G50PSQ|{ts}|{sha_a}",),
+    ).fetchone()["c"]
+    assert int(n) >= 2
+    repo.close()
+
+
+def test_copilot_r14_reply_observed_at_keeps_distinct_pairs(
+    tmp_path: Path,
+) -> None:
+    """Peer apply must key thread observations by reply_observed_at, not selection wm."""
+    repo = SqliteRepository(tmp_path / "r14-reply-obs.db")
+    _setup(repo)
+    ts = "100.000001"
+    t_sel = "2026-12-01T01:00:00.000000Z"
+    t_obs1 = "2026-12-01T02:00:00.000000Z"
+    t_obs2 = "2026-12-01T03:00:00.000000Z"
+    lr1 = "150.000001"
+    lr2 = "200.000001"
+    obs = _msg("C09J9G50PSQ", ts, "parent", thread_ts=ts, reply_count=1, latest_reply=lr1)
+    sha = obs.content_sha256
+    base = {
+        "channel_id": "C09J9G50PSQ",
+        "ts": ts,
+        "workspace_key": "T09J9G50P00",
+        "content_sha256": sha,
+        "text": "parent",
+        "search_text": "parent",
+        "raw": dict(obs.raw),
+        "source": "idb.leveldb.historical",
+        "source_rank": 80,
+        "is_partial": False,
+        "is_deletion": False,
+        "user_id": "U1",
+        "thread_ts": ts,
+        "first_seen": t_sel,
+        "last_seen": t_sel,
+    }
+    apply_change_row(
+        repo,
+        {
+            "device_id": "peer1",
+            "entity": "message_version",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha}",
+            "op": "upsert",
+            "hlc": "1-0-peer1",
+            "payload": {
+                **base,
+                "reply_count": 1,
+                "latest_reply": lr1,
+                "reply_users": ["U1"],
+                "reply_observed_at": t_obs1,
+            },
+        },
+        record_outbox=False,
+    )
+    apply_change_row(
+        repo,
+        {
+            "device_id": "peer1",
+            "entity": "message_version",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha}",
+            "op": "upsert",
+            "hlc": "2-0-peer1",
+            "payload": {
+                **base,
+                "reply_count": 2,
+                "latest_reply": lr2,
+                "reply_users": ["U1", "U2"],
+                "reply_observed_at": t_obs2,
+            },
+        },
+        record_outbox=False,
+    )
+    rows = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT reply_count, latest_reply, observed_at FROM thread_observations
+        WHERE channel_id=? AND thread_ts=? AND source LIKE '%historical%'
+        ORDER BY observed_at
+        """,
+        ("C09J9G50PSQ", ts),
+    ).fetchall()
+    assert len(rows) == 2
+    assert int(rows[0]["reply_count"]) == 1
+    assert rows[0]["latest_reply"] == lr1
+    assert rows[0]["observed_at"] == t_obs1
+    assert int(rows[1]["reply_count"]) == 2
+    assert rows[1]["latest_reply"] == lr2
+    assert rows[1]["observed_at"] == t_obs2
+    repo.close()
+
+
+def test_copilot_r14_entity_key_range_finds_local_devices(tmp_path: Path) -> None:
+    """Indexed entity_key range must still discover local sibling tips (R14 #8)."""
+    repo = SqliteRepository(tmp_path / "r14-range.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    obs_a = _msg("C09J9G50PSQ", ts, "A")
+    obs_b = _msg("C09J9G50PSQ", ts, "B")
+    sha_a = obs_a.content_sha256
+    sha_b = obs_b.content_sha256
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    applied, _ = apply_change_row(
+        repo,
+        {
+            "device_id": "peer1",
+            "entity": "message_version",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha_b}",
+            "op": "upsert",
+            "hlc": "2-0-peer1",
+            "payload": {
+                "channel_id": "C09J9G50PSQ",
+                "ts": ts,
+                "workspace_key": "T09J9G50P00",
+                "content_sha256": sha_b,
+                "text": "B",
+                "search_text": "B",
+                "raw": dict(obs_b.raw),
+                "source": "redux.messages",
+                "source_rank": 80,
+                "is_partial": False,
+                "is_deletion": False,
+                "user_id": "U1",
+                "first_seen": t2,
+                "last_seen": t2,
+            },
+        },
+        record_outbox=True,
+    )
+    assert applied is True
+    # Corrective under local device should advance A's tip watermark.
+    tip_a = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT payload_json FROM change_log
+        WHERE entity='message_version' AND entity_key=? AND device_id='dev1'
+        ORDER BY seq DESC LIMIT 1
+        """,
+        (f"C09J9G50PSQ|{ts}|{sha_a}",),
+    ).fetchone()
+    assert tip_a is not None
     repo.close()

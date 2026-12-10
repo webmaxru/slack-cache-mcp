@@ -522,10 +522,18 @@ def _apply_message_version(
     )
     first_seen = _pad_bare_iso_z(str(payload.get("first_seen") or ""))
     last_seen = _pad_bare_iso_z(str(payload.get("last_seen") or first_seen or ""))
+    # Reply-observation time is separate from the selection watermark so
+    # historical reply-pair updates do not collide on receivers (R14 #4).
+    reply_observed_at = _pad_bare_iso_z(
+        str(payload.get("reply_observed_at") or "")
+    )
     # Prefer real bounds when present; avoid inventing 1970 when both missing —
     # sightings later repair version timestamps via merge_version_sighting_times.
     # ingest_observation skips thread_observations when seen_at is the epoch sentinel.
-    seen_at = _pad_bare_iso_z(last_seen or first_seen or "1970-01-01T00:00:00Z")
+    seen_at = _pad_bare_iso_z(
+        reply_observed_at or last_seen or first_seen or "1970-01-01T00:00:00Z"
+    )
+    selection_only = bool(payload.get("selection_watermark_only"))
     repo.ingest_observation(
         obs,
         device_id=device_id,
@@ -537,6 +545,7 @@ def _apply_message_version(
         write_sighting=False,
         commit=False,
         reproject=False,
+        record_thread_observations=not selection_only,
     )
     target_sha = repo.resolve_content_sha256(obs.channel_id, obs.ts, obs.content_sha256)
     if first_seen or last_seen:
@@ -572,17 +581,21 @@ def _apply_message_version(
         # another peer's identity (R12 #8).
         from slack_cache_mcp.store.sqlite.repo import _LOCAL_CAPTURE_KIND_SQL
 
+        # Half-open entity_key range seeks the (device_id, entity, entity_key)
+        # index instead of a LIKE scan (R14 #8). Hex SHAs sort below 'g'.
+        key_prefix = f"{obs.channel_id}|{obs.ts}|"
         local_devices = repo._conn.execute(  # noqa: SLF001
             f"""
             SELECT DISTINCT cl.device_id AS device_id
             FROM change_log cl
             JOIN sources s ON s.device_id=cl.device_id
             WHERE cl.entity='message_version'
-              AND cl.entity_key LIKE ?
+              AND cl.entity_key >= ?
+              AND cl.entity_key < ?
               AND cl.device_id != ?
               AND s.kind IN ({_LOCAL_CAPTURE_KIND_SQL})
             """,
-            (f"{obs.channel_id}|{obs.ts}|%", device_id),
+            (key_prefix, f"{key_prefix}g", device_id),
         ).fetchall()
         for row in local_devices:
             local_id = str(row["device_id"] or "")

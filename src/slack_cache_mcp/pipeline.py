@@ -619,7 +619,10 @@ def _ingest_profile(
                 for rec in backend.iter_records(include_deleted=True):
                     if rec.error:
                         hist_err += 1
-                        soft = str(rec.error) in {
+                        # Classify before soft/hard split so "empty value" etc.
+                        # match normalized buckets (R14 #5).
+                        err_class = _classify_hist_error(str(rec.error))
+                        soft = err_class in {
                             "deleted_no_value",
                             "deleted_blob_missing",
                             "empty",

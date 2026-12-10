@@ -1634,9 +1634,10 @@ class SqliteRepository:
 
     def _repair_change_log_hlc_monotonic_v10(self) -> int:
         """Force change_log.hlc to be strictly increasing with seq."""
+        # Stream the cursor — do not fetchall() the whole outbox (R14 #6).
         rows = self._conn.execute(
             "SELECT seq, hlc, device_id FROM change_log ORDER BY seq ASC"
-        ).fetchall()
+        )
         fixed = 0
         previous: dict[str, tuple[int, int]] = {}
         for r in rows:
@@ -5244,6 +5245,8 @@ class SqliteRepository:
                 "reply_users": reply_users,
                 "first_seen": sib["first_seen"],
                 "last_seen": live_ls,
+                # Watermark-only: do not invent thread observations on apply (R14 #4).
+                "selection_watermark_only": True,
             }
             self.append_entity_change(
                 hlc=hlc,
@@ -5312,28 +5315,11 @@ class SqliteRepository:
 
                 latest_id = _row_id(latest_row)
                 if latest_id == clean_id and entity != "message_version":
-                    # Same directory identity at tip: salt when last_seen
-                    # advances so flag-resolution clocks (e.g. is_deleted on
-                    # sparse users) sync to peers; idle same-wm restamps drop
-                    # (R13 #2).
-                    try:
-                        tip_payload = json.loads(
-                            latest_row["payload_json"] or "{}"
-                        )
-                    except (TypeError, json.JSONDecodeError):
-                        tip_payload = {}
-                    tip_ls = (
-                        str(tip_payload.get("last_seen") or "")
-                        if isinstance(tip_payload, dict)
-                        else ""
-                    )
-                    incoming_ls = str(clean.get("last_seen") or "")
-                    if not incoming_ls or (tip_ls and incoming_ls <= tip_ls):
-                        return False
-                    sha = hashlib.sha256(
-                        f"{sha}|ls|{incoming_ls}".encode()
-                    ).hexdigest()
-                elif latest_id == clean_id and entity == "message_version":
+                    # Directory identical tip: drop watermark-only restamps.
+                    # Capture cycles refresh last_seen every run (R14 #7);
+                    # flag ABA still salts via already_returned below (R11/R12).
+                    return False
+                if latest_id == clean_id and entity == "message_version":
                     # Selection-only advance: salt when this re-sighting is
                     # selection-relevant for peers (R5/R6), including when the
                     # local winner is already this version (R6 #2). Historical
@@ -5372,77 +5358,26 @@ class SqliteRepository:
                         # Winner-changing updates need a local rival (below).
                         if other is None:
                             return False
-                        ver_rows = self._conn.execute(
-                            """
-                            SELECT content_sha256, edited_ts, is_partial,
-                                   is_deletion, source_rank, last_seen,
-                                   text, search_text, user_id, thread_ts,
-                                   subtype
-                            FROM message_versions
-                            WHERE channel_id=? AND ts=?
-                            """,
-                            (channel_id, ts),
-                        ).fetchall()
-
-                        def _candidates(this_ls: str) -> list[VersionCandidate]:
-                            return [
-                                VersionCandidate(
-                                    channel_id=channel_id,
-                                    ts=ts,
-                                    content_sha256=str(vr["content_sha256"]),
-                                    edited_ts=vr["edited_ts"],
-                                    is_partial=bool(vr["is_partial"]),
-                                    is_deletion=bool(vr["is_deletion"]),
-                                    source_rank=int(vr["source_rank"] or 0),
-                                    last_seen=(
-                                        this_ls
-                                        if str(vr["content_sha256"]) == this_sha
-                                        else (
-                                            self.live_selection_last_seen(
-                                                channel_id,
-                                                ts,
-                                                str(vr["content_sha256"]),
-                                            )
-                                            or str(vr["last_seen"] or "")
-                                        )
-                                    ),
-                                    text=str(vr["text"] or ""),
-                                    search_text=str(vr["search_text"] or ""),
-                                    user_id=vr["user_id"],
-                                    thread_ts=vr["thread_ts"],
-                                    subtype=vr["subtype"],
-                                )
-                                for vr in ver_rows
-                            ]
-
-                        chosen_new = choose_current(_candidates(incoming_ls))
-                        if (
-                            chosen_new is None
-                            or chosen_new.content_sha256 != this_sha
-                        ):
-                            pass
-                        else:
-                            # Rivals exist and this version still wins locally
-                            # with the new watermark. Still salt when the tip
-                            # watermark advances — a receiver may hold a peer
-                            # rival above our previously exported stamp (R13 #3).
-                            # Idle same-watermark restamps stay suppressed.
-                            try:
-                                tip_payload = json.loads(
-                                    latest_row["payload_json"] or "{}"
-                                )
-                            except (TypeError, json.JSONDecodeError):
-                                tip_payload = {}
-                            old_ls = (
-                                str(tip_payload.get("last_seen") or "")
-                                if isinstance(tip_payload, dict)
-                                else ""
+                        # Salt when the tip watermark advances, even if this
+                        # version loses locally — a third device may still need
+                        # the advance to beat its own rival (R13 #3 / R14 #3).
+                        # Idle same-watermark restamps stay suppressed.
+                        try:
+                            tip_payload = json.loads(
+                                latest_row["payload_json"] or "{}"
                             )
-                            if old_ls and incoming_ls <= old_ls:
-                                return False
-                            sha = hashlib.sha256(
-                                f"{sha}|ls|{incoming_ls}".encode()
-                            ).hexdigest()
+                        except (TypeError, json.JSONDecodeError):
+                            tip_payload = {}
+                        old_ls = (
+                            str(tip_payload.get("last_seen") or "")
+                            if isinstance(tip_payload, dict)
+                            else ""
+                        )
+                        if old_ls and incoming_ls <= old_ls:
+                            return False
+                        sha = hashlib.sha256(
+                            f"{sha}|ls|{incoming_ls}".encode()
+                        ).hexdigest()
                 else:
                     hist = self._conn.execute(
                         """
@@ -8146,6 +8081,9 @@ class SqliteRepository:
                     "reply_users": emit_users,
                     "first_seen": folded_row["first_seen"],
                     "last_seen": emit_ls,
+                    # Distinct from selection last_seen so reply pairs do not
+                    # collide on the receiver (R14 #4).
+                    "reply_observed_at": seen_at,
                 }
             else:
                 # Prefer the stored row after COALESCE updates so reply-meta
@@ -8233,6 +8171,9 @@ class SqliteRepository:
                         "reply_users": emit_users,
                         "first_seen": stored["first_seen"],
                         "last_seen": emit_ls,
+                        # Distinct from selection last_seen so reply pairs do not
+                        # collide on the receiver (R14 #4).
+                        "reply_observed_at": seen_at,
                     }
                 else:
                     version_payload = {
@@ -8256,6 +8197,7 @@ class SqliteRepository:
                         "reply_users": obs.reply_users,
                         "first_seen": seen_at,
                         "last_seen": seen_at,
+                        "reply_observed_at": seen_at,
                     }
             entity_key = f"{obs.channel_id}|{obs.ts}|{target_sha}"
             self.append_entity_change(

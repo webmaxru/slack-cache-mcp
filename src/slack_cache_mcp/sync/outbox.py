@@ -14,6 +14,8 @@ _VOLATILE_IDENTITY_FIELDS = frozenset(
     {
         "first_seen",
         "last_seen",
+        "reply_observed_at",
+        "selection_watermark_only",
         "snapshot_id",
         "state_sha256",
         "source",
