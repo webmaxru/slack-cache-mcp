@@ -5172,14 +5172,17 @@ class SqliteRepository:
             ).fetchone()
             exported_ls = ""
             tip_payload: dict[str, Any] = {}
-            if tip is not None:
-                try:
-                    parsed = _json.loads(tip["payload_json"] or "{}")
-                except (TypeError, _json.JSONDecodeError):
-                    parsed = {}
-                if isinstance(parsed, dict):
-                    tip_payload = parsed
-                    exported_ls = str(parsed.get("last_seen") or "")
+            if tip is None:
+                # Peer-only sibling: this device never exported it — do not
+                # mint a locally authored corrective tip (R12 #3).
+                continue
+            try:
+                parsed = _json.loads(tip["payload_json"] or "{}")
+            except (TypeError, _json.JSONDecodeError):
+                parsed = {}
+            if isinstance(parsed, dict):
+                tip_payload = parsed
+                exported_ls = str(parsed.get("last_seen") or "")
             if exported_ls and live_ls <= exported_ls:
                 continue
             # Provenance of the sighting that produced live_ls — not the old
@@ -5209,11 +5212,16 @@ class SqliteRepository:
                 raw = {}
             if not isinstance(raw, dict):
                 raw = {}
-            reply_users = (
-                list(raw["reply_users"])
-                if isinstance(raw.get("reply_users"), list)
-                else []
-            )
+            if isinstance(tip_payload.get("reply_users"), list):
+                reply_users = list(tip_payload["reply_users"])
+            else:
+                reply_users = (
+                    list(raw["reply_users"])
+                    if isinstance(raw.get("reply_users"), list)
+                    else []
+                )
+            raw = dict(raw)
+            raw["reply_users"] = reply_users
             payload = {
                 "channel_id": channel_id,
                 "ts": ts,
@@ -5453,12 +5461,13 @@ class SqliteRepository:
                     # Historical replays invent fresh harvest stamps — suppress
                     # already-returned transitions by source identity, not by
                     # harvest-time last_seen (issue #25 Copilot R5).
-                    # Directory ABA only needs the first return salted; further
-                    # restamps would churn on advancing last_seen (R11 #1).
+                    # Directory / message_version: allow another salted return
+                    # when last_seen advances; idle same-watermark restamps
+                    # stay suppressed (R11 #1 / R12 #4).
                     src = str(clean.get("source") or "")
                     is_historical = "historical" in src
                     if already_returned:
-                        if entity != "message_version" or is_historical:
+                        if entity == "message_version" and is_historical:
                             return False
                         incoming_ls = str(clean.get("last_seen") or "")
                         max_prior = (
@@ -6970,16 +6979,54 @@ class SqliteRepository:
         if commit:
             self._conn.commit()
 
+    def _persist_version_reply_users_in_raw(
+        self,
+        channel_id: str,
+        ts: str,
+        content_sha256: str,
+        reply_users: list[str],
+    ) -> None:
+        """Keep raw_json.reply_users aligned with the accepted reply pair (R12 #6)."""
+        row = self._conn.execute(
+            """
+            SELECT raw_json FROM message_versions
+            WHERE channel_id=? AND ts=? AND content_sha256=?
+            """,
+            (channel_id, ts, content_sha256),
+        ).fetchone()
+        if row is None:
+            return
+        try:
+            raw_obj = json.loads(row["raw_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            raw_obj = {}
+        if not isinstance(raw_obj, dict):
+            raw_obj = {}
+        raw_obj["reply_users"] = list(reply_users)
+        self._conn.execute(
+            """
+            UPDATE message_versions SET raw_json=?
+            WHERE channel_id=? AND ts=? AND content_sha256=?
+            """,
+            (
+                json.dumps(raw_obj, ensure_ascii=False),
+                channel_id,
+                ts,
+                content_sha256,
+            ),
+        )
+
     def live_selection_last_seen(
         self, channel_id: str, ts: str, content_sha256: str
     ) -> str | None:
-        """Trustworthy selection watermark: max non-historical sighting last_seen.
+        """Trustworthy selection watermark for choose_current / corrective.
 
-        Historical harvest stamps must not dominate choose_current / corrective
-        export when a live sighting exists (R11 #2). Falls back to any sighting
-        only when no live provenance is present.
+        Prefer non-historical sightings and the version row's last_seen (peer
+        merges write MV without a sighting — R12 #7). Never let a refreshed
+        historical harvest MAX dominate when a live/MV stamp exists (R11 #2);
+        historical-only versions use the stable MV watermark (R12 #5).
         """
-        live = self._conn.execute(
+        live_row = self._conn.execute(
             """
             SELECT MAX(last_seen) AS ls FROM message_sightings
             WHERE channel_id=? AND ts=? AND content_sha256=?
@@ -6987,17 +7034,49 @@ class SqliteRepository:
             """,
             (channel_id, ts, content_sha256),
         ).fetchone()
-        if live is not None and live["ls"]:
-            return str(live["ls"])
-        any_s = self._conn.execute(
+        live = str(live_row["ls"]) if live_row is not None and live_row["ls"] else ""
+        hist_row = self._conn.execute(
             """
             SELECT MAX(last_seen) AS ls FROM message_sightings
+            WHERE channel_id=? AND ts=? AND content_sha256=?
+              AND source LIKE '%historical%'
+            """,
+            (channel_id, ts, content_sha256),
+        ).fetchone()
+        hist_max = (
+            str(hist_row["ls"]) if hist_row is not None and hist_row["ls"] else ""
+        )
+        mv_row = self._conn.execute(
+            """
+            SELECT last_seen FROM message_versions
             WHERE channel_id=? AND ts=? AND content_sha256=?
             """,
             (channel_id, ts, content_sha256),
         ).fetchone()
-        if any_s is not None and any_s["ls"]:
-            return str(any_s["ls"])
+        mv_ls = str(mv_row["last_seen"] or "") if mv_row is not None else ""
+        candidates: list[str] = []
+        if live:
+            candidates.append(live)
+        if mv_ls:
+            # Drop MV when it is exactly a historical harvest stamp above live.
+            inflated = bool(
+                hist_max and mv_ls == hist_max and live and mv_ls > live
+            )
+            if not inflated:
+                candidates.append(mv_ls)
+        if candidates:
+            return max(candidates)
+        # Historical-only with empty MV: first harvest first_seen, not replay MAX.
+        hist_first = self._conn.execute(
+            """
+            SELECT MIN(first_seen) AS fs FROM message_sightings
+            WHERE channel_id=? AND ts=? AND content_sha256=?
+              AND source LIKE '%historical%'
+            """,
+            (channel_id, ts, content_sha256),
+        ).fetchone()
+        if hist_first is not None and hist_first["fs"]:
+            return str(hist_first["fs"])
         return None
 
     def reconcile_version_times_from_sightings(
@@ -7915,6 +7994,17 @@ class SqliteRepository:
                     obs.ts,
                     target_sha,
                 ),
+            )
+        # Persist accepted reply users into raw_json so later body-only exports
+        # do not resurrect a stale users list from the initial payload (R12 #6).
+        if not skip_reply_meta and (
+            apply_reply_pair or bool(obs.reply_users)
+        ):
+            self._persist_version_reply_users_in_raw(
+                obs.channel_id,
+                obs.ts,
+                target_sha,
+                list(obs.reply_users or []),
             )
         if write_sighting:
             self._conn.execute(

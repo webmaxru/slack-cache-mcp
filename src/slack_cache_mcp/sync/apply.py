@@ -564,12 +564,19 @@ def _apply_message_version(
         (obs.channel_id, obs.ts, target_sha),
     ).fetchone()
     if rival is not None:
+        # Only verified local capture devices — never mint correctives under
+        # another peer's identity (R12 #8).
+        from slack_cache_mcp.store.sqlite.repo import _LOCAL_CAPTURE_KIND_SQL
+
         local_devices = repo._conn.execute(  # noqa: SLF001
-            """
-            SELECT DISTINCT device_id FROM change_log
-            WHERE entity='message_version'
-              AND entity_key LIKE ?
-              AND device_id != ?
+            f"""
+            SELECT DISTINCT cl.device_id AS device_id
+            FROM change_log cl
+            JOIN sources s ON s.device_id=cl.device_id
+            WHERE cl.entity='message_version'
+              AND cl.entity_key LIKE ?
+              AND cl.device_id != ?
+              AND s.kind IN ({_LOCAL_CAPTURE_KIND_SQL})
             """,
             (f"{obs.channel_id}|{obs.ts}|%", device_id),
         ).fetchall()
