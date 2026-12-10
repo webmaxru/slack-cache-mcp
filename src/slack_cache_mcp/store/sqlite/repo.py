@@ -5212,14 +5212,15 @@ class SqliteRepository:
                 raw = {}
             if not isinstance(raw, dict):
                 raw = {}
-            if isinstance(tip_payload.get("reply_users"), list):
+            # Prefer persisted version users (incl. explicit empty) over a
+            # stale outbox tip list that may predate a peer reply-meta update
+            # (R13 #1).
+            if isinstance(raw.get("reply_users"), list):
+                reply_users = list(raw["reply_users"])
+            elif isinstance(tip_payload.get("reply_users"), list):
                 reply_users = list(tip_payload["reply_users"])
             else:
-                reply_users = (
-                    list(raw["reply_users"])
-                    if isinstance(raw.get("reply_users"), list)
-                    else []
-                )
+                reply_users = []
             raw = dict(raw)
             raw["reply_users"] = reply_users
             payload = {
@@ -5311,9 +5312,28 @@ class SqliteRepository:
 
                 latest_id = _row_id(latest_row)
                 if latest_id == clean_id and entity != "message_version":
-                    # Directory idle restamp (same identity at tip): drop.
-                    return False
-                if latest_id == clean_id and entity == "message_version":
+                    # Same directory identity at tip: salt when last_seen
+                    # advances so flag-resolution clocks (e.g. is_deleted on
+                    # sparse users) sync to peers; idle same-wm restamps drop
+                    # (R13 #2).
+                    try:
+                        tip_payload = json.loads(
+                            latest_row["payload_json"] or "{}"
+                        )
+                    except (TypeError, json.JSONDecodeError):
+                        tip_payload = {}
+                    tip_ls = (
+                        str(tip_payload.get("last_seen") or "")
+                        if isinstance(tip_payload, dict)
+                        else ""
+                    )
+                    incoming_ls = str(clean.get("last_seen") or "")
+                    if not incoming_ls or (tip_ls and incoming_ls <= tip_ls):
+                        return False
+                    sha = hashlib.sha256(
+                        f"{sha}|ls|{incoming_ls}".encode()
+                    ).hexdigest()
+                elif latest_id == clean_id and entity == "message_version":
                     # Selection-only advance: salt when this re-sighting is
                     # selection-relevant for peers (R5/R6), including when the
                     # local winner is already this version (R6 #2). Historical
@@ -5402,9 +5422,11 @@ class SqliteRepository:
                         ):
                             pass
                         else:
-                            # Compare against last *exported* watermark from
-                            # change_log tip — ingest_observation may already
-                            # have overwritten message_versions.last_seen (R8).
+                            # Rivals exist and this version still wins locally
+                            # with the new watermark. Still salt when the tip
+                            # watermark advances — a receiver may hold a peer
+                            # rival above our previously exported stamp (R13 #3).
+                            # Idle same-watermark restamps stay suppressed.
                             try:
                                 tip_payload = json.loads(
                                     latest_row["payload_json"] or "{}"
@@ -5416,11 +5438,7 @@ class SqliteRepository:
                                 if isinstance(tip_payload, dict)
                                 else ""
                             )
-                            chosen_old = choose_current(_candidates(old_ls))
-                            if (
-                                chosen_old is not None
-                                and chosen_old.content_sha256 == this_sha
-                            ):
+                            if old_ls and incoming_ls <= old_ls:
                                 return False
                             sha = hashlib.sha256(
                                 f"{sha}|ls|{incoming_ls}".encode()
@@ -7557,6 +7575,12 @@ class SqliteRepository:
                     {"source": m_src, "observed_at": best_m["observed_at"]},
                     separators=(",", ":"),
                 )
+            elif cleanup:
+                # Deleted observation provenance is not verified evidence —
+                # do not recreate it as recovered_backup (R13 #4). Floor may
+                # still raise the count from captured replies below.
+                count_source = None
+                reported_source = None
             elif candidate > 0 and prev["reply_count_observed_at"] and (
                 not _is_epoch_seen_at(str(prev["reply_count_observed_at"]))
             ):
@@ -7725,12 +7749,25 @@ class SqliteRepository:
         target_sha = obs.content_sha256
         folded_row: sqlite3.Row | None = None
         inserted_new = existed is None
+        # Normalize zero+evidence as unknown before lag validation — matches
+        # _upsert_thread_reply_observation so (0, later_tip) is not rejected as
+        # lag while the observation path would accept it (R13 #5).
+        validate_reply_count = obs.reply_count
+        if validate_reply_count == 0 and _reply_count_is_unknown(
+            0,
+            thread_ts=str(obs.thread_ts or obs.ts),
+            latest_reply=obs.latest_reply,
+            reply_users_json=(
+                json.dumps(obs.reply_users) if obs.reply_users else None
+            ),
+        ):
+            validate_reply_count = None
         # Validate reply meta before version/outbox writes so rejected pairs are
         # never coalesced onto versions or exported (Copilot R3).
         skip_reply_meta = self._should_skip_raw_reply_observation(
             channel_id=obs.channel_id,
             thread_ts=str(obs.thread_ts or obs.ts),
-            reply_count=obs.reply_count,
+            reply_count=validate_reply_count,
             latest_reply=obs.latest_reply,
             source=obs.source,
         )
@@ -8078,6 +8115,14 @@ class SqliteRepository:
                         emit_raw["subscribed"] = obs.raw["subscribed"]
                     if "_subscribed" in obs.raw:
                         emit_raw["_subscribed"] = obs.raw["_subscribed"]
+                # Export the selection watermark, not a historical harvest
+                # restamp that would flip peer choose_current (R13 #6).
+                emit_ls = (
+                    self.live_selection_last_seen(
+                        obs.channel_id, obs.ts, target_sha
+                    )
+                    or str(folded_row["last_seen"] or seen_at)
+                )
                 version_payload = {
                     "channel_id": obs.channel_id,
                     "ts": obs.ts,
@@ -8100,7 +8145,7 @@ class SqliteRepository:
                     "latest_reply": emit_lr,
                     "reply_users": emit_users,
                     "first_seen": folded_row["first_seen"],
-                    "last_seen": seen_at,
+                    "last_seen": emit_ls,
                 }
             else:
                 # Prefer the stored row after COALESCE updates so reply-meta
@@ -8156,6 +8201,15 @@ class SqliteRepository:
                             emit_raw["subscribed"] = obs.raw["subscribed"]
                         if "_subscribed" in obs.raw:
                             emit_raw["_subscribed"] = obs.raw["_subscribed"]
+                    # Prefer stable selection watermark over harvest seen_at so
+                    # historical reply-meta restamps do not export a fresh
+                    # selection clock that peers would merge as last_seen (R13 #6).
+                    emit_ls = (
+                        self.live_selection_last_seen(
+                            obs.channel_id, obs.ts, target_sha
+                        )
+                        or str(stored["last_seen"] or seen_at)
+                    )
                     version_payload = {
                         "channel_id": obs.channel_id,
                         "ts": obs.ts,
@@ -8178,7 +8232,7 @@ class SqliteRepository:
                         "latest_reply": emit_lr,
                         "reply_users": emit_users,
                         "first_seen": stored["first_seen"],
-                        "last_seen": seen_at,
+                        "last_seen": emit_ls,
                     }
                 else:
                     version_payload = {

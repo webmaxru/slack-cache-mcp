@@ -166,7 +166,11 @@ def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> b
     ) > int(row["source_rank"] or 0):
         return False
     incoming_users = payload.get("reply_users")
-    if isinstance(incoming_users, list) and incoming_users:
+    # Compare users when a non-empty list arrives, or when a reply pair is
+    # supplied with an explicit empty list (clear stale users — R13 #7).
+    if isinstance(incoming_users, list) and (
+        incoming_users or incoming_rc is not None or incoming_lr is not None
+    ):
         try:
             local_raw = json.loads(row["raw_json"] or "{}")
         except (TypeError, json.JSONDecodeError):
