@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+from dataclasses import replace
 from typing import Any
 
 from slack_cache_mcp.desktop.sanitize import sanitize
@@ -256,24 +257,45 @@ def _needs_dated_thread_observation(
         return False
     rc = payload.get("reply_count")
     lr = payload.get("latest_reply")
-    if rc is None and not lr:
-        return False
-    # Match apply's observation clock: reply_observed_at over selection wm (R15 #5).
-    seen = _pad_bare_iso_z(
-        str(
-            payload.get("reply_observed_at")
-            or payload.get("last_seen")
-            or payload.get("first_seen")
-            or ""
+    users = payload.get("reply_users")
+    has_users = isinstance(users, list) and bool(users)
+    # Explicit empty reply_observed_at must not fall back to selection wm and
+    # force a full apply that cannot record (R18 #6).
+    if "reply_observed_at" in payload:
+        seen = _pad_bare_iso_z(str(payload.get("reply_observed_at") or ""))
+    else:
+        seen = _pad_bare_iso_z(
+            str(payload.get("last_seen") or payload.get("first_seen") or "")
         )
-    )
     if not seen or _is_epoch_seen_at(seen):
+        return False
+    # Pair-less users-only facts still need apply so threads.reply_users_json
+    # catches up (R18 #6).
+    if rc is None and not lr and not has_users:
         return False
     channel_id = str(payload.get("channel_id") or "")
     thread_ts = str(payload.get("thread_ts") or payload.get("ts") or "")
     if not channel_id or not thread_ts:
         return False
     source = str(payload.get("source") or "")
+    if rc is None and not lr and has_users:
+        # Users-only: force apply when projected thread users differ.
+        thr = repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT reply_users_json FROM threads
+            WHERE channel_id=? AND thread_ts=?
+            """,
+            (channel_id, thread_ts),
+        ).fetchone()
+        local_users: list[str] = []
+        if thr is not None and thr["reply_users_json"]:
+            try:
+                parsed = json.loads(thr["reply_users_json"])
+            except (TypeError, json.JSONDecodeError):
+                parsed = None
+            if isinstance(parsed, list):
+                local_users = [str(u) for u in parsed]
+        return list(users) != local_users
     # Require same source and an observation interval covering ``seen``.
     row = repo._conn.execute(  # noqa: SLF001
         """
@@ -566,6 +588,15 @@ def _apply_message_version(
     else:
         record_thread = True
         thread_seen = selection_seen
+    # Without a dated reply observation, merge selection bounds only — do not
+    # overwrite newer local reply evidence with a stale pair (R18 #5).
+    if not record_thread:
+        obs = replace(
+            obs,
+            reply_count=None,
+            latest_reply=None,
+            reply_users=[],
+        )
     repo.ingest_observation(
         obs,
         device_id=device_id,
@@ -581,6 +612,7 @@ def _apply_message_version(
         thread_seen_at=thread_seen,
     )
     target_sha = repo.resolve_content_sha256(obs.channel_id, obs.ts, obs.content_sha256)
+    hist_payload = "historical" in str(payload.get("source") or "")
     if first_seen or last_seen:
         repo.merge_version_sighting_times(
             channel_id=obs.channel_id,
@@ -589,6 +621,7 @@ def _apply_message_version(
             first_seen=first_seen or selection_seen,
             last_seen=last_seen or selection_seen,
             commit=False,
+            historical=hist_payload,
         )
     # Sightings may have arrived earlier; pull their bounds onto this version
     # (projection / first_seen / last_seen only — never reply_count history).
@@ -1003,6 +1036,7 @@ def _apply_sighting(
         bump_count=False,
     )
     # Merge sighting times into the version row used by projection.
+    # Historical harvest must not inflate live selection bounds (R18 #3).
     repo.merge_version_sighting_times(
         channel_id=channel_id,
         ts=ts,
@@ -1010,6 +1044,7 @@ def _apply_sighting(
         first_seen=first_seen or last_seen,
         last_seen=last_seen,
         commit=False,
+        historical="historical" in source,
     )
     # Do NOT stamp thread observations from sightings. Content hash excludes
     # reply_count, so the same version row can accumulate different counts

@@ -5432,17 +5432,22 @@ class SqliteRepository:
                     # stay suppressed (R11 #1 / R12 #4).
                     if already_returned:
                         if entity == "message_version" and is_historical:
-                            return False
-                        incoming_ls = str(clean.get("last_seen") or "")
-                        max_prior = (
-                            max(prior_same_last_seen)
-                            if prior_same_last_seen
-                            else ""
-                        )
-                        if not incoming_ls or (
-                            max_prior and incoming_ls <= max_prior
-                        ):
-                            return False
+                            # Idle replay of a completed return: tip already
+                            # holds this identity. Genuine A→B→A→B→A must still
+                            # export when the tip is a different identity (R18 #2).
+                            if latest_id == clean_id:
+                                return False
+                        else:
+                            incoming_ls = str(clean.get("last_seen") or "")
+                            max_prior = (
+                                max(prior_same_last_seen)
+                                if prior_same_last_seen
+                                else ""
+                            )
+                            if not incoming_ls or (
+                                max_prior and incoming_ls <= max_prior
+                            ):
+                                return False
                     if prior_same:
                         sha = hashlib.sha256(f"{sha}|{hlc}".encode()).hexdigest()
         return self.insert_change_log_row(
@@ -6905,6 +6910,7 @@ class SqliteRepository:
         first_seen: str,
         last_seen: str,
         commit: bool = True,
+        historical: bool = False,
     ) -> None:
         first_seen = _pad_bare_iso_z(first_seen)
         last_seen = _pad_bare_iso_z(last_seen)
@@ -6928,18 +6934,37 @@ class SqliteRepository:
                 (first_seen, first_seen, channel_id, ts, content_sha256),
             )
         if use_last:
-            self._conn.execute(
-                """
-                UPDATE message_versions SET
-                  last_seen=CASE
-                    WHEN last_seen IS NULL OR last_seen=''
-                      OR last_seen IN ('1970-01-01T00:00:00Z', '1970-01-01T00:00:00.000000Z')
-                      OR last_seen < ?
-                    THEN ? ELSE last_seen END
-                WHERE channel_id=? AND ts=? AND content_sha256=?
-                """,
-                (last_seen, last_seen, channel_id, ts, content_sha256),
-            )
+            if historical:
+                # Historical harvest must not inflate selection last_seen over
+                # a live correction (R18 #3). Only fill empty/epoch.
+                self._conn.execute(
+                    """
+                    UPDATE message_versions SET
+                      last_seen=CASE
+                        WHEN last_seen IS NULL OR last_seen=''
+                          OR last_seen IN (
+                            '1970-01-01T00:00:00Z', '1970-01-01T00:00:00.000000Z'
+                          )
+                        THEN ? ELSE last_seen END
+                    WHERE channel_id=? AND ts=? AND content_sha256=?
+                    """,
+                    (last_seen, channel_id, ts, content_sha256),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE message_versions SET
+                      last_seen=CASE
+                        WHEN last_seen IS NULL OR last_seen=''
+                          OR last_seen IN (
+                            '1970-01-01T00:00:00Z', '1970-01-01T00:00:00.000000Z'
+                          )
+                          OR last_seen < ?
+                        THEN ? ELSE last_seen END
+                    WHERE channel_id=? AND ts=? AND content_sha256=?
+                    """,
+                    (last_seen, last_seen, channel_id, ts, content_sha256),
+                )
         if commit:
             self._conn.commit()
 
@@ -7527,10 +7552,12 @@ class SqliteRepository:
                 )
             elif cleanup:
                 # Deleted observation provenance is not verified evidence —
-                # do not recreate it as recovered_backup (R13 #4). Floor may
-                # still raise the count from captured replies below.
+                # do not recreate it as recovered_backup (R13 #4). Drop the
+                # orphaned prev_reported retention and recompute from the
+                # surviving winner / captured floor (R18 #4).
                 count_source = None
                 reported_source = None
+                candidate = resolved
             elif candidate > 0 and prev["reply_count_observed_at"] and (
                 not _is_epoch_seen_at(str(prev["reply_count_observed_at"]))
             ):
@@ -7691,7 +7718,10 @@ class SqliteRepository:
             else seen_at
         )
         # Historical harvest stamps must not inflate selection last_seen (R11 #2).
+        # Known-generation presence restamps likewise must not advance the live
+        # selection watermark or salt rival tips every cycle (R18 #1).
         hist_obs = "historical" in str(obs.source or "")
+        presence_only = not record_thread_observations
         # Ensure the snapshot row exists before any sighting references it (P2-4).
         if write_sighting and snapshot_id:
             self._ensure_snapshot_for_sighting(snapshot_id, device_id)
@@ -7707,6 +7737,7 @@ class SqliteRepository:
         target_sha = obs.content_sha256
         folded_row: sqlite3.Row | None = None
         inserted_new = existed is None
+        freeze_last_seen = hist_obs or (presence_only and not inserted_new)
         # Normalize zero+evidence as unknown before lag validation — matches
         # _upsert_thread_reply_observation so (0, later_tip) is not rejected as
         # lag while the observation path would accept it (R13 #5).
@@ -7822,7 +7853,7 @@ class SqliteRepository:
                         1 if apply_reply_pair else 0,
                         version_latest_reply,
                         seen_at,
-                        1 if hist_obs else 0,
+                        1 if freeze_last_seen else 0,
                         seen_at,
                         obs.channel_id,
                         obs.ts,
@@ -7879,7 +7910,7 @@ class SqliteRepository:
                     WHERE channel_id=? AND ts=? AND content_sha256=?
                     """,
                     (
-                        1 if hist_obs else 0,
+                        1 if freeze_last_seen else 0,
                         seen_at,
                         seen_at,
                         obs.source_rank,
@@ -7955,7 +7986,7 @@ class SqliteRepository:
                         seen_at,
                         seen_at,
                         write_time,
-                        1 if hist_obs else 0,
+                        1 if freeze_last_seen else 0,
                         1 if apply_reply_pair else 0,
                         1 if apply_reply_pair else 0,
                     ),
@@ -7976,7 +8007,7 @@ class SqliteRepository:
                 WHERE channel_id=? AND ts=? AND content_sha256=?
                 """,
                 (
-                    1 if hist_obs else 0,
+                    1 if freeze_last_seen else 0,
                     seen_at,
                     obs.source_rank,
                     1 if obs.is_partial else 0,
@@ -8002,33 +8033,65 @@ class SqliteRepository:
                 list(obs.reply_users or []),
             )
         if write_sighting:
-            self._conn.execute(
-                """
-                INSERT INTO message_sightings(
-                  channel_id, ts, content_sha256, device_id, source,
-                  first_seen, last_seen, sightings, first_snapshot_id, last_snapshot_id,
-                  last_state_sha256, ingested_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-                ON CONFLICT(channel_id, ts, content_sha256, device_id, source) DO UPDATE SET
-                  last_seen=excluded.last_seen,
-                  sightings=message_sightings.sightings + 1,
-                  last_snapshot_id=excluded.last_snapshot_id,
-                  last_state_sha256=excluded.last_state_sha256
-                """,
-                (
-                    obs.channel_id,
-                    obs.ts,
-                    target_sha,
-                    device_id,
-                    obs.source,
-                    seen_at,
-                    seen_at,
-                    snapshot_id,
-                    snapshot_id,
-                    state_sha256,
-                    write_time,
-                ),
-            )
+            # Presence-only known-generation restamps bump counts without
+            # advancing last_seen so rival selection salts stay bounded (R18 #1).
+            if freeze_last_seen:
+                self._conn.execute(
+                    """
+                    INSERT INTO message_sightings(
+                      channel_id, ts, content_sha256, device_id, source,
+                      first_seen, last_seen, sightings, first_snapshot_id,
+                      last_snapshot_id, last_state_sha256, ingested_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                    ON CONFLICT(channel_id, ts, content_sha256, device_id, source)
+                    DO UPDATE SET
+                      sightings=message_sightings.sightings + 1,
+                      last_snapshot_id=excluded.last_snapshot_id,
+                      last_state_sha256=excluded.last_state_sha256
+                    """,
+                    (
+                        obs.channel_id,
+                        obs.ts,
+                        target_sha,
+                        device_id,
+                        obs.source,
+                        seen_at,
+                        seen_at,
+                        snapshot_id,
+                        snapshot_id,
+                        state_sha256,
+                        write_time,
+                    ),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO message_sightings(
+                      channel_id, ts, content_sha256, device_id, source,
+                      first_seen, last_seen, sightings, first_snapshot_id,
+                      last_snapshot_id, last_state_sha256, ingested_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                    ON CONFLICT(channel_id, ts, content_sha256, device_id, source)
+                    DO UPDATE SET
+                      last_seen=excluded.last_seen,
+                      sightings=message_sightings.sightings + 1,
+                      last_snapshot_id=excluded.last_snapshot_id,
+                      last_state_sha256=excluded.last_state_sha256
+                    """,
+                    (
+                        obs.channel_id,
+                        obs.ts,
+                        target_sha,
+                        device_id,
+                        obs.source,
+                        seen_at,
+                        seen_at,
+                        snapshot_id,
+                        snapshot_id,
+                        state_sha256,
+                        write_time,
+                    ),
+                )
         if write_change_log:
             # P1-2: emit message_version on new insert *and* on reply-meta /
             # attachment upgrades. Canonical payload identity strips volatile
