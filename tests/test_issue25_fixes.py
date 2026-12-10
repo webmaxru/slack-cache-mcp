@@ -5074,3 +5074,220 @@ def test_copilot_r16_peer_device_uses_iso_created_at(tmp_path: Path) -> None:
     assert created.endswith("Z")
     assert " " not in created.split("T")[0]
     repo.close()
+
+
+def test_copilot_r17_users_only_omits_stored_reply_pair(tmp_path: Path) -> None:
+    """Users-only export must not re-emit the stored count/tip as fresh evidence (R17 #2)."""
+    import json
+
+    repo = SqliteRepository(tmp_path / "r17-users-only.db")
+    _setup(repo)
+    ts = "100.000001"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    t3 = "2026-12-01T03:00:00.000000Z"
+    lr = "150.000001"
+    obs1 = _msg(
+        "C09J9G50PSQ",
+        ts,
+        "A",
+        thread_ts=ts,
+        reply_count=1,
+        latest_reply=lr,
+        reply_users=["U1"],
+    )
+    obs_b = _msg("C09J9G50PSQ", ts, "B")
+    sha = obs1.content_sha256
+    repo.ingest_observation(
+        obs1,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    repo.ingest_observation(
+        obs_b,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at=t2,
+        hlc="2-0-dev1",
+    )
+    obs_users = _msg(
+        "C09J9G50PSQ",
+        ts,
+        "A",
+        thread_ts=ts,
+        reply_users=["U1", "U2"],
+    )
+    assert obs_users.content_sha256 == sha
+    repo.ingest_observation(
+        obs_users,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s3",
+        seen_at=t3,
+        hlc="3-0-dev1",
+    )
+    tip = json.loads(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT payload_json FROM change_log
+            WHERE entity='message_version' AND entity_key=? AND device_id='dev1'
+            ORDER BY seq DESC LIMIT 1
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha}",),
+        ).fetchone()["payload_json"]
+    )
+    assert tip.get("reply_users") == ["U1", "U2"]
+    assert tip.get("reply_count") is None
+    assert tip.get("latest_reply") is None
+    repo.close()
+
+
+def test_copilot_r17_skip_thread_obs_suppresses_reply_observed_at(
+    tmp_path: Path,
+) -> None:
+    """record_thread_observations=False must export empty reply_observed_at (R17 #3)."""
+    import json
+
+    repo = SqliteRepository(tmp_path / "r17-skip-obs.db")
+    _setup(repo)
+    ts = "100.000001"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    t3 = "2026-12-01T03:00:00.000000Z"
+    lr = "150.000001"
+    obs1 = _msg(
+        "C09J9G50PSQ",
+        ts,
+        "A",
+        thread_ts=ts,
+        reply_count=1,
+        latest_reply=lr,
+        reply_users=["U1"],
+    )
+    obs_b = _msg("C09J9G50PSQ", ts, "B")
+    sha = obs1.content_sha256
+    repo.ingest_observation(
+        obs1,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    repo.ingest_observation(
+        obs_b,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at=t2,
+        hlc="2-0-dev1",
+    )
+    obs_skip = _msg(
+        "C09J9G50PSQ",
+        ts,
+        "A",
+        thread_ts=ts,
+        reply_count=2,
+        latest_reply="200.000001",
+        reply_users=["U1", "U2"],
+    )
+    assert obs_skip.content_sha256 == sha
+    repo.ingest_observation(
+        obs_skip,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s3",
+        seen_at=t3,
+        hlc="3-0-dev1",
+        record_thread_observations=False,
+    )
+    tip = json.loads(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT payload_json FROM change_log
+            WHERE entity='message_version' AND entity_key=? AND device_id='dev1'
+            ORDER BY seq DESC LIMIT 1
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha}",),
+        ).fetchone()["payload_json"]
+    )
+    assert tip.get("reply_count") == 2
+    assert tip.get("reply_observed_at") == ""
+    repo.close()
+
+
+def test_copilot_r17_live_correction_not_suppressed_by_hist_mv(
+    tmp_path: Path,
+) -> None:
+    """Fast-path must use live selection wm, not harvest-inflated MV.last_seen (R17 #4)."""
+    from slack_cache_mcp.sync.apply import _local_version_matches
+
+    repo = SqliteRepository(tmp_path / "r17-live-fast.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    t_live = "2026-12-01T01:00:00.000000Z"
+    t_hist = "2026-12-08T16:28:46.000001Z"
+    t_peer = "2026-12-01T02:00:00.000000Z"
+    obs = _msg("C09J9G50PSQ", ts, "A", source="redux.messages")
+    sha = obs.content_sha256
+    repo.ingest_observation(
+        obs,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t_live,
+        hlc="1-0-dev1",
+    )
+    # Inflate MV.last_seen with a historical harvest stamp (peer sighting merge).
+    apply_change_row(
+        repo,
+        {
+            "device_id": "peer1",
+            "entity": "sighting",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha}|peer1|idb.leveldb.historical",
+            "op": "upsert",
+            "hlc": "2-0-peer1",
+            "payload": {
+                "channel_id": "C09J9G50PSQ",
+                "ts": ts,
+                "content_sha256": sha,
+                "device_id": "peer1",
+                "source": "idb.leveldb.historical",
+                "first_seen": t_hist,
+                "last_seen": t_hist,
+                "snapshot_id": "sync",
+                "state_sha256": "sync",
+            },
+        },
+        record_outbox=False,
+    )
+    mv_ls = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT last_seen FROM message_versions
+        WHERE channel_id=? AND ts=? AND content_sha256=?
+        """,
+        ("C09J9G50PSQ", ts, sha),
+    ).fetchone()["last_seen"]
+    assert mv_ls == t_hist
+    assert repo.live_selection_last_seen("C09J9G50PSQ", ts, sha) == t_live
+    # Live peer watermark between live and hist must still force apply.
+    payload = {
+        "channel_id": "C09J9G50PSQ",
+        "ts": ts,
+        "content_sha256": sha,
+        "text": "A",
+        "search_text": "A",
+        "raw": dict(obs.raw),
+        "source": "redux.messages",
+        "source_rank": 80,
+        "is_partial": False,
+        "is_deletion": False,
+        "first_seen": t_live,
+        "last_seen": t_peer,
+    }
+    assert _local_version_matches(repo, payload) is False
+    repo.close()

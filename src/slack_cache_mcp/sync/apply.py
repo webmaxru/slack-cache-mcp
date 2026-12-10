@@ -190,7 +190,15 @@ def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> b
     incoming_fs = _pad_bare_iso_z(str(payload.get("first_seen") or ""))
     incoming_ls = _pad_bare_iso_z(str(payload.get("last_seen") or ""))
     local_fs = _pad_bare_iso_z(str(row["first_seen"] or ""))
-    local_ls = _pad_bare_iso_z(str(row["last_seen"] or ""))
+    # Compare against the trusted selection watermark, not a harvest-inflated
+    # MV.last_seen that would suppress a live correction (R17 #4).
+    local_ls = _pad_bare_iso_z(
+        str(
+            repo.live_selection_last_seen(channel_id, ts, sha)
+            or row["last_seen"]
+            or ""
+        )
+    )
     if _is_epoch_seen_at(local_fs) or _is_epoch_seen_at(local_ls):
         if (incoming_fs and not _is_epoch_seen_at(incoming_fs)) or (
             incoming_ls and not _is_epoch_seen_at(incoming_ls)

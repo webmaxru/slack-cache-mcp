@@ -8050,6 +8050,11 @@ class SqliteRepository:
                 if obs_has_reply_pair:
                     emit_rc = version_reply_count
                     emit_lr = version_latest_reply
+                elif obs_has_users:
+                    # Users-only: do not re-export the stored pair as fresh
+                    # count evidence the sender never observed (R17 #2).
+                    emit_rc = None
+                    emit_lr = None
                 else:
                     emit_rc = folded_row["reply_count"]
                     emit_lr = folded_row["latest_reply"]
@@ -8081,10 +8086,15 @@ class SqliteRepository:
                     )
                     or str(folded_row["last_seen"] or seen_at)
                 )
-                # Body-only carries stored pair without inventing a fresh
-                # reply observation time (empty key suppresses on apply) (R15 #4).
+                # Body-only / skipped generations: empty suppresses peer
+                # reply recording (R15 #4 / R17 #3). Prefer obs_seen_at.
                 reply_obs_at = (
-                    seen_at if (obs_has_reply_pair or obs_has_users) else ""
+                    obs_seen_at
+                    if (
+                        record_thread_observations
+                        and (obs_has_reply_pair or obs_has_users)
+                    )
+                    else ""
                 )
                 version_payload = {
                     "channel_id": obs.channel_id,
@@ -8143,6 +8153,11 @@ class SqliteRepository:
                     if obs_has_reply_pair:
                         emit_rc = version_reply_count
                         emit_lr = version_latest_reply
+                    elif obs_has_users:
+                        # Users-only: do not re-export the stored pair as fresh
+                        # count evidence the sender never observed (R17 #2).
+                        emit_rc = None
+                        emit_lr = None
                     else:
                         emit_rc = stored["reply_count"]
                         emit_lr = stored["latest_reply"]
@@ -8176,10 +8191,15 @@ class SqliteRepository:
                         )
                         or str(stored["last_seen"] or seen_at)
                     )
-                    # Body-only carries stored pair without inventing a fresh
-                    # reply observation time (empty key suppresses on apply) (R15 #4).
+                    # Body-only / skipped generations: empty suppresses peer
+                    # reply recording (R15 #4 / R17 #3). Prefer obs_seen_at.
                     reply_obs_at = (
-                        seen_at if (obs_has_reply_pair or obs_has_users) else ""
+                        obs_seen_at
+                        if (
+                            record_thread_observations
+                            and (obs_has_reply_pair or obs_has_users)
+                        )
+                        else ""
                     )
                     version_payload = {
                         "channel_id": obs.channel_id,
