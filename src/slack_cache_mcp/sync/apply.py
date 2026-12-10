@@ -295,7 +295,8 @@ def _needs_dated_thread_observation(
                 parsed = None
             if isinstance(parsed, list):
                 local_users = [str(u) for u in parsed]
-        return list(users) != local_users
+        incoming_users = [str(u) for u in users] if isinstance(users, list) else []
+        return incoming_users != local_users
     # Require same source and an observation interval covering ``seen``.
     row = repo._conn.execute(  # noqa: SLF001
         """
