@@ -5178,6 +5178,24 @@ class SqliteRepository:
                     exported_ls = str(parsed.get("last_seen") or "")
             if exported_ls and live_ls <= exported_ls:
                 continue
+            # Provenance of the sighting that produced live_ls — not the old
+            # outbox tip source. Historical-first then live must export as live;
+            # live-first then historical restamp stays historical and is
+            # suppressed by append_entity_change (R10 #1).
+            sight = self._conn.execute(
+                """
+                SELECT source FROM message_sightings
+                WHERE channel_id=? AND ts=? AND content_sha256=? AND last_seen=?
+                ORDER BY CASE WHEN source LIKE '%historical%' THEN 1 ELSE 0 END,
+                         sightings DESC
+                LIMIT 1
+                """,
+                (channel_id, ts, sha, live_ls),
+            ).fetchone()
+            if sight is not None and sight["source"]:
+                wm_source = str(sight["source"])
+            else:
+                wm_source = str(tip_payload.get("source") or "redux.messages")
             try:
                 raw = _json.loads(sib["raw_json"] or "{}")
             except (TypeError, _json.JSONDecodeError):
@@ -5204,7 +5222,7 @@ class SqliteRepository:
                 "text": sib["text"],
                 "search_text": sib["search_text"],
                 "raw": raw,
-                "source": str(tip_payload.get("source") or "redux.messages"),
+                "source": wm_source,
                 "reply_count": sib["reply_count"],
                 "latest_reply": sib["latest_reply"],
                 "reply_users": reply_users,

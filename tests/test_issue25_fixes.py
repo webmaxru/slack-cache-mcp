@@ -3234,3 +3234,161 @@ def test_copilot_r9_subscribed_or_with_false_underscore(tmp_path: Path) -> None:
     }
     assert _local_version_matches(repo, payload) is False
     repo.close()
+
+
+def test_copilot_r10_corrective_uses_live_watermark_provenance(
+    tmp_path: Path,
+) -> None:
+    """Historical-first tip then live restamp must export corrective as live."""
+    import json
+
+    repo = SqliteRepository(tmp_path / "r10-live-prov.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    t3 = "2026-12-01T03:00:00.000000Z"
+    obs_a = _msg(
+        "C09J9G50PSQ", ts, "A", source="idb.leveldb.historical"
+    )
+    obs_a_live = _msg("C09J9G50PSQ", ts, "A", source="redux.messages")
+    obs_b = _msg("C09J9G50PSQ", ts, "B")
+    sha_a = obs_a.content_sha256
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    tip0 = json.loads(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT payload_json FROM change_log
+            WHERE entity='message_version' AND entity_key=?
+            ORDER BY seq DESC LIMIT 1
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha_a}",),
+        ).fetchone()["payload_json"]
+    )
+    assert "historical" in tip0["source"]
+    # Live restamp advances MV.last_seen; solo salt suppressed.
+    repo.ingest_observation(
+        obs_a_live,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1b",
+        seen_at=t3,
+        hlc="2-0-dev1",
+    )
+    tip_before = json.loads(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT payload_json FROM change_log
+            WHERE entity='message_version' AND entity_key=?
+            ORDER BY seq DESC LIMIT 1
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha_a}",),
+        ).fetchone()["payload_json"]
+    )
+    assert tip_before["last_seen"] == t1
+    assert "historical" in tip_before["source"]
+    repo.ingest_observation(
+        obs_b,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at=t2,
+        hlc="3-0-dev1",
+    )
+    tip_after = json.loads(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT payload_json FROM change_log
+            WHERE entity='message_version' AND entity_key=?
+            ORDER BY seq DESC LIMIT 1
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha_a}",),
+        ).fetchone()["payload_json"]
+    )
+    assert tip_after["last_seen"] == t3
+    assert "historical" not in tip_after["source"]
+    repo.close()
+
+
+def test_copilot_r10_corrective_skips_historical_harvest_watermark(
+    tmp_path: Path,
+) -> None:
+    """Live tip then historical restamp must not export fabricated harvest time."""
+    import json
+
+    repo = SqliteRepository(tmp_path / "r10-hist-wm.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    t_hist = "2026-12-08T16:28:46.000001Z"
+    obs_a = _msg("C09J9G50PSQ", ts, "A", source="redux.messages")
+    obs_a_hist = _msg(
+        "C09J9G50PSQ", ts, "A", source="idb.leveldb.historical"
+    )
+    obs_b = _msg("C09J9G50PSQ", ts, "B")
+    sha_a = obs_a.content_sha256
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    repo.ingest_observation(
+        obs_a_hist,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1h",
+        seen_at=t_hist,
+        hlc="2-0-dev1",
+    )
+    mv_ls = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT last_seen FROM message_versions
+        WHERE channel_id=? AND ts=? AND content_sha256=?
+        """,
+        ("C09J9G50PSQ", ts, sha_a),
+    ).fetchone()["last_seen"]
+    assert mv_ls == t_hist
+    tip_before = json.loads(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT payload_json FROM change_log
+            WHERE entity='message_version' AND entity_key=?
+            ORDER BY seq DESC LIMIT 1
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha_a}",),
+        ).fetchone()["payload_json"]
+    )
+    assert tip_before["last_seen"] == t1
+    repo.ingest_observation(
+        obs_b,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at=t2,
+        hlc="3-0-dev1",
+    )
+    tip_after = json.loads(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT payload_json FROM change_log
+            WHERE entity='message_version' AND entity_key=?
+            ORDER BY seq DESC LIMIT 1
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha_a}",),
+        ).fetchone()["payload_json"]
+    )
+    # Must not promote fabricated historical harvest time as a live watermark.
+    assert tip_after["last_seen"] == t1
+    assert "historical" not in tip_after["source"]
+    repo.close()
