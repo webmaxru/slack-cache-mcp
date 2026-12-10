@@ -242,13 +242,21 @@ def _needs_dated_thread_observation(
     """True when reply meta is dated but local lacks that observation coverage."""
     from slack_cache_mcp.store.sqlite.repo import _is_epoch_seen_at
 
+    if payload.get("selection_watermark_only"):
+        # Corrective watermark-only facts never record observations (R15 #5).
+        return False
     rc = payload.get("reply_count")
     lr = payload.get("latest_reply")
     if rc is None and not lr:
         return False
-    # Pad bare ISO so …00Z matches padded stored bounds (R7 #9).
+    # Match apply's observation clock: reply_observed_at over selection wm (R15 #5).
     seen = _pad_bare_iso_z(
-        str(payload.get("last_seen") or payload.get("first_seen") or "")
+        str(
+            payload.get("reply_observed_at")
+            or payload.get("last_seen")
+            or payload.get("first_seen")
+            or ""
+        )
     )
     if not seen or _is_epoch_seen_at(seen):
         return False
@@ -524,28 +532,44 @@ def _apply_message_version(
     last_seen = _pad_bare_iso_z(str(payload.get("last_seen") or first_seen or ""))
     # Reply-observation time is separate from the selection watermark so
     # historical reply-pair updates do not collide on receivers (R14 #4).
+    # Keep them separate through ingest: version bounds use selection, thread
+    # history uses reply_observed_at (R15 #3).
+    has_reply_obs_key = "reply_observed_at" in payload
     reply_observed_at = _pad_bare_iso_z(
         str(payload.get("reply_observed_at") or "")
     )
     # Prefer real bounds when present; avoid inventing 1970 when both missing —
     # sightings later repair version timestamps via merge_version_sighting_times.
     # ingest_observation skips thread_observations when seen_at is the epoch sentinel.
-    seen_at = _pad_bare_iso_z(
-        reply_observed_at or last_seen or first_seen or "1970-01-01T00:00:00Z"
+    selection_seen = _pad_bare_iso_z(
+        last_seen or first_seen or "1970-01-01T00:00:00Z"
     )
     selection_only = bool(payload.get("selection_watermark_only"))
+    # Body-only exports may carry a stored pair with reply_observed_at="" to
+    # suppress inventing fresh reply evidence (R15 #4). Legacy payloads omit
+    # the key and still record at selection time.
+    if selection_only:
+        record_thread = False
+        thread_seen: str | None = None
+    elif has_reply_obs_key:
+        record_thread = bool(reply_observed_at)
+        thread_seen = reply_observed_at or None
+    else:
+        record_thread = True
+        thread_seen = selection_seen
     repo.ingest_observation(
         obs,
         device_id=device_id,
         snapshot_id=str(payload.get("snapshot_id") or "sync"),
         state_sha256=str(payload.get("state_sha256") or "sync"),
-        seen_at=seen_at,
+        seen_at=selection_seen,
         hlc=hlc,
         write_change_log=False,
         write_sighting=False,
         commit=False,
         reproject=False,
-        record_thread_observations=not selection_only,
+        record_thread_observations=record_thread,
+        thread_seen_at=thread_seen,
     )
     target_sha = repo.resolve_content_sha256(obs.channel_id, obs.ts, obs.content_sha256)
     if first_seen or last_seen:
@@ -553,8 +577,8 @@ def _apply_message_version(
             channel_id=obs.channel_id,
             ts=obs.ts,
             content_sha256=target_sha,
-            first_seen=first_seen or seen_at,
-            last_seen=last_seen or seen_at,
+            first_seen=first_seen or selection_seen,
+            last_seen=last_seen or selection_seen,
             commit=False,
         )
     # Sightings may have arrived earlier; pull their bounds onto this version

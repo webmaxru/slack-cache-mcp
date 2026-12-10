@@ -5391,6 +5391,12 @@ class SqliteRepository:
                     already_returned = False
                     prior_same = False
                     prior_same_last_seen: list[str] = []
+                    # Historical A→B→A→B must not treat the leading A as an
+                    # intervening other for B (R15 #1). Live/directory keep the
+                    # broader seen_other so ABA harvest replays stay suppressed.
+                    src = str(clean.get("source") or "")
+                    is_historical = "historical" in src
+                    hist_mv_aba = entity == "message_version" and is_historical
                     for row in hist:
                         rid = _row_id(row)
                         if rid is None:
@@ -5409,7 +5415,7 @@ class SqliteRepository:
                                 pls = str(prior_payload.get("last_seen") or "")
                                 if pls:
                                     prior_same_last_seen.append(pls)
-                        else:
+                        elif prior_same or not hist_mv_aba:
                             seen_other = True
                     # Historical replays invent fresh harvest stamps — suppress
                     # already-returned transitions by source identity, not by
@@ -5417,8 +5423,6 @@ class SqliteRepository:
                     # Directory / message_version: allow another salted return
                     # when last_seen advances; idle same-watermark restamps
                     # stay suppressed (R11 #1 / R12 #4).
-                    src = str(clean.get("source") or "")
-                    is_historical = "historical" in src
                     if already_returned:
                         if entity == "message_version" and is_historical:
                             return False
@@ -7011,15 +7015,19 @@ class SqliteRepository:
         if live:
             candidates.append(live)
         if mv_ls:
-            # Drop MV when it is exactly a historical harvest stamp above live.
+            # Drop MV when it is exactly a historical harvest stamp: above live
+            # when live exists, or any hist_max match when historical-only
+            # (peer sighting merge can inflate MV without a live row) (R15 #2).
             inflated = bool(
-                hist_max and mv_ls == hist_max and live and mv_ls > live
+                hist_max
+                and mv_ls == hist_max
+                and (not live or mv_ls > live)
             )
             if not inflated:
                 candidates.append(mv_ls)
         if candidates:
             return max(candidates)
-        # Historical-only with empty MV: first harvest first_seen, not replay MAX.
+        # Historical-only with empty/inflated MV: first harvest first_seen.
         hist_first = self._conn.execute(
             """
             SELECT MIN(first_seen) AS fs FROM message_sightings
@@ -7650,10 +7658,13 @@ class SqliteRepository:
         reproject: bool = True,
         record_thread_observations: bool = True,
         ingested_at: str | None = None,
+        thread_seen_at: str | None = None,
     ) -> bool:
         """Upsert version (+ optional sighting). Returns True if a new message_versions row was inserted.
 
-        ``seen_at`` is the source observation / capture time (data recency).
+        ``seen_at`` is the selection / capture watermark (version bounds).
+        ``thread_seen_at`` dates thread_observations when distinct from selection
+        (peer ``reply_observed_at``); defaults to ``seen_at``.
         ``ingested_at`` is wall-clock write time (change tracking); defaults to now.
         """
         from slack_cache_mcp.ingest.hashing import (
@@ -7667,6 +7678,11 @@ class SqliteRepository:
         # Keep write-path stamps in the padded ISO family so sync/legacy payloads
         # cannot reintroduce bare ``…:SSZ`` after the one-shot normalize migration.
         seen_at = _pad_bare_iso_z(seen_at)
+        obs_seen_at = (
+            _pad_bare_iso_z(thread_seen_at)
+            if thread_seen_at
+            else seen_at
+        )
         # Historical harvest stamps must not inflate selection last_seen (R11 #2).
         hist_obs = "historical" in str(obs.source or "")
         # Ensure the snapshot row exists before any sighting references it (P2-4).
@@ -8058,6 +8074,11 @@ class SqliteRepository:
                     )
                     or str(folded_row["last_seen"] or seen_at)
                 )
+                # Body-only carries stored pair without inventing a fresh
+                # reply observation time (empty key suppresses on apply) (R15 #4).
+                reply_obs_at = (
+                    seen_at if (obs_has_reply_pair or obs_has_users) else ""
+                )
                 version_payload = {
                     "channel_id": obs.channel_id,
                     "ts": obs.ts,
@@ -8083,7 +8104,7 @@ class SqliteRepository:
                     "last_seen": emit_ls,
                     # Distinct from selection last_seen so reply pairs do not
                     # collide on the receiver (R14 #4).
-                    "reply_observed_at": seen_at,
+                    "reply_observed_at": reply_obs_at,
                 }
             else:
                 # Prefer the stored row after COALESCE updates so reply-meta
@@ -8148,6 +8169,11 @@ class SqliteRepository:
                         )
                         or str(stored["last_seen"] or seen_at)
                     )
+                    # Body-only carries stored pair without inventing a fresh
+                    # reply observation time (empty key suppresses on apply) (R15 #4).
+                    reply_obs_at = (
+                        seen_at if (obs_has_reply_pair or obs_has_users) else ""
+                    )
                     version_payload = {
                         "channel_id": obs.channel_id,
                         "ts": obs.ts,
@@ -8173,7 +8199,7 @@ class SqliteRepository:
                         "last_seen": emit_ls,
                         # Distinct from selection last_seen so reply pairs do not
                         # collide on the receiver (R14 #4).
-                        "reply_observed_at": seen_at,
+                        "reply_observed_at": reply_obs_at,
                     }
                 else:
                     version_payload = {
@@ -8261,7 +8287,7 @@ class SqliteRepository:
             self._upsert_thread_reply_observation(
                 channel_id=obs.channel_id,
                 thread_ts=str(obs.thread_ts),
-                seen_at=seen_at,
+                seen_at=obs_seen_at,
                 reply_count=None,
                 latest_reply=obs.ts,
                 reply_users=None,
@@ -8278,7 +8304,7 @@ class SqliteRepository:
             self._upsert_thread_reply_observation(
                 channel_id=obs.channel_id,
                 thread_ts=obs.thread_ts or obs.ts,
-                seen_at=seen_at,
+                seen_at=obs_seen_at,
                 reply_count=obs.reply_count,
                 latest_reply=obs.latest_reply,
                 reply_users=obs.reply_users,

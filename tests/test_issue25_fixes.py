@@ -4602,3 +4602,353 @@ def test_copilot_r14_entity_key_range_finds_local_devices(tmp_path: Path) -> Non
     ).fetchone()
     assert tip_a is not None
     repo.close()
+
+
+def test_copilot_r15_historical_abab_exports_final_b(tmp_path: Path) -> None:
+    """Historical A→B→A→B must export the final B (R15 #1)."""
+    repo = SqliteRepository(tmp_path / "r15-abab.db")
+    _setup(repo)
+    key = "C09J9G50PSQ|1.0|sha"
+    base = {
+        "channel_id": "C09J9G50PSQ",
+        "ts": "1.0",
+        "content_sha256": "sha",
+        "text": "x",
+        "raw": {"text": "x"},
+        "source_rank": 80,
+        "source": "idb.leveldb.historical",
+        "first_seen": "2026-12-01T00:00:00.000000Z",
+    }
+    a1 = {
+        **base,
+        "reply_count": 3,
+        "latest_reply": "10.0",
+        "last_seen": "2026-12-01T01:00:00.000000Z",
+    }
+    b1 = {
+        **base,
+        "reply_count": 4,
+        "latest_reply": "20.0",
+        "last_seen": "2026-12-01T02:00:00.000000Z",
+    }
+    a2 = {**a1, "last_seen": "2026-12-01T03:00:00.000000Z"}
+    b2 = {**b1, "last_seen": "2026-12-01T04:00:00.000000Z"}
+    assert repo.append_entity_change(
+        hlc="1-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=key,
+        payload=a1,
+        commit=True,
+    )
+    assert repo.append_entity_change(
+        hlc="2-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=key,
+        payload=b1,
+        commit=True,
+    )
+    assert repo.append_entity_change(
+        hlc="3-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=key,
+        payload=a2,
+        commit=True,
+    )
+    assert repo.append_entity_change(
+        hlc="4-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=key,
+        payload=b2,
+        commit=True,
+    )
+    n = repo._conn.execute(  # noqa: SLF001
+        "SELECT COUNT(*) AS c FROM change_log WHERE entity_key=?", (key,)
+    ).fetchone()["c"]
+    assert int(n) == 4
+    # Idle historical replay of the completed return stays suppressed.
+    assert (
+        repo.append_entity_change(
+            hlc="5-0-dev1",
+            device_id="dev1",
+            entity="message_version",
+            entity_key=key,
+            payload={**b1, "last_seen": "2026-12-08T16:28:46.000001Z"},
+            commit=True,
+        )
+        is False
+    )
+    repo.close()
+
+
+def test_copilot_r15_hist_only_selection_ignores_peer_harvest_mv(
+    tmp_path: Path,
+) -> None:
+    """Historical-only MV inflated to hist harvest max must not win selection (R15 #2)."""
+    repo = SqliteRepository(tmp_path / "r15-hist-mv.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t_hist = "2026-12-08T16:28:46.000001Z"
+    obs = _msg("C09J9G50PSQ", ts, "A", source="idb.leveldb.historical")
+    sha = obs.content_sha256
+    repo.ingest_observation(
+        obs,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    # Peer historical sighting merges a later harvest stamp into MV.
+    apply_change_row(
+        repo,
+        {
+            "device_id": "peer1",
+            "entity": "sighting",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha}|peer1|idb.leveldb.historical",
+            "op": "upsert",
+            "hlc": "2-0-peer1",
+            "payload": {
+                "channel_id": "C09J9G50PSQ",
+                "ts": ts,
+                "content_sha256": sha,
+                "device_id": "peer1",
+                "source": "idb.leveldb.historical",
+                "first_seen": t_hist,
+                "last_seen": t_hist,
+                "snapshot_id": "sync",
+                "state_sha256": "sync",
+            },
+        },
+        record_outbox=False,
+    )
+    mv_ls = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT last_seen FROM message_versions
+        WHERE channel_id=? AND ts=? AND content_sha256=?
+        """,
+        ("C09J9G50PSQ", ts, sha),
+    ).fetchone()["last_seen"]
+    assert mv_ls == t_hist
+    assert repo.live_selection_last_seen("C09J9G50PSQ", ts, sha) == t1
+    repo.close()
+
+
+def test_copilot_r15_apply_keeps_selection_distinct_from_reply_obs(
+    tmp_path: Path,
+) -> None:
+    """First import must seed MV.last_seen from selection, not reply_observed_at (R15 #3)."""
+    repo = SqliteRepository(tmp_path / "r15-sel-vs-obs.db")
+    _setup(repo)
+    ts = "100.000001"
+    t_sel = "2026-12-01T01:00:00.000000Z"
+    t_obs = "2026-12-01T03:00:00.000000Z"
+    obs = _msg(
+        "C09J9G50PSQ",
+        ts,
+        "parent",
+        thread_ts=ts,
+        reply_count=1,
+        latest_reply="150.000001",
+    )
+    sha = obs.content_sha256
+    apply_change_row(
+        repo,
+        {
+            "device_id": "peer1",
+            "entity": "message_version",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha}",
+            "op": "upsert",
+            "hlc": "1-0-peer1",
+            "payload": {
+                "channel_id": "C09J9G50PSQ",
+                "ts": ts,
+                "workspace_key": "T09J9G50P00",
+                "content_sha256": sha,
+                "text": "parent",
+                "search_text": "parent",
+                "raw": dict(obs.raw),
+                "source": "idb.leveldb.historical",
+                "source_rank": 80,
+                "is_partial": False,
+                "is_deletion": False,
+                "user_id": "U1",
+                "thread_ts": ts,
+                "reply_count": 1,
+                "latest_reply": "150.000001",
+                "reply_users": ["U1"],
+                "first_seen": t_sel,
+                "last_seen": t_sel,
+                "reply_observed_at": t_obs,
+            },
+        },
+        record_outbox=False,
+    )
+    mv = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT last_seen FROM message_versions
+        WHERE channel_id=? AND ts=? AND content_sha256=?
+        """,
+        ("C09J9G50PSQ", ts, sha),
+    ).fetchone()
+    assert mv["last_seen"] == t_sel
+    thr = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT observed_at FROM thread_observations
+        WHERE channel_id=? AND thread_ts=? AND source LIKE '%historical%'
+        """,
+        ("C09J9G50PSQ", ts),
+    ).fetchone()
+    assert thr["observed_at"] == t_obs
+    repo.close()
+
+
+def test_copilot_r15_body_only_suppresses_reply_observation_export(
+    tmp_path: Path,
+) -> None:
+    """Body-only export must not invent reply_observed_at for a carried pair (R15 #4)."""
+    import json
+
+    repo = SqliteRepository(tmp_path / "r15-body-only.db")
+    _setup(repo)
+    ts = "100.000001"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    t3 = "2026-12-01T03:00:00.000000Z"
+    lr = "150.000001"
+    obs1 = _msg(
+        "C09J9G50PSQ",
+        ts,
+        "A",
+        thread_ts=ts,
+        reply_count=1,
+        latest_reply=lr,
+        reply_users=["U1"],
+    )
+    obs_b = _msg("C09J9G50PSQ", ts, "B")
+    sha = obs1.content_sha256
+    repo.ingest_observation(
+        obs1,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    # Rival so a later body-only restamp of A salts and re-exports.
+    repo.ingest_observation(
+        obs_b,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at=t2,
+        hlc="2-0-dev1",
+    )
+    obs_body = _msg("C09J9G50PSQ", ts, "A", thread_ts=ts)
+    assert obs_body.content_sha256 == sha
+    repo.ingest_observation(
+        obs_body,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s3",
+        seen_at=t3,
+        hlc="3-0-dev1",
+    )
+    tip = json.loads(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT payload_json FROM change_log
+            WHERE entity='message_version' AND entity_key=? AND device_id='dev1'
+            ORDER BY seq DESC LIMIT 1
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha}",),
+        ).fetchone()["payload_json"]
+    )
+    assert tip.get("reply_count") == 1
+    assert tip.get("latest_reply") == lr
+    assert tip.get("reply_observed_at") == ""
+    # Peer apply must not mint a fresh observation at the body-only capture time.
+    peer = SqliteRepository(tmp_path / "r15-body-only-peer.db")
+    _setup(peer)
+    apply_change_row(
+        peer,
+        {
+            "device_id": "dev1",
+            "entity": "message_version",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha}",
+            "op": "upsert",
+            "hlc": "3-0-dev1",
+            "payload": tip,
+        },
+        record_outbox=False,
+    )
+    rows = peer._conn.execute(  # noqa: SLF001
+        """
+        SELECT observed_at FROM thread_observations
+        WHERE channel_id=? AND thread_ts=?
+          AND source NOT LIKE 'derived.%'
+        """,
+        ("C09J9G50PSQ", ts),
+    ).fetchall()
+    assert rows == []
+    peer.close()
+    repo.close()
+
+
+def test_copilot_r15_coverage_uses_reply_observed_at(
+    tmp_path: Path,
+) -> None:
+    """Fast-path coverage must check reply_observed_at, not selection wm (R15 #5)."""
+    from slack_cache_mcp.sync.apply import _needs_dated_thread_observation
+
+    repo = SqliteRepository(tmp_path / "r15-coverage.db")
+    _setup(repo)
+    ts = "100.000001"
+    t_sel = "2026-12-01T01:00:00.000000Z"
+    t_obs = "2026-12-01T03:00:00.000000Z"
+    lr = "150.000001"
+    # Local only covers the selection watermark, not the later observation time.
+    repo._upsert_thread_reply_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=ts,
+        seen_at=t_sel,
+        reply_count=1,
+        latest_reply=lr,
+        reply_users=None,
+        source="idb.leveldb.historical",
+        hlc="1-0-dev1",
+    )
+    payload = {
+        "channel_id": "C09J9G50PSQ",
+        "ts": ts,
+        "thread_ts": ts,
+        "reply_count": 1,
+        "latest_reply": lr,
+        "source": "idb.leveldb.historical",
+        "last_seen": t_sel,
+        "reply_observed_at": t_obs,
+    }
+    assert _needs_dated_thread_observation(repo, payload) is True
+    assert (
+        _needs_dated_thread_observation(
+            repo,
+            {**payload, "selection_watermark_only": True},
+        )
+        is False
+    )
+    # Extend the run so reply_observed_at is covered (bypass lag guards).
+    repo._conn.execute(  # noqa: SLF001
+        """
+        UPDATE thread_observations
+        SET last_seen=?
+        WHERE channel_id=? AND thread_ts=? AND source=?
+        """,
+        (t_obs, "C09J9G50PSQ", ts, "idb.leveldb.historical"),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    assert _needs_dated_thread_observation(repo, payload) is False
+    repo.close()
