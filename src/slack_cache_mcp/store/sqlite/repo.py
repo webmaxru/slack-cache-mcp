@@ -5153,7 +5153,11 @@ class SqliteRepository:
         ).fetchall()
         for sib in siblings:
             sha = str(sib["content_sha256"])
-            live_ls = str(sib["last_seen"] or "")
+            # Prefer live sighting watermark over MV.last_seen which may still
+            # hold a historical harvest maximum (R11 #2).
+            live_ls = self.live_selection_last_seen(channel_id, ts, sha) or str(
+                sib["last_seen"] or ""
+            )
             if not live_ls:
                 continue
             entity_key = f"{channel_id}|{ts}|{sha}"
@@ -5196,6 +5200,9 @@ class SqliteRepository:
                 wm_source = str(sight["source"])
             else:
                 wm_source = str(tip_payload.get("source") or "redux.messages")
+            # Do not export a corrective that is still purely historical.
+            if "historical" in wm_source:
+                continue
             try:
                 raw = _json.loads(sib["raw_json"] or "{}")
             except (TypeError, _json.JSONDecodeError):
@@ -5262,10 +5269,13 @@ class SqliteRepository:
             raise TypeError("change_log payload must sanitize to a dict")
         # Identity excludes volatile watermarks / __meta__ / source flips (issue #25 P1-2).
         sha = _payload_sha256(clean)
-        # A→B→A reply-meta returns: salt the first time a prior identity comes
-        # back after an intervening fact. Replays of an already-completed return
-        # (common on IDB historical re-harvest) must not mint new salted rows.
-        if entity == "message_version":
+        # A→B→A returns: salt the first time a prior identity comes back after an
+        # intervening fact. Replays of an already-completed return (common on
+        # IDB historical re-harvest) must not mint new salted rows.
+        # Directory entities (user/channel/workspace) need the same ABA salt —
+        # their hashes also ignore last_seen, so is_deleted false→true→false
+        # would otherwise INSERT OR IGNORE as a duplicate (R11 #1).
+        if entity in ("message_version", "user", "channel", "workspace"):
             # Newest-first: idle same-identity cycles need only the tip row;
             # load full history only when a transition may need salting (R5).
             latest_row = self._conn.execute(
@@ -5292,7 +5302,10 @@ class SqliteRepository:
                     )
 
                 latest_id = _row_id(latest_row)
-                if latest_id == clean_id:
+                if latest_id == clean_id and entity != "message_version":
+                    # Directory idle restamp (same identity at tip): drop.
+                    return False
+                if latest_id == clean_id and entity == "message_version":
                     # Selection-only advance: salt when this re-sighting is
                     # selection-relevant for peers (R5/R6), including when the
                     # local winner is already this version (R6 #2). Historical
@@ -5356,7 +5369,14 @@ class SqliteRepository:
                                     last_seen=(
                                         this_ls
                                         if str(vr["content_sha256"]) == this_sha
-                                        else str(vr["last_seen"] or "")
+                                        else (
+                                            self.live_selection_last_seen(
+                                                channel_id,
+                                                ts,
+                                                str(vr["content_sha256"]),
+                                            )
+                                            or str(vr["last_seen"] or "")
+                                        )
                                     ),
                                     text=str(vr["text"] or ""),
                                     search_text=str(vr["search_text"] or ""),
@@ -5433,10 +5453,12 @@ class SqliteRepository:
                     # Historical replays invent fresh harvest stamps — suppress
                     # already-returned transitions by source identity, not by
                     # harvest-time last_seen (issue #25 Copilot R5).
+                    # Directory ABA only needs the first return salted; further
+                    # restamps would churn on advancing last_seen (R11 #1).
                     src = str(clean.get("source") or "")
                     is_historical = "historical" in src
                     if already_returned:
-                        if is_historical:
+                        if entity != "message_version" or is_historical:
                             return False
                         incoming_ls = str(clean.get("last_seen") or "")
                         max_prior = (
@@ -6948,6 +6970,36 @@ class SqliteRepository:
         if commit:
             self._conn.commit()
 
+    def live_selection_last_seen(
+        self, channel_id: str, ts: str, content_sha256: str
+    ) -> str | None:
+        """Trustworthy selection watermark: max non-historical sighting last_seen.
+
+        Historical harvest stamps must not dominate choose_current / corrective
+        export when a live sighting exists (R11 #2). Falls back to any sighting
+        only when no live provenance is present.
+        """
+        live = self._conn.execute(
+            """
+            SELECT MAX(last_seen) AS ls FROM message_sightings
+            WHERE channel_id=? AND ts=? AND content_sha256=?
+              AND source NOT LIKE '%historical%'
+            """,
+            (channel_id, ts, content_sha256),
+        ).fetchone()
+        if live is not None and live["ls"]:
+            return str(live["ls"])
+        any_s = self._conn.execute(
+            """
+            SELECT MAX(last_seen) AS ls FROM message_sightings
+            WHERE channel_id=? AND ts=? AND content_sha256=?
+            """,
+            (channel_id, ts, content_sha256),
+        ).fetchone()
+        if any_s is not None and any_s["ls"]:
+            return str(any_s["ls"])
+        return None
+
     def reconcile_version_times_from_sightings(
         self,
         *,
@@ -6957,24 +7009,75 @@ class SqliteRepository:
         commit: bool = True,
     ) -> None:
         """After a version arrives, pull bounds from any earlier sighting rows."""
-        row = self._conn.execute(
+        first_row = self._conn.execute(
             """
-            SELECT MIN(first_seen) AS first_seen, MAX(last_seen) AS last_seen
+            SELECT MIN(first_seen) AS first_seen
             FROM message_sightings
             WHERE channel_id=? AND ts=? AND content_sha256=?
             """,
             (channel_id, ts, content_sha256),
         ).fetchone()
-        if row is None or not row["last_seen"]:
+        # Prefer live last_seen so historical harvests cannot inflate selection.
+        live_only = self._conn.execute(
+            """
+            SELECT MAX(last_seen) AS ls FROM message_sightings
+            WHERE channel_id=? AND ts=? AND content_sha256=?
+              AND source NOT LIKE '%historical%'
+            """,
+            (channel_id, ts, content_sha256),
+        ).fetchone()
+        live_ls = str(live_only["ls"]) if live_only is not None and live_only["ls"] else ""
+        last_seen = live_ls or self.live_selection_last_seen(
+            channel_id, ts, content_sha256
+        )
+        if not last_seen:
             return
+        first_seen = str(
+            (first_row["first_seen"] if first_row else None) or last_seen
+        )
         self.merge_version_sighting_times(
             channel_id=channel_id,
             ts=ts,
             content_sha256=content_sha256,
-            first_seen=str(row["first_seen"] or row["last_seen"]),
-            last_seen=str(row["last_seen"]),
-            commit=commit,
+            first_seen=first_seen,
+            last_seen=last_seen,
+            commit=False,
         )
+        # Clamp only when MV.last_seen is exactly a historical harvest stamp
+        # above the live watermark — never undo a live peer/payload advance
+        # that has no matching historical sighting (R11 #2).
+        if live_ls:
+            hist_max_row = self._conn.execute(
+                """
+                SELECT MAX(last_seen) AS ls FROM message_sightings
+                WHERE channel_id=? AND ts=? AND content_sha256=?
+                  AND source LIKE '%historical%'
+                """,
+                (channel_id, ts, content_sha256),
+            ).fetchone()
+            hist_max = (
+                str(hist_max_row["ls"])
+                if hist_max_row is not None and hist_max_row["ls"]
+                else ""
+            )
+            mv_row = self._conn.execute(
+                """
+                SELECT last_seen FROM message_versions
+                WHERE channel_id=? AND ts=? AND content_sha256=?
+                """,
+                (channel_id, ts, content_sha256),
+            ).fetchone()
+            mv_ls = str(mv_row["last_seen"] or "") if mv_row is not None else ""
+            if hist_max and mv_ls == hist_max and mv_ls > live_ls:
+                self._conn.execute(
+                    """
+                    UPDATE message_versions SET last_seen=?
+                    WHERE channel_id=? AND ts=? AND content_sha256=?
+                    """,
+                    (live_ls, channel_id, ts, content_sha256),
+                )
+        if commit:
+            self._conn.commit()
 
     def max_sighting_last_seen(
         self, channel_id: str, ts: str, *, content_sha256: str | None = None
@@ -7526,6 +7629,8 @@ class SqliteRepository:
         # Keep write-path stamps in the padded ISO family so sync/legacy payloads
         # cannot reintroduce bare ``…:SSZ`` after the one-shot normalize migration.
         seen_at = _pad_bare_iso_z(seen_at)
+        # Historical harvest stamps must not inflate selection last_seen (R11 #2).
+        hist_obs = "historical" in str(obs.source or "")
         # Ensure the snapshot row exists before any sighting references it (P2-4).
         if write_sighting and snapshot_id:
             self._ensure_snapshot_for_sighting(snapshot_id, device_id)
@@ -7620,7 +7725,10 @@ class SqliteRepository:
                       reply_count=CASE WHEN ? THEN ? ELSE reply_count END,
                       latest_reply=CASE WHEN ? THEN ? ELSE latest_reply END,
                       first_seen=MIN(first_seen, ?),
-                      last_seen=MAX(last_seen, ?)
+                      last_seen=CASE
+                        WHEN ? THEN last_seen
+                        ELSE MAX(last_seen, ?)
+                      END
                     WHERE channel_id=? AND ts=? AND content_sha256=?
                     """,
                     (
@@ -7640,6 +7748,7 @@ class SqliteRepository:
                         1 if apply_reply_pair else 0,
                         version_latest_reply,
                         seen_at,
+                        1 if hist_obs else 0,
                         seen_at,
                         obs.channel_id,
                         obs.ts,
@@ -7683,7 +7792,10 @@ class SqliteRepository:
                 self._conn.execute(
                     """
                     UPDATE message_versions SET
-                      last_seen=MAX(last_seen, ?),
+                      last_seen=CASE
+                        WHEN ? THEN last_seen
+                        ELSE MAX(last_seen, ?)
+                      END,
                       first_seen=MIN(first_seen, ?),
                       source_rank=MAX(source_rank, ?),
                       is_partial=MIN(is_partial, ?),
@@ -7693,6 +7805,7 @@ class SqliteRepository:
                     WHERE channel_id=? AND ts=? AND content_sha256=?
                     """,
                     (
+                        1 if hist_obs else 0,
                         seen_at,
                         seen_at,
                         obs.source_rank,
@@ -7727,7 +7840,10 @@ class SqliteRepository:
                       reply_count, latest_reply, first_seen, last_seen, ingested_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(channel_id, ts, content_sha256) DO UPDATE SET
-                      last_seen=MAX(message_versions.last_seen, excluded.last_seen),
+                      last_seen=CASE
+                        WHEN ? THEN message_versions.last_seen
+                        ELSE MAX(message_versions.last_seen, excluded.last_seen)
+                      END,
                       source_rank=MAX(message_versions.source_rank, excluded.source_rank),
                       is_partial=MIN(message_versions.is_partial, excluded.is_partial),
                       is_deletion=MAX(message_versions.is_deletion, excluded.is_deletion),
@@ -7765,6 +7881,7 @@ class SqliteRepository:
                         seen_at,
                         seen_at,
                         write_time,
+                        1 if hist_obs else 0,
                         1 if apply_reply_pair else 0,
                         1 if apply_reply_pair else 0,
                     ),
@@ -7773,7 +7890,10 @@ class SqliteRepository:
             self._conn.execute(
                 """
                 UPDATE message_versions SET
-                  last_seen=MAX(last_seen, ?),
+                  last_seen=CASE
+                    WHEN ? THEN last_seen
+                    ELSE MAX(last_seen, ?)
+                  END,
                   source_rank=MAX(source_rank, ?),
                   is_partial=MIN(is_partial, ?),
                   is_deletion=MAX(is_deletion, ?),
@@ -7782,6 +7902,7 @@ class SqliteRepository:
                 WHERE channel_id=? AND ts=? AND content_sha256=?
                 """,
                 (
+                    1 if hist_obs else 0,
                     seen_at,
                     obs.source_rank,
                     1 if obs.is_partial else 0,
@@ -8001,10 +8122,19 @@ class SqliteRepository:
                 payload=version_payload,
                 commit=False,
             )
-            # Solo last_seen advances stay unsalted (R8); when a rival version
-            # first appears, export siblings whose live watermark exceeds the
-            # last exported tip so peers converge on the same selection (R9).
-            if inserted_new:
+            # Solo last_seen advances stay unsalted (R8). Whenever rivals exist
+            # — new insert, completeness/rank upgrade, or peer arrival via
+            # apply — export siblings whose live watermark exceeds the tip
+            # (R9 insert; R11 #3 widen beyond inserted_new).
+            rival = self._conn.execute(
+                """
+                SELECT 1 FROM message_versions
+                WHERE channel_id=? AND ts=? AND content_sha256!=?
+                LIMIT 1
+                """,
+                (obs.channel_id, obs.ts, target_sha),
+            ).fetchone()
+            if rival is not None:
                 self._export_corrective_selection_watermarks(
                     channel_id=obs.channel_id,
                     ts=obs.ts,
@@ -8106,7 +8236,14 @@ class SqliteRepository:
                 is_partial=bool(r["is_partial"]),
                 is_deletion=bool(r["is_deletion"]),
                 source_rank=r["source_rank"],
-                last_seen=r["last_seen"],
+                last_seen=(
+                    self.live_selection_last_seen(
+                        str(r["channel_id"]),
+                        str(r["ts"]),
+                        str(r["content_sha256"]),
+                    )
+                    or str(r["last_seen"] or "")
+                ),
                 text=r["text"],
                 search_text=r["search_text"],
                 user_id=r["user_id"],

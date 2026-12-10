@@ -552,6 +552,39 @@ def _apply_message_version(
         content_sha256=target_sha,
         commit=False,
     )
+    # Peer rival arrival must re-export local sibling watermarks that were
+    # suppressed while solo (R11 #3). write_change_log=False skipped ingest's
+    # corrective path; emit under each local device that already owns a tip.
+    rival = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT 1 FROM message_versions
+        WHERE channel_id=? AND ts=? AND content_sha256!=?
+        LIMIT 1
+        """,
+        (obs.channel_id, obs.ts, target_sha),
+    ).fetchone()
+    if rival is not None:
+        local_devices = repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT DISTINCT device_id FROM change_log
+            WHERE entity='message_version'
+              AND entity_key LIKE ?
+              AND device_id != ?
+            """,
+            (f"{obs.channel_id}|{obs.ts}|%", device_id),
+        ).fetchall()
+        for row in local_devices:
+            local_id = str(row["device_id"] or "")
+            if not local_id:
+                continue
+            repo._export_corrective_selection_watermarks(  # noqa: SLF001
+                channel_id=obs.channel_id,
+                ts=obs.ts,
+                exclude_sha=target_sha,
+                device_id=local_id,
+                hlc=hlc,
+                workspace_key=obs.workspace_key,
+            )
     # Never stamp thread observations from a prior sighting time: content hash
     # excludes reply_count, so a matching sighting may belong to a different
     # count observation. Dated counts require first_seen/last_seen on the

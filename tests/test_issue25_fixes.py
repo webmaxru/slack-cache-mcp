@@ -3358,7 +3358,8 @@ def test_copilot_r10_corrective_skips_historical_harvest_watermark(
         """,
         ("C09J9G50PSQ", ts, sha_a),
     ).fetchone()["last_seen"]
-    assert mv_ls == t_hist
+    # Historical harvest must not inflate the selection watermark (R11 #2).
+    assert mv_ls == t1
     tip_before = json.loads(
         repo._conn.execute(  # noqa: SLF001
             """
@@ -3390,5 +3391,226 @@ def test_copilot_r10_corrective_skips_historical_harvest_watermark(
     )
     # Must not promote fabricated historical harvest time as a live watermark.
     assert tip_after["last_seen"] == t1
+    assert "historical" not in tip_after["source"]
+    repo.close()
+
+
+def test_copilot_r11_directory_aba_salts_is_deleted_return(
+    tmp_path: Path,
+) -> None:
+    """User is_deleted false→true→false must salt the returning false tip."""
+    repo = SqliteRepository(tmp_path / "r11-dir-aba.db")
+    _setup(repo)
+    key = "U_SPARSE"
+    alive = {
+        "user_id": key,
+        "name": "sparse",
+        "is_deleted": False,
+        "last_seen": "2026-12-01T01:00:00.000000Z",
+    }
+    deleted = {
+        **alive,
+        "is_deleted": True,
+        "last_seen": "2026-12-01T02:00:00.000000Z",
+    }
+    revived = {
+        **alive,
+        "is_deleted": False,
+        "last_seen": "2026-12-01T03:00:00.000000Z",
+    }
+    assert repo.append_entity_change(
+        hlc="1-0-dev1",
+        device_id="dev1",
+        entity="user",
+        entity_key=key,
+        payload=alive,
+    )
+    assert repo.append_entity_change(
+        hlc="2-0-dev1",
+        device_id="dev1",
+        entity="user",
+        entity_key=key,
+        payload=deleted,
+    )
+    assert repo.append_entity_change(
+        hlc="3-0-dev1",
+        device_id="dev1",
+        entity="user",
+        entity_key=key,
+        payload=revived,
+    )
+    rows = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT payload_sha256 FROM change_log
+        WHERE entity='user' AND entity_key=? ORDER BY seq
+        """,
+        (key,),
+    ).fetchall()
+    assert len(rows) == 3
+    assert rows[0]["payload_sha256"] != rows[2]["payload_sha256"]
+    # Idle restamp of the revived identity must not churn.
+    assert (
+        repo.append_entity_change(
+            hlc="4-0-dev1",
+            device_id="dev1",
+            entity="user",
+            entity_key=key,
+            payload={**revived, "last_seen": "2026-12-01T04:00:00.000000Z"},
+        )
+        is False
+    )
+    assert (
+        repo._conn.execute(  # noqa: SLF001
+            "SELECT COUNT(*) AS c FROM change_log WHERE entity='user' AND entity_key=?",
+            (key,),
+        ).fetchone()["c"]
+        == 3
+    )
+    repo.close()
+
+
+def test_copilot_r11_live_selection_watermark_ignores_historical(
+    tmp_path: Path,
+) -> None:
+    """Projection must prefer live last_seen over a historical harvest max."""
+    repo = SqliteRepository(tmp_path / "r11-live-wm.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    t_hist = "2026-12-08T16:28:46.000001Z"
+    obs_a = _msg("C09J9G50PSQ", ts, "A", source="redux.messages")
+    obs_a_hist = _msg(
+        "C09J9G50PSQ", ts, "A", source="idb.leveldb.historical"
+    )
+    obs_b = _msg("C09J9G50PSQ", ts, "B", source="redux.messages")
+    sha_a = obs_a.content_sha256
+    sha_b = obs_b.content_sha256
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    repo.ingest_observation(
+        obs_b,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at=t2,
+        hlc="2-0-dev1",
+    )
+    # Historical restamp of A must not flip local winner back to A.
+    repo.ingest_observation(
+        obs_a_hist,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1h",
+        seen_at=t_hist,
+        hlc="3-0-dev1",
+    )
+    assert repo.live_selection_last_seen("C09J9G50PSQ", ts, sha_a) == t1
+    cur = repo._conn.execute(  # noqa: SLF001
+        "SELECT current_sha256 FROM messages WHERE channel_id=? AND ts=?",
+        ("C09J9G50PSQ", ts),
+    ).fetchone()
+    assert cur["current_sha256"] == sha_b
+    mv_a = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT last_seen FROM message_versions
+        WHERE channel_id=? AND ts=? AND content_sha256=?
+        """,
+        ("C09J9G50PSQ", ts, sha_a),
+    ).fetchone()["last_seen"]
+    assert mv_a == t1
+    repo.close()
+
+
+def test_copilot_r11_peer_rival_triggers_local_corrective(
+    tmp_path: Path,
+) -> None:
+    """Peer B arrival must export suppressed local A@t3 watermark (R11 #3)."""
+    import json
+
+    repo = SqliteRepository(tmp_path / "r11-peer-corr.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    t3 = "2026-12-01T03:00:00.000000Z"
+    obs_a = _msg("C09J9G50PSQ", ts, "A")
+    obs_b = _msg("C09J9G50PSQ", ts, "B")
+    sha_a = obs_a.content_sha256
+    sha_b = obs_b.content_sha256
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    # Solo restamp advances live sighting but stays unsalted in outbox.
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1b",
+        seen_at=t3,
+        hlc="2-0-dev1",
+    )
+    tip_solo = json.loads(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT payload_json FROM change_log
+            WHERE entity='message_version' AND entity_key=? AND device_id='dev1'
+            ORDER BY seq DESC LIMIT 1
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha_a}",),
+        ).fetchone()["payload_json"]
+    )
+    assert tip_solo["last_seen"] == t1
+    raw_b = dict(obs_b.raw)
+    applied, _ = apply_change_row(
+        repo,
+        {
+            "device_id": "peer1",
+            "entity": "message_version",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha_b}",
+            "op": "upsert",
+            "hlc": "3-0-peer1",
+            "payload": {
+                "channel_id": "C09J9G50PSQ",
+                "ts": ts,
+                "workspace_key": "T09J9G50P00",
+                "content_sha256": sha_b,
+                "text": "B",
+                "search_text": "B",
+                "raw": raw_b,
+                "source": "redux.messages",
+                "source_rank": 80,
+                "is_partial": False,
+                "is_deletion": False,
+                "user_id": "U1",
+                "first_seen": t2,
+                "last_seen": t2,
+            },
+        },
+        record_outbox=True,
+    )
+    assert applied is True
+    tip_after = json.loads(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT payload_json FROM change_log
+            WHERE entity='message_version' AND entity_key=? AND device_id='dev1'
+            ORDER BY seq DESC LIMIT 1
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha_a}",),
+        ).fetchone()["payload_json"]
+    )
+    assert tip_after["last_seen"] == t3
     assert "historical" not in tip_after["source"]
     repo.close()
