@@ -266,6 +266,7 @@ def test_p1_1_lag_rows_deleted_by_migration(tmp_path: Path) -> None:
 
 
 def test_p1_2_idle_reingest_no_change_log_churn(tmp_path: Path) -> None:
+    """Same content+seen_at must not churn; advancing live last_seen salts once (R7 #2)."""
     repo = SqliteRepository(tmp_path / "churn.db")
     _setup(repo)
     obs = _msg("C09J9G50PSQ", "1794928809.000001", "hello")
@@ -278,18 +279,29 @@ def test_p1_2_idle_reingest_no_change_log_churn(tmp_path: Path) -> None:
         hlc="1000-0-dev1",
     )
     before = repo.change_log_count()
-    # Second cycle: same content, new snapshot / seen_at / state hash.
+    # Same stamp again: identity-stable, no outbox growth.
     repo.begin_snapshot("snap2", "src1", "test")
     repo.ingest_observation(
         obs,
         device_id="dev1",
         snapshot_id="snap2",
         state_sha256="state-b",
+        seen_at="2026-12-07T17:15:15Z",
+        hlc="1500-0-dev1",
+    )
+    assert repo.change_log_count() == before
+    # Advancing live last_seen with no local rival still syncs for peers (R7 #2).
+    repo.begin_snapshot("snap3", "src1", "test")
+    repo.ingest_observation(
+        obs,
+        device_id="dev1",
+        snapshot_id="snap3",
+        state_sha256="state-c",
         seen_at="2026-12-08T21:00:00Z",
         hlc="2000-0-dev1",
     )
     after = repo.change_log_count()
-    assert after == before
+    assert after == before + 1
     repo.close()
 
 
@@ -2372,17 +2384,16 @@ def test_copilot_r6_historical_aba_observations_stay_distinct(tmp_path: Path) ->
 
 
 def test_copilot_r6_selection_salt_when_already_current(tmp_path: Path) -> None:
-    """Live selection-relevant last_seen advance must salt even if already current."""
+    """Solo live last_seen advance salts for peers; historical restamp does not."""
+    import json
+
     repo = SqliteRepository(tmp_path / "sel-current.db")
     _setup(repo)
     ts = "1795443569.208079"
     early = "2026-12-01T01:00:00.000000Z"
-    mid = "2026-12-01T02:00:00.000000Z"
     late = "2026-12-01T03:00:00.000000Z"
     obs_a = _msg("C09J9G50PSQ", ts, "A")
-    obs_b = _msg("C09J9G50PSQ", ts, "B")
     sha_a = obs_a.content_sha256
-    sha_b = obs_b.content_sha256
     repo.ingest_observation(
         obs_a,
         device_id="dev1",
@@ -2391,37 +2402,6 @@ def test_copilot_r6_selection_salt_when_already_current(tmp_path: Path) -> None:
         seen_at=early,
         hlc="1-0-dev1",
     )
-    repo.ingest_observation(
-        obs_b,
-        device_id="dev1",
-        snapshot_id="snap1",
-        state_sha256="s2",
-        seen_at=mid,
-        hlc="2-0-dev1",
-    )
-    # Re-emit B tip with a newer last_seen (already current, selection-relevant).
-    tip_b = repo._conn.execute(  # noqa: SLF001
-        """
-        SELECT payload_json FROM change_log
-        WHERE entity='message_version' AND entity_key=?
-        ORDER BY seq DESC LIMIT 1
-        """,
-        (f"C09J9G50PSQ|{ts}|{sha_b}",),
-    ).fetchone()
-    import json
-
-    payload_b = json.loads(tip_b["payload_json"])
-    payload_b["last_seen"] = late
-    payload_b["source"] = "redux.messages"
-    assert repo.append_entity_change(
-        hlc="3-0-dev1",
-        device_id="dev1",
-        entity="message_version",
-        entity_key=f"C09J9G50PSQ|{ts}|{sha_b}",
-        payload=payload_b,
-        commit=True,
-    )
-    # Historical restamp of A tip must not grow the outbox (R6 #8).
     tip_a = repo._conn.execute(  # noqa: SLF001
         """
         SELECT payload_json FROM change_log
@@ -2430,16 +2410,29 @@ def test_copilot_r6_selection_salt_when_already_current(tmp_path: Path) -> None:
         """,
         (f"C09J9G50PSQ|{ts}|{sha_a}",),
     ).fetchone()
-    payload_a = json.loads(tip_a["payload_json"])
-    payload_a["last_seen"] = "2026-12-08T16:28:46.000001Z"
-    payload_a["source"] = "idb.leveldb.historical"
+    payload_live = json.loads(tip_a["payload_json"])
+    payload_live["last_seen"] = late
+    payload_live["source"] = "redux.messages"
+    # No local competitor: still emit so peers can converge (R7 #2).
+    assert repo.append_entity_change(
+        hlc="2-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=f"C09J9G50PSQ|{ts}|{sha_a}",
+        payload=payload_live,
+        commit=True,
+    )
+    # Historical restamp must not grow the outbox (R6 #8).
+    payload_hist = json.loads(tip_a["payload_json"])
+    payload_hist["last_seen"] = "2026-12-08T16:28:46.000001Z"
+    payload_hist["source"] = "idb.leveldb.historical"
     assert (
         repo.append_entity_change(
-            hlc="4-0-dev1",
+            hlc="3-0-dev1",
             device_id="dev1",
             entity="message_version",
             entity_key=f"C09J9G50PSQ|{ts}|{sha_a}",
-            payload=payload_a,
+            payload=payload_hist,
             commit=True,
         )
         is False
@@ -2448,7 +2441,7 @@ def test_copilot_r6_selection_salt_when_already_current(tmp_path: Path) -> None:
 
 
 def test_copilot_r6_reresolve_preserves_provisional_tip(tmp_path: Path) -> None:
-    """Undated peer tip must survive normal reresolve when no obs/captured tip."""
+    """Undated peer tip must survive normal reresolve; keep max vs older dated tip."""
     repo = SqliteRepository(tmp_path / "prov-tip.db")
     _setup(repo)
     tts = "100.000001"
@@ -2457,7 +2450,18 @@ def test_copilot_r6_reresolve_preserves_provisional_tip(tmp_path: Path) -> None:
         INSERT INTO threads(
           channel_id, thread_ts, reply_count_reported, replies_captured,
           last_reply_ts, updated_hlc, coverage_state
-        ) VALUES (?, ?, 2, 0, '200.000001', '1-0-dev1', 'partial')
+        ) VALUES (?, ?, 2, 0, '300.000001', '1-0-dev1', 'partial')
+        """,
+        ("C09J9G50PSQ", tts),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO thread_observations(
+          channel_id, thread_ts, reply_count, latest_reply, reply_users_json,
+          observed_at, source, first_seen, last_seen, sightings
+        ) VALUES (?, ?, 1, '200.000001', NULL, '2026-12-01T00:00:00.000000Z',
+                  'redux.messages', '2026-12-01T00:00:00.000000Z',
+                  '2026-12-01T00:00:00.000000Z', 1)
         """,
         ("C09J9G50PSQ", tts),
     )
@@ -2467,7 +2471,7 @@ def test_copilot_r6_reresolve_preserves_provisional_tip(tmp_path: Path) -> None:
         "SELECT last_reply_ts FROM threads WHERE channel_id=? AND thread_ts=?",
         ("C09J9G50PSQ", tts),
     ).fetchone()["last_reply_ts"]
-    assert tip == "200.000001"
+    assert tip == "300.000001"
     repo.close()
 
 
@@ -2742,4 +2746,141 @@ def test_copilot_r6_fast_path_checks_subscribed(tmp_path: Path) -> None:
     )
     repo._conn.commit()  # noqa: SLF001
     assert _local_version_matches(repo, payload) is True
+    repo.close()
+
+
+def test_copilot_r7_idle_edit_winner_does_not_resalt(tmp_path: Path) -> None:
+    """When a version already wins without new last_seen, do not salt (R7 #7)."""
+    import json
+
+    repo = SqliteRepository(tmp_path / "idle-edit.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    early = "2026-12-01T01:00:00.000000Z"
+    mid = "2026-12-01T02:00:00.000000Z"
+    late = "2026-12-01T03:00:00.000000Z"
+    obs_a = _msg("C09J9G50PSQ", ts, "A")
+    obs_b = _msg("C09J9G50PSQ", ts, "B")
+    sha_b = obs_b.content_sha256
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=early,
+        hlc="1-0-dev1",
+    )
+    repo.ingest_observation(
+        obs_b,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at=mid,
+        hlc="2-0-dev1",
+    )
+    tip_b = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT payload_json FROM change_log
+        WHERE entity='message_version' AND entity_key=?
+        ORDER BY seq DESC LIMIT 1
+        """,
+        (f"C09J9G50PSQ|{ts}|{sha_b}",),
+    ).fetchone()
+    payload_b = json.loads(tip_b["payload_json"])
+    payload_b["last_seen"] = late
+    payload_b["source"] = "redux.messages"
+    # B already wins via mid last_seen — idle capture must not salt.
+    assert (
+        repo.append_entity_change(
+            hlc="3-0-dev1",
+            device_id="dev1",
+            entity="message_version",
+            entity_key=f"C09J9G50PSQ|{ts}|{sha_b}",
+            payload=payload_b,
+            commit=True,
+        )
+        is False
+    )
+    repo.close()
+
+
+def test_copilot_r7_historical_undercount_not_skipped_when_complete(
+    tmp_path: Path,
+) -> None:
+    """Historical (2,150) must not be rejected just because coverage is complete."""
+    repo = SqliteRepository(tmp_path / "hist-under.db")
+    _setup(repo)
+    tts = "100.000001"
+    tip = "150.000001"
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO threads(
+          channel_id, thread_ts, reply_count_reported, replies_captured,
+          last_reply_ts, updated_hlc, coverage_state
+        ) VALUES (?, ?, 2, 2, '200.000001', '1-0-dev1', 'complete')
+        """,
+        ("C09J9G50PSQ", tts),
+    )
+    for rts in ("150.000001", "200.000001"):
+        repo._conn.execute(  # noqa: SLF001
+            """
+            INSERT INTO messages(
+              channel_id, ts, ts_num, workspace_key, user_id, bot_id, username,
+              thread_ts, is_reply, subtype, text, search_text, current_sha256,
+              version_count, edited_ts, deleted_state, reply_count, latest_reply,
+              reply_users_json, has_files, has_links, content_kind, file_ids_json,
+              is_edit_artifact, first_seen, last_seen, ingested_at
+            ) VALUES (
+              'C09J9G50PSQ', ?, ?, 'T09J9G50P00', 'U1', NULL, NULL, ?, 1, NULL,
+              'r', 'r', 'sha', 1, NULL, 'none', NULL, NULL, NULL, 0, 0, NULL, NULL,
+              0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+            )
+            """,
+            (rts, float(rts), tts),
+        )
+    repo._conn.commit()  # noqa: SLF001
+    assert (
+        repo._should_skip_raw_reply_observation(  # noqa: SLF001
+            channel_id="C09J9G50PSQ",
+            thread_ts=tts,
+            reply_count=2,
+            latest_reply=tip,
+            source="idb.leveldb.historical",
+        )
+        is False
+    )
+    repo.close()
+
+
+def test_copilot_r7_pad_seen_in_dated_obs_coverage(tmp_path: Path) -> None:
+    """Bare peer seen_at must match padded observation bounds for fast path."""
+    from slack_cache_mcp.sync.apply import _needs_dated_thread_observation
+
+    repo = SqliteRepository(tmp_path / "pad-seen.db")
+    _setup(repo)
+    tts = "1795443569.208079"
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", tts, "root", reply_count=1, latest_reply="100.0"),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-12-01T00:00:00.000000Z",
+        hlc="1-0-dev1",
+    )
+    # Bare Z must not report missing coverage against padded first/last_seen.
+    assert (
+        _needs_dated_thread_observation(
+            repo,
+            {
+                "channel_id": "C09J9G50PSQ",
+                "ts": tts,
+                "thread_ts": tts,
+                "reply_count": 1,
+                "latest_reply": "100.0",
+                "source": "redux.messages",
+                "last_seen": "2026-12-01T00:00:00Z",
+            },
+        )
+        is False
+    )
     repo.close()

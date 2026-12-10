@@ -1906,6 +1906,8 @@ class SqliteRepository:
                 """
             )
         # Walk local message_version change_log in seq order; keep MIN wall time.
+        # Iterate the cursor (no fetchall) so large outboxes do not load every
+        # payload into memory at once (issue #25 Copilot R7).
         earliest: dict[tuple[str, str], str] = {}
         version_earliest: dict[tuple[str, str, str], str] = {}
         # Positive local-capture filter: devices with real Slack profile kinds.
@@ -1922,7 +1924,7 @@ class SqliteRepository:
               )
             ORDER BY cl.seq ASC
             """
-        ).fetchall()
+        )
         for r in rows:
             iso = _hlc_wall_to_iso(str(r["hlc"] or ""))
             if iso is None:
@@ -5182,6 +5184,9 @@ class SqliteRepository:
                     )
                     incoming_ls = str(clean.get("last_seen") or "")
                     if channel_id and ts and this_sha and incoming_ls:
+                        if is_historical:
+                            # Idle historical restamp — do not grow outbox.
+                            return False
                         other = self._conn.execute(
                             """
                             SELECT 1 FROM message_versions
@@ -5190,10 +5195,27 @@ class SqliteRepository:
                             """,
                             (channel_id, ts, this_sha),
                         ).fetchone()
-                        if other is not None:
-                            if is_historical:
-                                # Idle historical restamp — do not grow outbox.
+                        # No local competitor: still sync an *advanced* last_seen
+                        # so a peer that knows a tied rival can converge (R7 #2).
+                        # Same stamp must not mint a salted duplicate of the tip.
+                        if other is None:
+                            try:
+                                tip_payload = json.loads(
+                                    latest_row["payload_json"] or "{}"
+                                )
+                            except (TypeError, json.JSONDecodeError):
+                                tip_payload = {}
+                            tip_ls = (
+                                str(tip_payload.get("last_seen") or "")
+                                if isinstance(tip_payload, dict)
+                                else ""
+                            )
+                            if tip_ls and incoming_ls <= tip_ls:
                                 return False
+                            sha = hashlib.sha256(
+                                f"{sha}|ls|{incoming_ls}".encode()
+                            ).hexdigest()
+                        else:
                             ver_rows = self._conn.execute(
                                 """
                                 SELECT content_sha256, edited_ts, is_partial,
@@ -5205,35 +5227,52 @@ class SqliteRepository:
                                 """,
                                 (channel_id, ts),
                             ).fetchall()
-                            candidates = [
-                                VersionCandidate(
-                                    channel_id=channel_id,
-                                    ts=ts,
-                                    content_sha256=str(vr["content_sha256"]),
-                                    edited_ts=vr["edited_ts"],
-                                    is_partial=bool(vr["is_partial"]),
-                                    is_deletion=bool(vr["is_deletion"]),
-                                    source_rank=int(vr["source_rank"] or 0),
-                                    last_seen=(
-                                        incoming_ls
-                                        if str(vr["content_sha256"]) == this_sha
-                                        else str(vr["last_seen"] or "")
-                                    ),
-                                    text=str(vr["text"] or ""),
-                                    search_text=str(vr["search_text"] or ""),
-                                    user_id=vr["user_id"],
-                                    thread_ts=vr["thread_ts"],
-                                    subtype=vr["subtype"],
-                                )
-                                for vr in ver_rows
-                            ]
-                            chosen = choose_current(candidates)
+
+                            def _candidates(this_ls: str) -> list[VersionCandidate]:
+                                return [
+                                    VersionCandidate(
+                                        channel_id=channel_id,
+                                        ts=ts,
+                                        content_sha256=str(vr["content_sha256"]),
+                                        edited_ts=vr["edited_ts"],
+                                        is_partial=bool(vr["is_partial"]),
+                                        is_deletion=bool(vr["is_deletion"]),
+                                        source_rank=int(vr["source_rank"] or 0),
+                                        last_seen=(
+                                            this_ls
+                                            if str(vr["content_sha256"]) == this_sha
+                                            else str(vr["last_seen"] or "")
+                                        ),
+                                        text=str(vr["text"] or ""),
+                                        search_text=str(vr["search_text"] or ""),
+                                        user_id=vr["user_id"],
+                                        thread_ts=vr["thread_ts"],
+                                        subtype=vr["subtype"],
+                                    )
+                                    for vr in ver_rows
+                                ]
+
+                            chosen_new = choose_current(_candidates(incoming_ls))
                             if (
-                                chosen is not None
-                                and chosen.content_sha256 == this_sha
+                                chosen_new is None
+                                or chosen_new.content_sha256 != this_sha
                             ):
-                                # Emit even when already current so peers learn
-                                # the selection-relevant watermark (R6 #2).
+                                pass
+                            else:
+                                # Skip when the version already wins without the
+                                # new last_seen (ordinary edit / rank) — avoid
+                                # salting every idle live capture (R7 #7).
+                                old_ls = ""
+                                for vr in ver_rows:
+                                    if str(vr["content_sha256"]) == this_sha:
+                                        old_ls = str(vr["last_seen"] or "")
+                                        break
+                                chosen_old = choose_current(_candidates(old_ls))
+                                if (
+                                    chosen_old is not None
+                                    and chosen_old.content_sha256 == this_sha
+                                ):
+                                    return False
                                 sha = hashlib.sha256(
                                     f"{sha}|ls|{incoming_ls}".encode()
                                 ).hexdigest()
@@ -6865,27 +6904,11 @@ class SqliteRepository:
             """,
             (channel_id, thread_ts),
         ).fetchone()
-        captured = int(thr["replies_captured"] or 0) if thr else 0
         coverage_state = str(thr["coverage_state"] or "") if thr else ""
-        # Captured-floor leakage: rc==captured while a higher reported count
-        # exists for a *strictly newer* tip. Same-tip decreases after an
-        # uncaptured non-latest reply is deleted are genuine (R5/R6).
-        if captured > 0 and int(reply_count) == captured and latest_reply:
-            higher = self._conn.execute(
-                """
-                SELECT 1 FROM thread_observations
-                WHERE channel_id=? AND thread_ts=?
-                  AND source NOT IN ('captured_floor','recovered_backup')
-                  AND source NOT LIKE 'derived.%'
-                  AND reply_count > ?
-                  AND latest_reply IS NOT NULL
-                  AND CAST(latest_reply AS REAL) > CAST(? AS REAL)
-                LIMIT 1
-                """,
-                (channel_id, thread_ts, int(reply_count), latest_reply),
-            ).fetchone()
-            if higher is not None:
-                return True
+        # Do not treat "higher count with newer tip" or "rc==captured" as
+        # captured-floor leakage: genuine historical pairs such as (2,100)
+        # after a later (3,200) must be kept. Floor / derived sources already
+        # bypass this helper via the early return above (R6/R7).
         if not latest_reply:
             return False
         # Lag uses live (non-deleted) replies only.
@@ -6923,8 +6946,12 @@ class SqliteRepository:
         ).fetchone()
         inventory_le_lr = int(all_le_lr["c"] or 0) if all_le_lr else 0
         rc_i = int(reply_count)
+        is_historical = "historical" in str(source or "")
+        # Current complete coverage does not prove every historical reply was
+        # archived — preserve ambiguous historical pairs (R7 #4).
         if (
-            captured_le_lr == 0
+            not is_historical
+            and captured_le_lr == 0
             and inventory_le_lr == 0
             and rc_i > 0
             and active_captured >= rc_i
@@ -6934,7 +6961,8 @@ class SqliteRepository:
         if captured_le_lr > 0 and rc_i < captured_le_lr:
             return True
         if (
-            inventory_le_lr > 0
+            not is_historical
+            and inventory_le_lr > 0
             and rc_i > inventory_le_lr
             and active_captured >= rc_i
             and coverage_state == "complete"
@@ -7146,9 +7174,16 @@ class SqliteRepository:
             or (cap_tip and _ts_num(cap_tip) > _ts_num(str(max_latest)))
         ):
             max_latest = cap_tip
-        if not cleanup and (max_latest is None or max_latest == ""):
+        # Normal resolution: keep the greater of previous provisional tip and
+        # recomputed tip so an undated peer tip is not clobbered by an older
+        # dated observation/captured tip (R6/R7). Cleanup rebuilds strictly.
+        if not cleanup:
             prev_tip = prev["last_reply_ts"]
-            if prev_tip:
+            if prev_tip and (
+                max_latest is None
+                or max_latest == ""
+                or _ts_num(str(prev_tip)) > _ts_num(str(max_latest))
+            ):
                 max_latest = str(prev_tip)
 
         winner: sqlite3.Row | None = None
@@ -7690,6 +7725,12 @@ class SqliteRepository:
                 emit_raw = dict(folded_raw)
                 if obs_has_users:
                     emit_raw["reply_users"] = emit_users
+                # Folded path must also export subscription flags (R7 #8).
+                if isinstance(obs.raw, dict):
+                    if "subscribed" in obs.raw:
+                        emit_raw["subscribed"] = obs.raw["subscribed"]
+                    if "_subscribed" in obs.raw:
+                        emit_raw["_subscribed"] = obs.raw["_subscribed"]
                 version_payload = {
                     "channel_id": obs.channel_id,
                     "ts": obs.ts,

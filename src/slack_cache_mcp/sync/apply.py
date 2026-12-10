@@ -242,7 +242,10 @@ def _needs_dated_thread_observation(
     lr = payload.get("latest_reply")
     if rc is None and not lr:
         return False
-    seen = str(payload.get("last_seen") or payload.get("first_seen") or "")
+    # Pad bare ISO so …00Z matches padded stored bounds (R7 #9).
+    seen = _pad_bare_iso_z(
+        str(payload.get("last_seen") or payload.get("first_seen") or "")
+    )
     if not seen or _is_epoch_seen_at(seen):
         return False
     channel_id = str(payload.get("channel_id") or "")
