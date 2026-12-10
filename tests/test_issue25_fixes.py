@@ -2319,3 +2319,427 @@ def test_copilot_r5_historical_aba_replay_does_not_resalt(tmp_path: Path) -> Non
     ).fetchone()["c"]
     assert int(n) == 3
     repo.close()
+
+
+def test_copilot_r6_historical_aba_observations_stay_distinct(tmp_path: Path) -> None:
+    """Within one historical harvest, A→B→A must keep three observation runs."""
+    repo = SqliteRepository(tmp_path / "hist-obs-aba.db")
+    _setup(repo)
+    tts = "100.000001"
+    repo._upsert_thread_reply_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        seen_at="2026-12-01T01:00:00.000000Z",
+        reply_count=3,
+        latest_reply="10.0",
+        reply_users=None,
+        source="idb.leveldb.historical",
+        hlc="1-0-dev1",
+    )
+    repo._upsert_thread_reply_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        seen_at="2026-12-01T02:00:00.000000Z",
+        reply_count=4,
+        latest_reply="20.0",
+        reply_users=None,
+        source="idb.leveldb.historical",
+        hlc="2-0-dev1",
+    )
+    repo._upsert_thread_reply_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        seen_at="2026-12-01T03:00:00.000000Z",
+        reply_count=3,
+        latest_reply="10.0",
+        reply_users=None,
+        source="idb.leveldb.historical",
+        hlc="3-0-dev1",
+    )
+    runs = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT reply_count, latest_reply, observed_at FROM thread_observations
+        WHERE channel_id=? AND thread_ts=? AND source='idb.leveldb.historical'
+        ORDER BY observed_at ASC
+        """,
+        ("C09J9G50PSQ", tts),
+    ).fetchall()
+    assert len(runs) == 3
+    assert int(runs[0]["reply_count"]) == 3
+    assert int(runs[1]["reply_count"]) == 4
+    assert int(runs[2]["reply_count"]) == 3
+    repo.close()
+
+
+def test_copilot_r6_selection_salt_when_already_current(tmp_path: Path) -> None:
+    """Live selection-relevant last_seen advance must salt even if already current."""
+    repo = SqliteRepository(tmp_path / "sel-current.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    early = "2026-12-01T01:00:00.000000Z"
+    mid = "2026-12-01T02:00:00.000000Z"
+    late = "2026-12-01T03:00:00.000000Z"
+    obs_a = _msg("C09J9G50PSQ", ts, "A")
+    obs_b = _msg("C09J9G50PSQ", ts, "B")
+    sha_a = obs_a.content_sha256
+    sha_b = obs_b.content_sha256
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=early,
+        hlc="1-0-dev1",
+    )
+    repo.ingest_observation(
+        obs_b,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at=mid,
+        hlc="2-0-dev1",
+    )
+    # Re-emit B tip with a newer last_seen (already current, selection-relevant).
+    tip_b = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT payload_json FROM change_log
+        WHERE entity='message_version' AND entity_key=?
+        ORDER BY seq DESC LIMIT 1
+        """,
+        (f"C09J9G50PSQ|{ts}|{sha_b}",),
+    ).fetchone()
+    import json
+
+    payload_b = json.loads(tip_b["payload_json"])
+    payload_b["last_seen"] = late
+    payload_b["source"] = "redux.messages"
+    assert repo.append_entity_change(
+        hlc="3-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=f"C09J9G50PSQ|{ts}|{sha_b}",
+        payload=payload_b,
+        commit=True,
+    )
+    # Historical restamp of A tip must not grow the outbox (R6 #8).
+    tip_a = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT payload_json FROM change_log
+        WHERE entity='message_version' AND entity_key=?
+        ORDER BY seq DESC LIMIT 1
+        """,
+        (f"C09J9G50PSQ|{ts}|{sha_a}",),
+    ).fetchone()
+    payload_a = json.loads(tip_a["payload_json"])
+    payload_a["last_seen"] = "2026-12-08T16:28:46.000001Z"
+    payload_a["source"] = "idb.leveldb.historical"
+    assert (
+        repo.append_entity_change(
+            hlc="4-0-dev1",
+            device_id="dev1",
+            entity="message_version",
+            entity_key=f"C09J9G50PSQ|{ts}|{sha_a}",
+            payload=payload_a,
+            commit=True,
+        )
+        is False
+    )
+    repo.close()
+
+
+def test_copilot_r6_reresolve_preserves_provisional_tip(tmp_path: Path) -> None:
+    """Undated peer tip must survive normal reresolve when no obs/captured tip."""
+    repo = SqliteRepository(tmp_path / "prov-tip.db")
+    _setup(repo)
+    tts = "100.000001"
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO threads(
+          channel_id, thread_ts, reply_count_reported, replies_captured,
+          last_reply_ts, updated_hlc, coverage_state
+        ) VALUES (?, ?, 2, 0, '200.000001', '1-0-dev1', 'partial')
+        """,
+        ("C09J9G50PSQ", tts),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    repo._reresolve_thread_reply_meta("C09J9G50PSQ", tts)  # noqa: SLF001
+    tip = repo._conn.execute(  # noqa: SLF001
+        "SELECT last_reply_ts FROM threads WHERE channel_id=? AND thread_ts=?",
+        ("C09J9G50PSQ", tts),
+    ).fetchone()["last_reply_ts"]
+    assert tip == "200.000001"
+    repo.close()
+
+
+def test_copilot_r6_same_tip_decrease_not_skipped(tmp_path: Path) -> None:
+    """(4, same_tip) after (5, tip) with captured=4 must not be rejected as floor."""
+    repo = SqliteRepository(tmp_path / "same-tip-dec.db")
+    _setup(repo)
+    tts = "100.000001"
+    tip = "200.000001"
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO threads(
+          channel_id, thread_ts, reply_count_reported, replies_captured,
+          last_reply_ts, updated_hlc, coverage_state
+        ) VALUES (?, ?, 5, 4, ?, '1-0-dev1', 'partial')
+        """,
+        ("C09J9G50PSQ", tts, tip),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO thread_observations(
+          channel_id, thread_ts, reply_count, latest_reply, reply_users_json,
+          observed_at, source, first_seen, last_seen, sightings
+        ) VALUES (?, ?, 5, ?, NULL, '2026-12-01T00:00:00.000000Z',
+                  'redux.messages', '2026-12-01T00:00:00.000000Z',
+                  '2026-12-01T00:00:00.000000Z', 1)
+        """,
+        ("C09J9G50PSQ", tts, tip),
+    )
+    for rts in ("110.000001", "120.000001", "150.000001", tip):
+        repo._conn.execute(  # noqa: SLF001
+            """
+            INSERT INTO messages(
+              channel_id, ts, ts_num, workspace_key, user_id, bot_id, username,
+              thread_ts, is_reply, subtype, text, search_text, current_sha256,
+              version_count, edited_ts, deleted_state, reply_count, latest_reply,
+              reply_users_json, has_files, has_links, content_kind, file_ids_json,
+              is_edit_artifact, first_seen, last_seen, ingested_at
+            ) VALUES (
+              'C09J9G50PSQ', ?, ?, 'T09J9G50P00', 'U1', NULL, NULL, ?, 1, NULL,
+              'r', 'r', 'sha', 1, NULL, 'none', NULL, NULL, NULL, 0, 0, NULL, NULL,
+              0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+            )
+            """,
+            (rts, float(rts), tts),
+        )
+    repo._conn.commit()  # noqa: SLF001
+    assert (
+        repo._should_skip_raw_reply_observation(  # noqa: SLF001
+            channel_id="C09J9G50PSQ",
+            thread_ts=tts,
+            reply_count=4,
+            latest_reply=tip,
+            source="redux.messages",
+        )
+        is False
+    )
+    repo.close()
+
+
+def test_copilot_r6_pad_iso_in_local_version_matches(tmp_path: Path) -> None:
+    """Bare and padded equivalent last_seen must match; earlier bare first_seen must not."""
+    from slack_cache_mcp.sync.apply import _local_version_matches
+
+    repo = SqliteRepository(tmp_path / "pad-iso.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    obs = _msg("C09J9G50PSQ", ts, "hello")
+    repo.ingest_observation(
+        obs,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-12-01T00:00:00.000000Z",
+        hlc="1-0-dev1",
+    )
+    # Equivalent padded vs bare last_seen → match (no forced re-apply).
+    assert (
+        _local_version_matches(
+            repo,
+            {
+                "channel_id": "C09J9G50PSQ",
+                "ts": ts,
+                "content_sha256": obs.content_sha256,
+                "first_seen": "2026-12-01T00:00:00Z",
+                "last_seen": "2026-12-01T00:00:00Z",
+            },
+        )
+        is True
+    )
+    # Genuinely earlier first_seen (bare sorts after padded µs without pad) → force apply.
+    assert (
+        _local_version_matches(
+            repo,
+            {
+                "channel_id": "C09J9G50PSQ",
+                "ts": ts,
+                "content_sha256": obs.content_sha256,
+                "first_seen": "2026-12-01T00:00:00Z",
+                "last_seen": "2026-12-01T00:00:00.000000Z",
+            },
+        )
+        is True
+    )
+    # Force when incoming first_seen is earlier after padding.
+    repo._conn.execute(  # noqa: SLF001
+        """
+        UPDATE message_versions
+        SET first_seen='2026-12-01T00:00:00.000001Z'
+        WHERE channel_id=? AND ts=?
+        """,
+        ("C09J9G50PSQ", ts),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    assert (
+        _local_version_matches(
+            repo,
+            {
+                "channel_id": "C09J9G50PSQ",
+                "ts": ts,
+                "content_sha256": obs.content_sha256,
+                "first_seen": "2026-12-01T00:00:00Z",
+                "last_seen": "2026-12-01T00:00:00.000001Z",
+            },
+        )
+        is False
+    )
+    repo.close()
+
+
+def test_copilot_r6_change_log_device_seq_index(tmp_path: Path) -> None:
+    """Schema setup must create change_log(device_id, seq) for outbox lookups."""
+    repo = SqliteRepository(tmp_path / "cl-idx.db")
+    _setup(repo)
+    rows = repo._conn.execute(  # noqa: SLF001
+        "SELECT name FROM sqlite_master WHERE type='index' AND name='change_log_device_seq'"
+    ).fetchall()
+    assert len(rows) == 1
+    repo.close()
+
+
+def test_copilot_r6_emit_raw_copies_subscribed(tmp_path: Path) -> None:
+    """Re-observing a root with subscribed=True must export the flag in outbox raw."""
+    import json
+
+    repo = SqliteRepository(tmp_path / "sub-emit.db")
+    _setup(repo)
+    tts = "1795443569.208079"
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", tts, "root", reply_count=1, latest_reply="100.0"),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-12-01T00:00:00Z",
+        hlc="1-0-dev1",
+    )
+    # Reply-meta advance forces a new outbox row; subscribed must ride along.
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            tts,
+            "root",
+            reply_count=2,
+            latest_reply="110.0",
+            raw_extra={"subscribed": True},
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at="2026-12-01T01:00:00Z",
+        hlc="2-0-dev1",
+    )
+    row = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT payload_json FROM change_log
+        WHERE entity='message_version'
+        ORDER BY seq DESC LIMIT 1
+        """
+    ).fetchone()
+    payload = json.loads(row["payload_json"])
+    assert payload["raw"].get("subscribed") is True
+    thr = repo._conn.execute(  # noqa: SLF001
+        "SELECT subscribed FROM threads WHERE channel_id=? AND thread_ts=?",
+        ("C09J9G50PSQ", tts),
+    ).fetchone()
+    assert int(thr["subscribed"] or 0) == 1
+    repo.close()
+
+
+def test_copilot_r6_recovered_orphan_excluded_from_latest_cycle(tmp_path: Path) -> None:
+    """recovered_orphan placeholders must not win latest-cycle selection."""
+    repo = SqliteRepository(tmp_path / "orphan-cycle.db")
+    _setup(repo)
+    # Real capture cycle (older).
+    repo._conn.execute(  # noqa: SLF001
+        """
+        UPDATE snapshots SET started_at='2026-12-01T00:00:00.000000Z',
+          finished_at='2026-12-01T00:01:00.000000Z', trigger='scheduled',
+          stats_json=?
+        WHERE snapshot_id='snap1'
+        """,
+        (
+            __import__("json").dumps(
+                {"cycle_id": "cycle-real", "status": "ok"}, separators=(",", ":")
+            ),
+        ),
+    )
+    # Newer recovered_orphan placeholder.
+    src = repo._conn.execute(  # noqa: SLF001
+        "SELECT source_id FROM sources LIMIT 1"
+    ).fetchone()["source_id"]
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO snapshots(
+          snapshot_id, source_id, started_at, finished_at, trigger, stats_json, status
+        ) VALUES (?, ?, '2026-12-09T12:00:00.000000Z', '2026-12-09T12:00:00.000000Z',
+                  'recovered_orphan', ?, 'aborted')
+        """,
+        (
+            "orphan-snap",
+            src,
+            __import__("json").dumps(
+                {"abort_reason": "orphan_sighting_ref"}, separators=(",", ":")
+            ),
+        ),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    ids = repo._latest_cycle_snapshot_ids()  # noqa: SLF001
+    assert "snap1" in ids
+    assert "orphan-snap" not in ids
+    repo.close()
+
+
+def test_copilot_r6_fast_path_checks_subscribed(tmp_path: Path) -> None:
+    """Peer root with raw.subscribed=True must not fast-skip when thread is unsubscribed."""
+    from slack_cache_mcp.sync.apply import _local_version_matches
+
+    repo = SqliteRepository(tmp_path / "sub-fast.db")
+    _setup(repo)
+    tts = "1795443569.208079"
+    # reply_count ensures a threads row exists for the root.
+    obs = _msg("C09J9G50PSQ", tts, "root", reply_count=1, latest_reply="100.0")
+    repo.ingest_observation(
+        obs,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-12-01T00:00:00.000000Z",
+        hlc="1-0-dev1",
+    )
+    thr = repo._conn.execute(  # noqa: SLF001
+        "SELECT subscribed FROM threads WHERE channel_id=? AND thread_ts=?",
+        ("C09J9G50PSQ", tts),
+    ).fetchone()
+    assert thr is not None
+    assert not int(thr["subscribed"] or 0)
+    payload = {
+        "channel_id": "C09J9G50PSQ",
+        "ts": tts,
+        "thread_ts": tts,
+        "content_sha256": obs.content_sha256,
+        "reply_count": 1,
+        "latest_reply": "100.0",
+        "first_seen": "2026-12-01T00:00:00.000000Z",
+        "last_seen": "2026-12-01T00:00:00.000000Z",
+        "raw": {"subscribed": True},
+    }
+    assert _local_version_matches(repo, payload) is False
+    repo._conn.execute(  # noqa: SLF001
+        "UPDATE threads SET subscribed=1 WHERE channel_id=? AND thread_ts=?",
+        ("C09J9G50PSQ", tts),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    assert _local_version_matches(repo, payload) is True
+    repo.close()

@@ -618,6 +618,13 @@ class SqliteRepository:
               ON search_docs(channel_id, anchor_ts)
             """
         )
+        # Per-device outbox cursor lookups (issue #25 Copilot R6).
+        self._conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS change_log_device_seq
+              ON change_log(device_id, seq)
+            """
+        )
         # M5 sync cursors (additive)
         self._conn.execute(
             """
@@ -1736,7 +1743,7 @@ class SqliteRepository:
         ).fetchall()
         _delete_rows(chimera_rows)
         for channel_id, thread_ts in touched:
-            self._reresolve_thread_reply_meta(channel_id, thread_ts)
+            self._reresolve_thread_reply_meta(channel_id, thread_ts, cleanup=True)
         return deleted
 
     def _migrate_issue25_schema(self) -> None:
@@ -1870,7 +1877,7 @@ class SqliteRepository:
         # complete-thread evidence (issue #25 Copilot R4).
 
         for channel_id, thread_ts in touched:
-            self._reresolve_thread_reply_meta(channel_id, thread_ts)
+            self._reresolve_thread_reply_meta(channel_id, thread_ts, cleanup=True)
         return deleted
 
     def _rebackfill_ingested_at_min_v11(self) -> int:
@@ -2012,92 +2019,106 @@ class SqliteRepository:
 
     def _rehash_change_log_canonical_identity_v11(self) -> int:
         """Rewrite change_log.payload_sha256 with canonical_payload_identity (issue #25)."""
+        import hashlib
+
         from slack_cache_mcp.sync.outbox import payload_sha256 as _payload_sha256
 
         self._ensure_change_log_sha_aliases_table()
-        rows = self._conn.execute(
-            """
-            SELECT seq, device_id, entity, entity_key, payload_json, payload_sha256
-            FROM change_log
-            ORDER BY seq ASC
-            """
-        ).fetchall()
+        # Bounded batches: large archives with repeated payloads can OOM if
+        # every row is loaded at once. Advance the cursor before processing
+        # because the loop may delete rows (issue #25 Copilot R6).
+        batch_size = 500
+        last_seq = 0
         updated = 0
-        for r in rows:
-            try:
-                payload = json.loads(r["payload_json"] or "{}")
-            except (TypeError, json.JSONDecodeError):
-                continue
-            if not isinstance(payload, dict):
-                continue
-            new_sha = _payload_sha256(payload)
-            old_sha = str(r["payload_sha256"] or "")
-            if new_sha == old_sha:
-                continue
-            clash = self._conn.execute(
+        while True:
+            rows = self._conn.execute(
                 """
-                SELECT 1 FROM change_log
-                WHERE device_id=? AND entity=? AND entity_key=? AND payload_sha256=?
-                  AND seq!=?
+                SELECT seq, device_id, entity, entity_key, payload_json, payload_sha256
+                FROM change_log
+                WHERE seq > ?
+                ORDER BY seq ASC
+                LIMIT ?
                 """,
-                (r["device_id"], r["entity"], r["entity_key"], new_sha, r["seq"]),
-            ).fetchone()
-            if clash:
-                # A→B→A returns (message_version *and* directory) share a
-                # canonical identity with the first A. Prefer keeping the later
-                # transition by salting with the row HLC (issue #25 Copilot R3/R5).
-                hlc_row = self._conn.execute(
-                    "SELECT hlc FROM change_log WHERE seq=?",
-                    (r["seq"],),
-                ).fetchone()
-                hlc_val = str(hlc_row["hlc"] or r["seq"]) if hlc_row else str(r["seq"])
-                import hashlib
-
-                salted = hashlib.sha256(f"{new_sha}|{hlc_val}".encode()).hexdigest()
-                still = self._conn.execute(
+                (last_seq, batch_size),
+            ).fetchall()
+            if not rows:
+                break
+            last_seq = int(rows[-1]["seq"])
+            for r in rows:
+                try:
+                    payload = json.loads(r["payload_json"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                new_sha = _payload_sha256(payload)
+                old_sha = str(r["payload_sha256"] or "")
+                if new_sha == old_sha:
+                    continue
+                clash = self._conn.execute(
                     """
                     SELECT 1 FROM change_log
-                    WHERE device_id=? AND entity=? AND entity_key=?
-                      AND payload_sha256=? AND seq!=?
+                    WHERE device_id=? AND entity=? AND entity_key=? AND payload_sha256=?
+                      AND seq!=?
                     """,
-                    (
-                        r["device_id"],
-                        r["entity"],
-                        r["entity_key"],
-                        salted,
-                        r["seq"],
-                    ),
+                    (r["device_id"], r["entity"], r["entity_key"], new_sha, r["seq"]),
                 ).fetchone()
-                if still:
-                    # Alias legacy transport hash to the surviving canonical row
-                    # before deleting, so peer replay stays idempotent (R5).
-                    self.record_change_log_sha_alias(
-                        device_id=str(r["device_id"]),
-                        entity=str(r["entity"]),
-                        entity_key=str(r["entity_key"]),
-                        old_sha=old_sha,
-                        new_sha=new_sha,
+                if clash:
+                    # A→B→A returns (message_version *and* directory) share a
+                    # canonical identity with the first A. Prefer keeping the later
+                    # transition by salting with the row HLC (issue #25 Copilot R3/R5).
+                    hlc_row = self._conn.execute(
+                        "SELECT hlc FROM change_log WHERE seq=?",
+                        (r["seq"],),
+                    ).fetchone()
+                    hlc_val = (
+                        str(hlc_row["hlc"] or r["seq"]) if hlc_row else str(r["seq"])
                     )
-                    self._conn.execute(
-                        "DELETE FROM change_log WHERE seq=?", (r["seq"],)
-                    )
-                    updated += 1
-                    continue
-                new_sha = salted
-            self._conn.execute(
-                "UPDATE change_log SET payload_sha256=? WHERE seq=?",
-                (new_sha, r["seq"]),
-            )
-            # Keep the pre-rehash transport id so peer replay of old bundles
-            # still hits has_change_log (issue #25 Copilot R4).
-            self.record_change_log_sha_alias(
-                device_id=str(r["device_id"]),
-                entity=str(r["entity"]),
-                entity_key=str(r["entity_key"]),
-                old_sha=old_sha,
-                new_sha=new_sha,
-            )
-            updated += 1
+                    salted = hashlib.sha256(f"{new_sha}|{hlc_val}".encode()).hexdigest()
+                    still = self._conn.execute(
+                        """
+                        SELECT 1 FROM change_log
+                        WHERE device_id=? AND entity=? AND entity_key=?
+                          AND payload_sha256=? AND seq!=?
+                        """,
+                        (
+                            r["device_id"],
+                            r["entity"],
+                            r["entity_key"],
+                            salted,
+                            r["seq"],
+                        ),
+                    ).fetchone()
+                    if still:
+                        # Alias legacy transport hash to the surviving canonical
+                        # row before deleting, so peer replay stays idempotent (R5).
+                        self.record_change_log_sha_alias(
+                            device_id=str(r["device_id"]),
+                            entity=str(r["entity"]),
+                            entity_key=str(r["entity_key"]),
+                            old_sha=old_sha,
+                            new_sha=new_sha,
+                        )
+                        self._conn.execute(
+                            "DELETE FROM change_log WHERE seq=?", (r["seq"],)
+                        )
+                        updated += 1
+                        continue
+                    new_sha = salted
+                self._conn.execute(
+                    "UPDATE change_log SET payload_sha256=? WHERE seq=?",
+                    (new_sha, r["seq"]),
+                )
+                # Keep the pre-rehash transport id so peer replay of old bundles
+                # still hits has_change_log (issue #25 Copilot R4).
+                self.record_change_log_sha_alias(
+                    device_id=str(r["device_id"]),
+                    entity=str(r["entity"]),
+                    entity_key=str(r["entity_key"]),
+                    old_sha=old_sha,
+                    new_sha=new_sha,
+                )
+                updated += 1
         return updated
 
     def _repair_orphan_snapshot_refs_v11(self) -> int:
@@ -2858,17 +2879,11 @@ class SqliteRepository:
         if succ is not None and _row_sig(succ) == sig:
             return _merge_into_existing_run(succ, extend_last=False)
 
-        # Historical re-harvests invent fresh stamps; merge into any prior same
-        # signature instead of opening a new run each harvest (issue #25 R5).
-        if _is_historical_replay(source):
-            for r in existing:
-                if _row_sig(r) == sig:
-                    return _merge_into_existing_run(r, extend_last=False)
-
         # Non-adjacent same-signature runs stay distinct: a later return to an
-        # earlier (rc, lr) is a real transition (issue #19 P3-2), not a re-stamp.
-        # Covering + adjacent merge above already absorb true re-sights without
-        # fabricating µs timestamps (issue #25 P1-3).
+        # earlier (rc, lr) is a real transition (issue #19 P3-2 / #25 R6),
+        # including within one historical harvest (A→B→A). Covering + adjacent
+        # merge above already absorb true re-sights / tip-aligned re-harvests
+        # without fabricating µs timestamps (issue #25 P1-3).
         return _insert_run(sig, [(observed_at, 1)])
 
     def _upsert_synthetic_thread_observation(
@@ -5145,8 +5160,12 @@ class SqliteRepository:
 
                 latest_id = _row_id(latest_row)
                 if latest_id == clean_id:
-                    # Selection-only advance: salt only when this re-sighting
-                    # would actually win choose_current after last_seen (R5).
+                    # Selection-only advance: salt when this re-sighting is
+                    # selection-relevant for peers (R5/R6), including when the
+                    # local winner is already this version (R6 #2). Historical
+                    # re-harvest invents fresh stamps — suppress those (R6 #8).
+                    src = str(clean.get("source") or "")
+                    is_historical = "historical" in src
                     parts = str(entity_key or "").split("|")
                     channel_id = (
                         parts[0] if parts else str(clean.get("channel_id") or "")
@@ -5172,6 +5191,9 @@ class SqliteRepository:
                             (channel_id, ts, this_sha),
                         ).fetchone()
                         if other is not None:
+                            if is_historical:
+                                # Idle historical restamp — do not grow outbox.
+                                return False
                             ver_rows = self._conn.execute(
                                 """
                                 SELECT content_sha256, edited_ts, is_partial,
@@ -5210,20 +5232,11 @@ class SqliteRepository:
                                 chosen is not None
                                 and chosen.content_sha256 == this_sha
                             ):
-                                cur = self._conn.execute(
-                                    """
-                                    SELECT current_sha256 FROM messages
-                                    WHERE channel_id=? AND ts=?
-                                    """,
-                                    (channel_id, ts),
-                                ).fetchone()
-                                current_sha = (
-                                    str(cur["current_sha256"] or "") if cur else ""
-                                )
-                                if current_sha and current_sha != this_sha:
-                                    sha = hashlib.sha256(
-                                        f"{sha}|ls|{incoming_ls}".encode()
-                                    ).hexdigest()
+                                # Emit even when already current so peers learn
+                                # the selection-relevant watermark (R6 #2).
+                                sha = hashlib.sha256(
+                                    f"{sha}|ls|{incoming_ls}".encode()
+                                ).hexdigest()
                 else:
                     hist = self._conn.execute(
                         """
@@ -6847,45 +6860,16 @@ class SqliteRepository:
             return False
         thr = self._conn.execute(
             """
-            SELECT replies_captured, coverage_state FROM threads
+            SELECT coverage_state FROM threads
             WHERE channel_id=? AND thread_ts=?
             """,
             (channel_id, thread_ts),
         ).fetchone()
-        captured = int(thr["replies_captured"] or 0) if thr else 0
         coverage_state = str(thr["coverage_state"] or "") if thr else ""
-        # Captured-floor leakage: rc==captured while a higher reported count
-        # exists for the *same or newer tip*. A later lower count with a newer
-        # tip is a genuine post-deletion observation and must be kept (R5).
-        if captured > 0 and int(reply_count) == captured:
-            if latest_reply:
-                higher = self._conn.execute(
-                    """
-                    SELECT 1 FROM thread_observations
-                    WHERE channel_id=? AND thread_ts=?
-                      AND source NOT IN ('captured_floor','recovered_backup')
-                      AND source NOT LIKE 'derived.%'
-                      AND reply_count > ?
-                      AND latest_reply IS NOT NULL
-                      AND CAST(latest_reply AS REAL) >= CAST(? AS REAL)
-                    LIMIT 1
-                    """,
-                    (channel_id, thread_ts, int(reply_count), latest_reply),
-                ).fetchone()
-            else:
-                higher = self._conn.execute(
-                    """
-                    SELECT 1 FROM thread_observations
-                    WHERE channel_id=? AND thread_ts=?
-                      AND source NOT IN ('captured_floor','recovered_backup')
-                      AND source NOT LIKE 'derived.%'
-                      AND reply_count > ?
-                    LIMIT 1
-                    """,
-                    (channel_id, thread_ts, int(reply_count)),
-                ).fetchone()
-            if higher is not None:
-                return True
+        # An older higher raw count for the same tip is not proof of captured-
+        # floor leakage: after an uncaptured non-latest reply is deleted,
+        # (4, same_tip) following (5, tip) is genuine. Floor / derived sources
+        # already bypass this helper via the early return above (R6).
         if not latest_reply:
             return False
         # Lag uses live (non-deleted) replies only.
@@ -7049,8 +7033,15 @@ class SqliteRepository:
                 )
             self._reresolve_thread_reply_meta(channel_id, thread_ts)
 
-    def _reresolve_thread_reply_meta(self, channel_id: str, thread_ts: str) -> None:
-        """Re-resolve reply_count_reported / last_reply / users from observations."""
+    def _reresolve_thread_reply_meta(
+        self, channel_id: str, thread_ts: str, *, cleanup: bool = False
+    ) -> None:
+        """Re-resolve reply_count_reported / last_reply / users from observations.
+
+        ``cleanup=True`` rebuilds tip strictly from surviving observations and
+        captured replies (lag/chimera deletes). Normal resolution preserves a
+        provisional tip seeded without an observation (issue #25 Copilot R6).
+        """
         prev = self._conn.execute(
             """
             SELECT reply_count_reported, reply_count_observed_at, reply_count_last_seen,
@@ -7086,8 +7077,10 @@ class SqliteRepository:
             captured = int(prev["replies_captured"] or 0)
 
         known: list[sqlite3.Row] = []
-        # Rebuild tip from surviving observations + captured replies — never
-        # inherit a cached tip that may belong to a deleted lag row (R5).
+        # Rebuild tip from surviving observations + captured replies. On cleanup
+        # after lag deletes, never inherit a cached tip that belonged to a
+        # deleted row (R5). On normal resolution, keep provisional tips when no
+        # observation/captured tip exists (R6).
         max_latest: str | None = None
         last_seen: str | None = None
         for o in obs_rows:
@@ -7137,7 +7130,10 @@ class SqliteRepository:
             or (cap_tip and _ts_num(cap_tip) > _ts_num(str(max_latest)))
         ):
             max_latest = cap_tip
-
+        if not cleanup and (max_latest is None or max_latest == ""):
+            prev_tip = prev["last_reply_ts"]
+            if prev_tip:
+                max_latest = str(prev_tip)
 
         winner: sqlite3.Row | None = None
         if known:
@@ -7746,6 +7742,13 @@ class SqliteRepository:
                     emit_raw = dict(stored_raw)
                     if obs_has_users:
                         emit_raw["reply_users"] = emit_users
+                    # Stored raw_json is not refreshed on version updates; copy
+                    # incoming subscription flags so peers learn the change (R6).
+                    if isinstance(obs.raw, dict):
+                        if "subscribed" in obs.raw:
+                            emit_raw["subscribed"] = obs.raw["subscribed"]
+                        if "_subscribed" in obs.raw:
+                            emit_raw["_subscribed"] = obs.raw["_subscribed"]
                     version_payload = {
                         "channel_id": obs.channel_id,
                         "ts": obs.ts,
@@ -8979,11 +8982,13 @@ class SqliteRepository:
 
     def _latest_cycle_snapshot_ids(self) -> set[str]:
         """Return all snapshot_ids belonging to the most recent snapshot cycle."""
+        # Exclude auto_sighting and recovered_orphan placeholders so they never
+        # outrank a real capture cycle in last-run metrics (issue #25 R6).
         latest = self._conn.execute(
             """
             SELECT snapshot_id, stats_json
             FROM snapshots
-            WHERE COALESCE(trigger, '') != 'auto_sighting'
+            WHERE COALESCE(trigger, '') NOT IN ('auto_sighting', 'recovered_orphan')
             ORDER BY COALESCE(started_at, '') DESC, rowid DESC
             LIMIT 1
             """
@@ -9002,7 +9007,7 @@ class SqliteRepository:
             """
             SELECT snapshot_id
             FROM snapshots
-            WHERE COALESCE(trigger, '') != 'auto_sighting'
+            WHERE COALESCE(trigger, '') NOT IN ('auto_sighting', 'recovered_orphan')
               AND json_valid(stats_json)
               AND json_extract(stats_json, '$.cycle_id') = ?
             """,

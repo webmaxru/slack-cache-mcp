@@ -181,10 +181,11 @@ def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> b
             return False
     # Epoch-sentinel local bounds are not covered — force normal apply so
     # first_seen/last_seen merge and reproject (issue #25 Copilot R4).
-    incoming_fs = str(payload.get("first_seen") or "")
-    incoming_ls = str(payload.get("last_seen") or "")
-    local_fs = str(row["first_seen"] or "")
-    local_ls = str(row["last_seen"] or "")
+    # Pad bare ISO timestamps so …00Z and …00.000001Z compare correctly (R6).
+    incoming_fs = _pad_bare_iso_z(str(payload.get("first_seen") or ""))
+    incoming_ls = _pad_bare_iso_z(str(payload.get("last_seen") or ""))
+    local_fs = _pad_bare_iso_z(str(row["first_seen"] or ""))
+    local_ls = _pad_bare_iso_z(str(row["last_seen"] or ""))
     if _is_epoch_seen_at(local_fs) or _is_epoch_seen_at(local_ls):
         if (incoming_fs and not _is_epoch_seen_at(incoming_fs)) or (
             incoming_ls and not _is_epoch_seen_at(incoming_ls)
@@ -207,6 +208,27 @@ def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> b
         and incoming_fs < local_fs
     ):
         return False
+    # Subscription flags live on threads, not message_versions — force apply
+    # when incoming wants subscribed but the local thread does not (R6).
+    raw = payload.get("raw")
+    if isinstance(raw, dict):
+        want_sub = raw.get("_subscribed")
+        if want_sub is None:
+            want_sub = raw.get("subscribed")
+        if want_sub is not None and bool(want_sub):
+            thread_ts = str(
+                payload.get("thread_ts") or payload.get("ts") or ts or ""
+            )
+            if channel_id and thread_ts:
+                thr = repo._conn.execute(  # noqa: SLF001
+                    """
+                    SELECT subscribed FROM threads
+                    WHERE channel_id=? AND thread_ts=?
+                    """,
+                    (channel_id, thread_ts),
+                ).fetchone()
+                if thr is None or not int(thr["subscribed"] or 0):
+                    return False
     return True
 
 
