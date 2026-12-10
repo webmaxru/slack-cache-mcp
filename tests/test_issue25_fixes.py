@@ -2995,3 +2995,242 @@ def test_copilot_r8_cleanup_keeps_peer_tip_not_deleted(tmp_path: Path) -> None:
     ).fetchone()["last_reply_ts"]
     assert tip2 is None or tip2 == "" or tip2 != "200.000001"
     repo.close()
+
+
+def test_copilot_r9_historical_undercount_survives_migration(tmp_path: Path) -> None:
+    """Complete-thread under-cover cleanup must keep historical (2,150)."""
+    repo = SqliteRepository(tmp_path / "r9-hist-mig.db")
+    _setup(repo)
+    tts = "100.000001"
+    tip_early = "150.000001"
+    tip_late = "200.000001"
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO threads(
+          channel_id, thread_ts, reply_count_reported, replies_captured,
+          last_reply_ts, updated_hlc, coverage_state
+        ) VALUES (?, ?, 2, 2, ?, '1-0-dev1', 'complete')
+        """,
+        ("C09J9G50PSQ", tts, tip_late),
+    )
+    for rts in (tip_early, tip_late):
+        repo._conn.execute(  # noqa: SLF001
+            """
+            INSERT INTO messages(
+              channel_id, ts, ts_num, workspace_key, user_id, bot_id, username,
+              thread_ts, is_reply, subtype, text, search_text, current_sha256,
+              version_count, edited_ts, deleted_state, reply_count, latest_reply,
+              reply_users_json, has_files, has_links, content_kind, file_ids_json,
+              is_edit_artifact, first_seen, last_seen, ingested_at
+            ) VALUES (
+              'C09J9G50PSQ', ?, ?, 'T09J9G50P00', 'U1', NULL, NULL, ?, 1, NULL,
+              'r', 'r', 'sha', 1, NULL, 'none', NULL, NULL, NULL, 0, 0, NULL, NULL,
+              0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+            )
+            """,
+            (rts, float(rts), tts),
+        )
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO thread_observations(
+          channel_id, thread_ts, reply_count, latest_reply, reply_users_json,
+          observed_at, source, first_seen, last_seen, sightings
+        ) VALUES (?, ?, 2, ?, NULL, '2026-12-01T00:00:00.000000Z',
+                  'idb.leveldb.historical', '2026-12-01T00:00:00.000000Z',
+                  '2026-12-01T00:00:00.000000Z', 1)
+        """,
+        ("C09J9G50PSQ", tts, tip_early),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    deleted = repo._delete_chimera_and_lag_observations_v11()  # noqa: SLF001
+    assert deleted == 0
+    remaining = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT reply_count, latest_reply FROM thread_observations
+        WHERE channel_id=? AND thread_ts=? AND source='idb.leveldb.historical'
+        """,
+        ("C09J9G50PSQ", tts),
+    ).fetchall()
+    assert len(remaining) == 1
+    assert int(remaining[0]["reply_count"]) == 2
+    assert remaining[0]["latest_reply"] == tip_early
+    repo.close()
+
+
+def test_copilot_r9_rival_arrival_exports_suppressed_watermark(
+    tmp_path: Path,
+) -> None:
+    """Solo A@t3 stays unsalted until rival B arrives, then A@t3 is exported."""
+    import json
+
+    repo = SqliteRepository(tmp_path / "r9-rival.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    t3 = "2026-12-01T03:00:00.000000Z"
+    obs_a = _msg("C09J9G50PSQ", ts, "A")
+    obs_b = _msg("C09J9G50PSQ", ts, "B")
+    sha_a = obs_a.content_sha256
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    # Solo restamp advances MV + is suppressed in outbox (R8).
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1b",
+        seen_at=t3,
+        hlc="2-0-dev1",
+    )
+    tip_before = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT payload_json FROM change_log
+        WHERE entity='message_version' AND entity_key=?
+        ORDER BY seq DESC LIMIT 1
+        """,
+        (f"C09J9G50PSQ|{ts}|{sha_a}",),
+    ).fetchone()
+    assert json.loads(tip_before["payload_json"])["last_seen"] == t1
+    # Rival arrival must export the suppressed A@t3 watermark (R9 #2).
+    repo.ingest_observation(
+        obs_b,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at=t2,
+        hlc="3-0-dev1",
+    )
+    tip_after = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT payload_json FROM change_log
+        WHERE entity='message_version' AND entity_key=?
+        ORDER BY seq DESC LIMIT 1
+        """,
+        (f"C09J9G50PSQ|{ts}|{sha_a}",),
+    ).fetchone()
+    assert json.loads(tip_after["payload_json"])["last_seen"] == t3
+    repo.close()
+
+
+def test_copilot_r9_pair_without_users_omits_stale_raw_users(
+    tmp_path: Path,
+) -> None:
+    """(7,120) without users must not re-export stale U1 from raw_json."""
+    import json
+
+    repo = SqliteRepository(tmp_path / "r9-users.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            ts,
+            "root",
+            reply_count=5,
+            latest_reply="100.0",
+            reply_users=["U1"],
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-12-01T01:00:00.000000Z",
+        hlc="1-0-dev1",
+    )
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            ts,
+            "root",
+            reply_count=6,
+            latest_reply="110.0",
+            reply_users=["U2"],
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at="2026-12-01T02:00:00.000000Z",
+        hlc="2-0-dev1",
+    )
+    repo.ingest_observation(
+        _msg(
+            "C09J9G50PSQ",
+            ts,
+            "root",
+            reply_count=7,
+            latest_reply="120.0",
+            reply_users=None,
+        ),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s3",
+        seen_at="2026-12-01T03:00:00.000000Z",
+        hlc="3-0-dev1",
+    )
+    tip = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT payload_json FROM change_log
+        WHERE entity='message_version'
+        ORDER BY seq DESC LIMIT 1
+        """
+    ).fetchone()
+    payload = json.loads(tip["payload_json"])
+    assert payload["reply_count"] == 7
+    assert payload["latest_reply"] == "120.0"
+    assert payload.get("reply_users") in ([], None)
+    raw = payload.get("raw") or {}
+    assert isinstance(raw, dict)
+    assert raw.get("reply_users") in ([], None)
+    repo.close()
+
+
+def test_copilot_r9_subscribed_or_with_false_underscore(tmp_path: Path) -> None:
+    """`_subscribed=False` plus `subscribed=True` must still force apply."""
+    from slack_cache_mcp.sync.apply import _local_version_matches
+
+    repo = SqliteRepository(tmp_path / "r9-sub.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    repo.ingest_observation(
+        _msg("C09J9G50PSQ", ts, "root", thread_ts=ts),
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-12-01T00:00:00.000000Z",
+        hlc="1-0-dev1",
+    )
+    # Local thread unsubscribed.
+    repo._conn.execute(  # noqa: SLF001
+        "UPDATE threads SET subscribed=0 WHERE channel_id=? AND thread_ts=?",
+        ("C09J9G50PSQ", ts),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    sha = _msg("C09J9G50PSQ", ts, "root", thread_ts=ts).content_sha256
+    row = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT * FROM message_versions
+        WHERE channel_id=? AND ts=? AND content_sha256=?
+        """,
+        ("C09J9G50PSQ", ts, sha),
+    ).fetchone()
+    payload = {
+        "channel_id": "C09J9G50PSQ",
+        "ts": ts,
+        "thread_ts": ts,
+        "content_sha256": sha,
+        "edited_ts": row["edited_ts"],
+        "is_deletion": bool(row["is_deletion"]),
+        "is_partial": bool(row["is_partial"]),
+        "source_rank": int(row["source_rank"] or 0),
+        "first_seen": row["first_seen"],
+        "last_seen": row["last_seen"],
+        "raw": {"_subscribed": False, "subscribed": True},
+    }
+    assert _local_version_matches(repo, payload) is False
+    repo.close()

@@ -210,12 +210,12 @@ def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> b
         return False
     # Subscription flags live on threads, not message_versions — force apply
     # when incoming wants subscribed but the local thread does not (R6).
+    # Ingestion ORs `_subscribed` and `subscribed`; match that here (R9).
     raw = payload.get("raw")
     if isinstance(raw, dict):
-        want_sub = raw.get("_subscribed")
-        if want_sub is None:
-            want_sub = raw.get("subscribed")
-        if want_sub is not None and bool(want_sub):
+        has_sub_flag = "_subscribed" in raw or "subscribed" in raw
+        want_sub = bool(raw.get("_subscribed") or raw.get("subscribed"))
+        if has_sub_flag and want_sub:
             thread_ts = str(
                 payload.get("thread_ts") or payload.get("ts") or ts or ""
             )

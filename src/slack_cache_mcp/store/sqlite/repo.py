@@ -1733,6 +1733,7 @@ class SqliteRepository:
             WHERE t.coverage_state='complete'
               AND o.source NOT IN ('captured_floor','recovered_backup')
               AND o.source NOT LIKE 'derived.%'
+              AND o.source NOT LIKE '%historical%'
               AND o.reply_count IS NOT NULL AND o.latest_reply IS NOT NULL
               AND o.reply_count > (
                 SELECT COUNT(*) FROM messages m
@@ -1859,6 +1860,8 @@ class SqliteRepository:
         _delete_rows(lag_rows)
         # Under-cover / chimera: include deleted archived replies so a valid
         # pre-deletion (rc, tip) is not deleted when live count alone is lower.
+        # Historical pairs are exempt: complete inventory today does not prove
+        # every past reply was archived (R7 write-path / R9 migration).
         chimera_rows = self._conn.execute(
             """
             SELECT o.channel_id, o.thread_ts, o.observed_at, o.source, o.latest_reply
@@ -1867,6 +1870,7 @@ class SqliteRepository:
             WHERE t.coverage_state='complete'
               AND o.source NOT IN ('captured_floor','recovered_backup')
               AND o.source NOT LIKE 'derived.%'
+              AND o.source NOT LIKE '%historical%'
               AND o.reply_count IS NOT NULL AND o.latest_reply IS NOT NULL
               AND o.reply_count > (
                 SELECT COUNT(*) FROM messages m
@@ -5119,6 +5123,103 @@ class SqliteRepository:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def _export_corrective_selection_watermarks(
+        self,
+        *,
+        channel_id: str,
+        ts: str,
+        exclude_sha: str,
+        device_id: str,
+        hlc: str,
+        workspace_key: str | None,
+    ) -> None:
+        """Re-export sibling versions whose live last_seen exceeds outbox tip.
+
+        Solo restamps do not salt (R8 #2). When a rival version first arrives,
+        previously suppressed watermark advances on siblings become
+        selection-relevant for peers and must be exported (R9 #2).
+        """
+        import json as _json
+
+        siblings = self._conn.execute(
+            """
+            SELECT content_sha256, edited_ts, is_deletion, is_partial, source_rank,
+                   user_id, thread_ts, subtype, text, search_text, raw_json,
+                   reply_count, latest_reply, first_seen, last_seen
+            FROM message_versions
+            WHERE channel_id=? AND ts=? AND content_sha256!=?
+            """,
+            (channel_id, ts, exclude_sha),
+        ).fetchall()
+        for sib in siblings:
+            sha = str(sib["content_sha256"])
+            live_ls = str(sib["last_seen"] or "")
+            if not live_ls:
+                continue
+            entity_key = f"{channel_id}|{ts}|{sha}"
+            tip = self._conn.execute(
+                """
+                SELECT payload_json FROM change_log
+                WHERE device_id=? AND entity='message_version' AND entity_key=?
+                ORDER BY seq DESC
+                LIMIT 1
+                """,
+                (device_id, entity_key),
+            ).fetchone()
+            exported_ls = ""
+            tip_payload: dict[str, Any] = {}
+            if tip is not None:
+                try:
+                    parsed = _json.loads(tip["payload_json"] or "{}")
+                except (TypeError, _json.JSONDecodeError):
+                    parsed = {}
+                if isinstance(parsed, dict):
+                    tip_payload = parsed
+                    exported_ls = str(parsed.get("last_seen") or "")
+            if exported_ls and live_ls <= exported_ls:
+                continue
+            try:
+                raw = _json.loads(sib["raw_json"] or "{}")
+            except (TypeError, _json.JSONDecodeError):
+                raw = {}
+            if not isinstance(raw, dict):
+                raw = {}
+            reply_users = (
+                list(raw["reply_users"])
+                if isinstance(raw.get("reply_users"), list)
+                else []
+            )
+            payload = {
+                "channel_id": channel_id,
+                "ts": ts,
+                "workspace_key": workspace_key or tip_payload.get("workspace_key"),
+                "content_sha256": sha,
+                "edited_ts": sib["edited_ts"],
+                "is_deletion": bool(sib["is_deletion"]),
+                "is_partial": bool(sib["is_partial"]),
+                "source_rank": int(sib["source_rank"] or 0),
+                "user_id": sib["user_id"],
+                "thread_ts": sib["thread_ts"],
+                "subtype": sib["subtype"],
+                "text": sib["text"],
+                "search_text": sib["search_text"],
+                "raw": raw,
+                "source": str(tip_payload.get("source") or "redux.messages"),
+                "reply_count": sib["reply_count"],
+                "latest_reply": sib["latest_reply"],
+                "reply_users": reply_users,
+                "first_seen": sib["first_seen"],
+                "last_seen": live_ls,
+            }
+            self.append_entity_change(
+                hlc=hlc,
+                device_id=device_id,
+                entity="message_version",
+                entity_key=entity_key,
+                payload=payload,
+                commit=False,
+            )
+
     def append_entity_change(
         self,
         *,
@@ -7728,8 +7829,11 @@ class SqliteRepository:
                 else:
                     emit_rc = folded_row["reply_count"]
                     emit_lr = folded_row["latest_reply"]
+                # Pair without users must not resurrect stale raw_json users (R9).
                 if obs_has_users:
                     emit_users = list(obs.reply_users or [])
+                elif obs_has_reply_pair:
+                    emit_users = []
                 else:
                     emit_users = (
                         list(folded_raw["reply_users"])
@@ -7737,7 +7841,7 @@ class SqliteRepository:
                         else []
                     )
                 emit_raw = dict(folded_raw)
-                if obs_has_users:
+                if obs_has_users or obs_has_reply_pair:
                     emit_raw["reply_users"] = emit_users
                 # Folded path must also export subscription flags (R7 #8).
                 if isinstance(obs.raw, dict):
@@ -7802,8 +7906,11 @@ class SqliteRepository:
                     else:
                         emit_rc = stored["reply_count"]
                         emit_lr = stored["latest_reply"]
+                    # Pair without users must not resurrect stale raw_json users (R9).
                     if obs_has_users:
                         emit_users = list(obs.reply_users or [])
+                    elif obs_has_reply_pair:
+                        emit_users = []
                     else:
                         emit_users = (
                             list(stored_raw["reply_users"])
@@ -7811,7 +7918,7 @@ class SqliteRepository:
                             else []
                         )
                     emit_raw = dict(stored_raw)
-                    if obs_has_users:
+                    if obs_has_users or obs_has_reply_pair:
                         emit_raw["reply_users"] = emit_users
                     # Stored raw_json is not refreshed on version updates; copy
                     # incoming subscription flags so peers learn the change (R6).
@@ -7876,6 +7983,18 @@ class SqliteRepository:
                 payload=version_payload,
                 commit=False,
             )
+            # Solo last_seen advances stay unsalted (R8); when a rival version
+            # first appears, export siblings whose live watermark exceeds the
+            # last exported tip so peers converge on the same selection (R9).
+            if inserted_new:
+                self._export_corrective_selection_watermarks(
+                    channel_id=obs.channel_id,
+                    ts=obs.ts,
+                    exclude_sha=target_sha,
+                    device_id=device_id,
+                    hlc=hlc,
+                    workspace_key=obs.workspace_key,
+                )
             if write_sighting:
                 sighting_payload = {
                     "channel_id": obs.channel_id,
