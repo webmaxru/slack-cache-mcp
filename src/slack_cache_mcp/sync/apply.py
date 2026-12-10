@@ -142,13 +142,16 @@ def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> b
     incoming_lr = payload.get("latest_reply")
     local_rc = row["reply_count"]
     local_lr = row["latest_reply"]
-    # Missing↔missing matches; concrete incoming must not be dropped when local
-    # is NULL or differs (metadata upgrades / higher source-rank fills).
-    if incoming_rc is not None:
-        if local_rc is None or int(incoming_rc) != int(local_rc):
+    # When either reply-pair member is supplied, compare both. A null tip on an
+    # incoming (6, None) must not match a stored (6, tip) (issue #25 Copilot R5).
+    if incoming_rc is not None or incoming_lr is not None:
+        local_rc_i = None if local_rc is None else int(local_rc)
+        incoming_rc_i = None if incoming_rc is None else int(incoming_rc)
+        if incoming_rc_i != local_rc_i:
             return False
-    if incoming_lr:
-        if local_lr is None or str(incoming_lr) != str(local_lr):
+        local_lr_s = str(local_lr) if local_lr else None
+        incoming_lr_s = str(incoming_lr) if incoming_lr else None
+        if incoming_lr_s != local_lr_s:
             return False
     # Deletion upgrades must still merge (same content hash is common).
     if bool(payload.get("is_deletion")) and not bool(row["is_deletion"]):
@@ -187,6 +190,23 @@ def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> b
             incoming_ls and not _is_epoch_seen_at(incoming_ls)
         ):
             return False
+    # Newer non-epoch bounds can flip choose_current; force merge+reproject (R5).
+    if (
+        incoming_ls
+        and not _is_epoch_seen_at(incoming_ls)
+        and local_ls
+        and not _is_epoch_seen_at(local_ls)
+        and incoming_ls > local_ls
+    ):
+        return False
+    if (
+        incoming_fs
+        and not _is_epoch_seen_at(incoming_fs)
+        and local_fs
+        and not _is_epoch_seen_at(local_fs)
+        and incoming_fs < local_fs
+    ):
+        return False
     return True
 
 
