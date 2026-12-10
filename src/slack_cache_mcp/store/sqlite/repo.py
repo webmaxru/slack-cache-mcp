@@ -1542,7 +1542,14 @@ class SqliteRepository:
         return changed
 
     def _backfill_ingested_at_v10(self) -> int:
-        """Fill ingested_at from change_log seq / neighbour HLC, else first_seen."""
+        """Fill ingested_at as MIN(local HLC wall time, first_seen seed).
+
+        Walks local message_version change_log in seq order and keeps the
+        earliest wall time (``ingested_at > ?``). P1-4 / issue #25: capture
+        first_seen must not leave a later write-time cursor that hides early
+        history from ``whats_new``. Later v11 rebackfill applies the same MIN
+        with an explicit local-capture filter.
+        """
         # Seed empty ingested_at from first_seen as a baseline.
         self._conn.execute(
             """

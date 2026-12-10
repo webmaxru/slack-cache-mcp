@@ -97,17 +97,18 @@ def _ensure_peer_source(repo: SqliteRepository, device_id: str) -> None:
     ).fetchone()
     if existing is not None:
         return
-    repo._conn.execute(  # noqa: SLF001
-        """
-        INSERT OR IGNORE INTO devices(device_id, label, created_at)
-        VALUES (?, 'peer', datetime('now') || '.000000Z')
-        """,
-        (device_id,),
-    )
     # Avoid full upsert_source commit mid-apply; write directly.
+    # Use the same ISO-8601 ``…T…Z`` stamps as the rest of the store (R16).
     from slack_cache_mcp.store.sqlite.repo import _utc_now
 
     now = _utc_now()
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT OR IGNORE INTO devices(device_id, label, created_at)
+        VALUES (?, 'peer', ?)
+        """,
+        (device_id, now),
+    )
     repo._conn.execute(  # noqa: SLF001
         """
         INSERT OR IGNORE INTO sources(

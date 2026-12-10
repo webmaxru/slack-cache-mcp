@@ -848,6 +848,82 @@ def test_copilot_r2_v6_equal_tip_keeps_higher_rc_on_partial(tmp_path: Path) -> N
     migrated.close()
 
 
+def test_copilot_r16_ingested_at_ignores_kind_peer_hlc(tmp_path: Path) -> None:
+    """Labeled kind='peer' change_log HLCs must not win the v11 MIN walk (R16)."""
+    db = tmp_path / "peer-kind-hlc.db"
+    repo = SqliteRepository(db)
+    _setup(repo)
+    ts = "1795443569.208079"
+    local_iso = "2026-12-08T17:01:00.000000Z"
+    local_hlc = "1796746860000-0-dev1"
+    peer = "01PEERDEVICE00000000000002"
+    repo._conn.execute(  # noqa: SLF001
+        "INSERT INTO devices(device_id, label, created_at) VALUES (?, 'peer', ?)",
+        (peer, local_iso),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO sources(source_id, device_id, kind, path_hint, slack_version,
+                            first_seen, last_seen)
+        VALUES ('peer-kind-src', ?, 'peer', 'peer-sync', NULL, ?, ?)
+        """,
+        (peer, local_iso, local_iso),
+    )
+    obs = _msg("C09J9G50PSQ", ts, "body")
+    repo.ingest_observation(
+        obs,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=local_iso,
+        hlc=local_hlc,
+        ingested_at=local_iso,
+    )
+    early_peer_hlc = "1795773600000-0-" + peer  # ~2026-11-27
+    late_peer_hlc = "1797000000000-0-" + peer  # after local
+    import json
+
+    payload = json.dumps(
+        {
+            "channel_id": "C09J9G50PSQ",
+            "ts": ts,
+            "content_sha256": obs.content_sha256,
+            "text": "body",
+        }
+    )
+    for hlc in (early_peer_hlc, late_peer_hlc):
+        repo._conn.execute(  # noqa: SLF001
+            """
+            INSERT INTO change_log(
+              hlc, device_id, entity, entity_key, op, payload_json, payload_sha256
+            ) VALUES (?, ?, 'message_version', ?, 'upsert', ?, ?)
+            """,
+            (
+                hlc,
+                peer,
+                f"C09J9G50PSQ|{ts}|{obs.content_sha256}",
+                payload,
+                f"peer-{hlc}",
+            ),
+        )
+    repo._conn.execute(  # noqa: SLF001
+        "UPDATE messages SET ingested_at=? WHERE ts=?",
+        (local_iso, ts),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "DELETE FROM meta WHERE key='issue25_observation_integrity_v11'"
+    )
+    repo._conn.commit()  # noqa: SLF001
+    repo.close()
+    migrated = SqliteRepository(db)
+    fixed = migrated._conn.execute(  # noqa: SLF001
+        "SELECT ingested_at FROM messages WHERE ts=?", (ts,)
+    ).fetchone()
+    assert str(fixed["ingested_at"]).startswith("2026-12-08")
+    assert not str(fixed["ingested_at"]).startswith("2026-11-27")
+    migrated.close()
+
+
 def test_copilot_r2_ingested_at_ignores_unlabeled_peer_hlc(tmp_path: Path) -> None:
     """Peer devices without kind='peer' must not backdate local ingested_at."""
     db = tmp_path / "peer-hlc.db"
@@ -4951,4 +5027,50 @@ def test_copilot_r15_coverage_uses_reply_observed_at(
     )
     repo._conn.commit()  # noqa: SLF001
     assert _needs_dated_thread_observation(repo, payload) is False
+    repo.close()
+
+
+def test_copilot_r16_peer_device_uses_iso_created_at(tmp_path: Path) -> None:
+    """Peer device rows must use ISO-8601 created_at, not sqlite datetime('now') (R16)."""
+    repo = SqliteRepository(tmp_path / "r16-peer-iso.db")
+    _setup(repo)
+    ts = "100.000001"
+    obs = _msg("C09J9G50PSQ", ts, "hello")
+    sha = obs.content_sha256
+    apply_change_row(
+        repo,
+        {
+            "device_id": "peer-iso-1",
+            "entity": "message_version",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha}",
+            "op": "upsert",
+            "hlc": "1-0-peer-iso-1",
+            "payload": {
+                "channel_id": "C09J9G50PSQ",
+                "ts": ts,
+                "workspace_key": "T09J9G50P00",
+                "content_sha256": sha,
+                "text": "hello",
+                "search_text": "hello",
+                "raw": dict(obs.raw),
+                "source": "redux.messages",
+                "source_rank": 80,
+                "is_partial": False,
+                "is_deletion": False,
+                "user_id": "U1",
+                "first_seen": "2026-12-01T01:00:00.000000Z",
+                "last_seen": "2026-12-01T01:00:00.000000Z",
+            },
+        },
+        record_outbox=False,
+    )
+    row = repo._conn.execute(  # noqa: SLF001
+        "SELECT created_at FROM devices WHERE device_id=?",
+        ("peer-iso-1",),
+    ).fetchone()
+    assert row is not None
+    created = str(row["created_at"])
+    assert "T" in created
+    assert created.endswith("Z")
+    assert " " not in created.split("T")[0]
     repo.close()
