@@ -1675,19 +1675,16 @@ class SqliteRepository:
         """
         deleted = 0
         touched: set[tuple[str, str]] = set()
+        cleared_by_thread: dict[tuple[str, str], set[str]] = {}
 
         def _delete_rows(rows: list[Any]) -> None:
             nonlocal deleted
-            victims = {
-                (
-                    str(r["channel_id"]),
-                    str(r["thread_ts"]),
-                    str(r["observed_at"]),
-                    str(r["source"]),
-                )
-                for r in rows
-            }
-            for channel_id, thread_ts, observed_at, source in victims:
+            for r in rows:
+                channel_id = str(r["channel_id"])
+                thread_ts = str(r["thread_ts"])
+                observed_at = str(r["observed_at"])
+                source = str(r["source"])
+                lr = r["latest_reply"]
                 self._conn.execute(
                     """
                     DELETE FROM thread_observation_sightings
@@ -1704,10 +1701,14 @@ class SqliteRepository:
                 )
                 deleted += int(cur.rowcount or 0)
                 touched.add((channel_id, thread_ts))
+                if lr:
+                    cleared_by_thread.setdefault((channel_id, thread_ts), set()).add(
+                        str(lr)
+                    )
 
         lag_rows = self._conn.execute(
             """
-            SELECT o.channel_id, o.thread_ts, o.observed_at, o.source
+            SELECT o.channel_id, o.thread_ts, o.observed_at, o.source, o.latest_reply
             FROM thread_observations o
             JOIN threads t ON t.channel_id=o.channel_id AND t.thread_ts=o.thread_ts
             WHERE t.coverage_state='complete'
@@ -1726,7 +1727,7 @@ class SqliteRepository:
         _delete_rows(lag_rows)
         chimera_rows = self._conn.execute(
             """
-            SELECT o.channel_id, o.thread_ts, o.observed_at, o.source
+            SELECT o.channel_id, o.thread_ts, o.observed_at, o.source, o.latest_reply
             FROM thread_observations o
             JOIN threads t ON t.channel_id=o.channel_id AND t.thread_ts=o.thread_ts
             WHERE t.coverage_state='complete'
@@ -1743,7 +1744,12 @@ class SqliteRepository:
         ).fetchall()
         _delete_rows(chimera_rows)
         for channel_id, thread_ts in touched:
-            self._reresolve_thread_reply_meta(channel_id, thread_ts, cleanup=True)
+            self._reresolve_thread_reply_meta(
+                channel_id,
+                thread_ts,
+                cleanup=True,
+                cleared_tips=cleared_by_thread.get((channel_id, thread_ts)),
+            )
         return deleted
 
     def _migrate_issue25_schema(self) -> None:
@@ -1800,19 +1806,16 @@ class SqliteRepository:
         """
         deleted = 0
         touched: set[tuple[str, str]] = set()
+        cleared_by_thread: dict[tuple[str, str], set[str]] = {}
 
         def _delete_rows(rows: list[Any]) -> None:
             nonlocal deleted
-            victims = {
-                (
-                    str(r["channel_id"]),
-                    str(r["thread_ts"]),
-                    str(r["observed_at"]),
-                    str(r["source"]),
-                )
-                for r in rows
-            }
-            for channel_id, thread_ts, observed_at, source in victims:
+            for r in rows:
+                channel_id = str(r["channel_id"])
+                thread_ts = str(r["thread_ts"])
+                observed_at = str(r["observed_at"])
+                source = str(r["source"])
+                lr = r["latest_reply"]
                 self._conn.execute(
                     """
                     DELETE FROM thread_observation_sightings
@@ -1829,11 +1832,15 @@ class SqliteRepository:
                 )
                 deleted += int(cur.rowcount or 0)
                 touched.add((channel_id, thread_ts))
+                if lr:
+                    cleared_by_thread.setdefault((channel_id, thread_ts), set()).add(
+                        str(lr)
+                    )
 
         # Lag: live replies only (deleted archived replies must not inflate lag).
         lag_rows = self._conn.execute(
             """
-            SELECT o.channel_id, o.thread_ts, o.observed_at, o.source
+            SELECT o.channel_id, o.thread_ts, o.observed_at, o.source, o.latest_reply
             FROM thread_observations o
             JOIN threads t ON t.channel_id=o.channel_id AND t.thread_ts=o.thread_ts
             WHERE t.coverage_state='complete'
@@ -1854,7 +1861,7 @@ class SqliteRepository:
         # pre-deletion (rc, tip) is not deleted when live count alone is lower.
         chimera_rows = self._conn.execute(
             """
-            SELECT o.channel_id, o.thread_ts, o.observed_at, o.source
+            SELECT o.channel_id, o.thread_ts, o.observed_at, o.source, o.latest_reply
             FROM thread_observations o
             JOIN threads t ON t.channel_id=o.channel_id AND t.thread_ts=o.thread_ts
             WHERE t.coverage_state='complete'
@@ -1877,7 +1884,12 @@ class SqliteRepository:
         # complete-thread evidence (issue #25 Copilot R4).
 
         for channel_id, thread_ts in touched:
-            self._reresolve_thread_reply_meta(channel_id, thread_ts, cleanup=True)
+            self._reresolve_thread_reply_meta(
+                channel_id,
+                thread_ts,
+                cleanup=True,
+                cleared_tips=cleared_by_thread.get((channel_id, thread_ts)),
+            )
         return deleted
 
     def _rebackfill_ingested_at_min_v11(self) -> int:
@@ -5195,87 +5207,77 @@ class SqliteRepository:
                             """,
                             (channel_id, ts, this_sha),
                         ).fetchone()
-                        # No local competitor: still sync an *advanced* last_seen
-                        # so a peer that knows a tied rival can converge (R7 #2).
-                        # Same stamp must not mint a salted duplicate of the tip.
+                        # Solo versions: do not salt every full-capture restamp —
+                        # that restores message×cycle outbox growth (R8 #2).
+                        # Winner-changing updates need a local rival (below).
                         if other is None:
+                            return False
+                        ver_rows = self._conn.execute(
+                            """
+                            SELECT content_sha256, edited_ts, is_partial,
+                                   is_deletion, source_rank, last_seen,
+                                   text, search_text, user_id, thread_ts,
+                                   subtype
+                            FROM message_versions
+                            WHERE channel_id=? AND ts=?
+                            """,
+                            (channel_id, ts),
+                        ).fetchall()
+
+                        def _candidates(this_ls: str) -> list[VersionCandidate]:
+                            return [
+                                VersionCandidate(
+                                    channel_id=channel_id,
+                                    ts=ts,
+                                    content_sha256=str(vr["content_sha256"]),
+                                    edited_ts=vr["edited_ts"],
+                                    is_partial=bool(vr["is_partial"]),
+                                    is_deletion=bool(vr["is_deletion"]),
+                                    source_rank=int(vr["source_rank"] or 0),
+                                    last_seen=(
+                                        this_ls
+                                        if str(vr["content_sha256"]) == this_sha
+                                        else str(vr["last_seen"] or "")
+                                    ),
+                                    text=str(vr["text"] or ""),
+                                    search_text=str(vr["search_text"] or ""),
+                                    user_id=vr["user_id"],
+                                    thread_ts=vr["thread_ts"],
+                                    subtype=vr["subtype"],
+                                )
+                                for vr in ver_rows
+                            ]
+
+                        chosen_new = choose_current(_candidates(incoming_ls))
+                        if (
+                            chosen_new is None
+                            or chosen_new.content_sha256 != this_sha
+                        ):
+                            pass
+                        else:
+                            # Compare against last *exported* watermark from
+                            # change_log tip — ingest_observation may already
+                            # have overwritten message_versions.last_seen (R8).
                             try:
                                 tip_payload = json.loads(
                                     latest_row["payload_json"] or "{}"
                                 )
                             except (TypeError, json.JSONDecodeError):
                                 tip_payload = {}
-                            tip_ls = (
+                            old_ls = (
                                 str(tip_payload.get("last_seen") or "")
                                 if isinstance(tip_payload, dict)
                                 else ""
                             )
-                            if tip_ls and incoming_ls <= tip_ls:
+                            chosen_old = choose_current(_candidates(old_ls))
+                            if (
+                                chosen_old is not None
+                                and chosen_old.content_sha256 == this_sha
+                            ):
                                 return False
                             sha = hashlib.sha256(
                                 f"{sha}|ls|{incoming_ls}".encode()
                             ).hexdigest()
-                        else:
-                            ver_rows = self._conn.execute(
-                                """
-                                SELECT content_sha256, edited_ts, is_partial,
-                                       is_deletion, source_rank, last_seen,
-                                       text, search_text, user_id, thread_ts,
-                                       subtype
-                                FROM message_versions
-                                WHERE channel_id=? AND ts=?
-                                """,
-                                (channel_id, ts),
-                            ).fetchall()
-
-                            def _candidates(this_ls: str) -> list[VersionCandidate]:
-                                return [
-                                    VersionCandidate(
-                                        channel_id=channel_id,
-                                        ts=ts,
-                                        content_sha256=str(vr["content_sha256"]),
-                                        edited_ts=vr["edited_ts"],
-                                        is_partial=bool(vr["is_partial"]),
-                                        is_deletion=bool(vr["is_deletion"]),
-                                        source_rank=int(vr["source_rank"] or 0),
-                                        last_seen=(
-                                            this_ls
-                                            if str(vr["content_sha256"]) == this_sha
-                                            else str(vr["last_seen"] or "")
-                                        ),
-                                        text=str(vr["text"] or ""),
-                                        search_text=str(vr["search_text"] or ""),
-                                        user_id=vr["user_id"],
-                                        thread_ts=vr["thread_ts"],
-                                        subtype=vr["subtype"],
-                                    )
-                                    for vr in ver_rows
-                                ]
-
-                            chosen_new = choose_current(_candidates(incoming_ls))
-                            if (
-                                chosen_new is None
-                                or chosen_new.content_sha256 != this_sha
-                            ):
-                                pass
-                            else:
-                                # Skip when the version already wins without the
-                                # new last_seen (ordinary edit / rank) — avoid
-                                # salting every idle live capture (R7 #7).
-                                old_ls = ""
-                                for vr in ver_rows:
-                                    if str(vr["content_sha256"]) == this_sha:
-                                        old_ls = str(vr["last_seen"] or "")
-                                        break
-                                chosen_old = choose_current(_candidates(old_ls))
-                                if (
-                                    chosen_old is not None
-                                    and chosen_old.content_sha256 == this_sha
-                                ):
-                                    return False
-                                sha = hashlib.sha256(
-                                    f"{sha}|ls|{incoming_ls}".encode()
-                                ).hexdigest()
                 else:
                     hist = self._conn.execute(
                         """
@@ -7078,13 +7080,18 @@ class SqliteRepository:
             self._reresolve_thread_reply_meta(channel_id, thread_ts)
 
     def _reresolve_thread_reply_meta(
-        self, channel_id: str, thread_ts: str, *, cleanup: bool = False
+        self,
+        channel_id: str,
+        thread_ts: str,
+        *,
+        cleanup: bool = False,
+        cleared_tips: set[str] | None = None,
     ) -> None:
         """Re-resolve reply_count_reported / last_reply / users from observations.
 
-        ``cleanup=True`` rebuilds tip strictly from surviving observations and
-        captured replies (lag/chimera deletes). Normal resolution preserves a
-        provisional tip seeded without an observation (issue #25 Copilot R6).
+        ``cleanup=True`` rebuilds tip from surviving observations and captured
+        replies after lag/chimera deletes. Provisional peer tips are still kept
+        unless they match a just-deleted observation tip (issue #25 Copilot R8).
         """
         prev = self._conn.execute(
             """
@@ -7174,16 +7181,23 @@ class SqliteRepository:
             or (cap_tip and _ts_num(cap_tip) > _ts_num(str(max_latest)))
         ):
             max_latest = cap_tip
-        # Normal resolution: keep the greater of previous provisional tip and
-        # recomputed tip so an undated peer tip is not clobbered by an older
-        # dated observation/captured tip (R6/R7). Cleanup rebuilds strictly.
-        if not cleanup:
-            prev_tip = prev["last_reply_ts"]
-            if prev_tip and (
-                max_latest is None
-                or max_latest == ""
-                or _ts_num(str(prev_tip)) > _ts_num(str(max_latest))
+        # Keep the greater of previous provisional tip and recomputed tip so an
+        # undated peer tip is not clobbered by an older dated tip (R6/R7). On
+        # cleanup, still keep it unless it matches a just-deleted observation
+        # tip (R8 #4).
+        prev_tip = prev["last_reply_ts"]
+        if prev_tip and (
+            max_latest is None
+            or max_latest == ""
+            or _ts_num(str(prev_tip)) > _ts_num(str(max_latest))
+        ):
+            if (
+                cleanup
+                and cleared_tips is not None
+                and str(prev_tip) in cleared_tips
             ):
+                pass
+            else:
                 max_latest = str(prev_tip)
 
         winner: sqlite3.Row | None = None
