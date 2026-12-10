@@ -6860,16 +6860,32 @@ class SqliteRepository:
             return False
         thr = self._conn.execute(
             """
-            SELECT coverage_state FROM threads
+            SELECT replies_captured, coverage_state FROM threads
             WHERE channel_id=? AND thread_ts=?
             """,
             (channel_id, thread_ts),
         ).fetchone()
+        captured = int(thr["replies_captured"] or 0) if thr else 0
         coverage_state = str(thr["coverage_state"] or "") if thr else ""
-        # An older higher raw count for the same tip is not proof of captured-
-        # floor leakage: after an uncaptured non-latest reply is deleted,
-        # (4, same_tip) following (5, tip) is genuine. Floor / derived sources
-        # already bypass this helper via the early return above (R6).
+        # Captured-floor leakage: rc==captured while a higher reported count
+        # exists for a *strictly newer* tip. Same-tip decreases after an
+        # uncaptured non-latest reply is deleted are genuine (R5/R6).
+        if captured > 0 and int(reply_count) == captured and latest_reply:
+            higher = self._conn.execute(
+                """
+                SELECT 1 FROM thread_observations
+                WHERE channel_id=? AND thread_ts=?
+                  AND source NOT IN ('captured_floor','recovered_backup')
+                  AND source NOT LIKE 'derived.%'
+                  AND reply_count > ?
+                  AND latest_reply IS NOT NULL
+                  AND CAST(latest_reply AS REAL) > CAST(? AS REAL)
+                LIMIT 1
+                """,
+                (channel_id, thread_ts, int(reply_count), latest_reply),
+            ).fetchone()
+            if higher is not None:
+                return True
         if not latest_reply:
             return False
         # Lag uses live (non-deleted) replies only.
