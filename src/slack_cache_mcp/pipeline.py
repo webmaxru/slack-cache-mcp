@@ -206,16 +206,19 @@ def _idb_record_generation_id(
     key: str,
     seq: int | None,
     payload_fp: str = "",
+    source_id: str = "",
 ) -> str:
     """Stable identity for one IndexedDB value generation (issue #29).
 
-    LevelDB ``seq`` uniquely identifies a generation of a key. Database / store /
-    key disambiguate seq-less backends; ``payload_fp`` is a last-resort salt when
-    seq is missing so distinct values still diverge.
+    LevelDB ``seq`` uniquely identifies a generation of a key. ``source_id``
+    scopes the id to a Slack profile/device so independent caches that happen
+    to share database/store/key/seq do not collide. When ``seq`` is missing
+    (SQLite IDB / sidecars), ``payload_fp`` salts the id so distinct values
+    diverge — callers must pass ``seq=None`` (not ``0``) in that case.
     """
     seq_part = str(int(seq)) if seq is not None else "none"
-    base = f"{database}\0{store}\0{key}\0{seq_part}"
-    if seq is None and payload_fp:
+    base = f"{source_id}\0{database}\0{store}\0{key}\0{seq_part}"
+    if seq is None:
         base = f"{base}\0{payload_fp}"
     return hashlib.sha256(base.encode("utf-8")).hexdigest()[:32]
 
@@ -688,14 +691,16 @@ def _ingest_profile(
                     hist_seen = _ordered_seen_at(seen_at, dense_rank)
                     # Stable across re-harvests of the same LevelDB generation so
                     # observation runs merge without new µs watermarks (issue #29).
+                    # Pass seq=None (not 0) when missing so payload_fp salts.
                     hist_gen_id = _idb_record_generation_id(
                         database=str(rec.database or ""),
                         store=str(rec.store or ""),
                         key=str(rec.key or ""),
-                        seq=int(rec.seq) if rec.seq is not None else idb_seq,
+                        seq=int(rec.seq) if rec.seq is not None else None,
                         payload_fp=(
                             _state_sha(payload) if isinstance(payload, dict) else ""
                         ),
+                        source_id=source_id,
                     )
                     if kind == "message":
                         cid = payload.get("channel")

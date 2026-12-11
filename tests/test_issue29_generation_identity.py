@@ -90,17 +90,58 @@ def test_schema_v12_has_generation_id_column(tmp_path: Path) -> None:
 
 def test_idb_record_generation_id_stable_and_distinct() -> None:
     a = _idb_record_generation_id(
-        database="redux", store="state", key="k1", seq=10, payload_fp="aaa"
+        database="redux",
+        store="state",
+        key="k1",
+        seq=10,
+        payload_fp="aaa",
+        source_id="srcA",
     )
     b = _idb_record_generation_id(
-        database="redux", store="state", key="k1", seq=10, payload_fp="bbb"
+        database="redux",
+        store="state",
+        key="k1",
+        seq=10,
+        payload_fp="bbb",
+        source_id="srcA",
     )
     c = _idb_record_generation_id(
-        database="redux", store="state", key="k1", seq=20, payload_fp="aaa"
+        database="redux",
+        store="state",
+        key="k1",
+        seq=20,
+        payload_fp="aaa",
+        source_id="srcA",
     )
     assert a == b  # seq present → payload ignored
     assert a != c
     assert len(a) == 32
+    # Seq-less: payload must diverge (Copilot R1 #1).
+    s1 = _idb_record_generation_id(
+        database="redux", store="state", key="k1", seq=None, payload_fp="aaa"
+    )
+    s2 = _idb_record_generation_id(
+        database="redux", store="state", key="k1", seq=None, payload_fp="bbb"
+    )
+    assert s1 != s2
+    # Passing 0 must not be treated as seq-less.
+    z0 = _idb_record_generation_id(
+        database="redux", store="state", key="k1", seq=0, payload_fp="aaa"
+    )
+    z0b = _idb_record_generation_id(
+        database="redux", store="state", key="k1", seq=0, payload_fp="bbb"
+    )
+    assert z0 == z0b
+    # Profile scope (Copilot R1 #2).
+    other = _idb_record_generation_id(
+        database="redux",
+        store="state",
+        key="k1",
+        seq=10,
+        payload_fp="aaa",
+        source_id="srcB",
+    )
+    assert a != other
 
 
 def test_rehharvest_same_generation_aba_does_not_inflate(tmp_path: Path) -> None:
@@ -171,12 +212,16 @@ def test_rehharvest_same_generation_aba_does_not_inflate(tmp_path: Path) -> None
     repo.close()
 
 
-def test_legacy_null_generation_claimed_on_first_ident_harvest(tmp_path: Path) -> None:
-    """Pre-v12 ABA rows (NULL generation_id) are claimed, not duplicated."""
-    repo = SqliteRepository(tmp_path / "legacy.db")
+def test_legacy_ab_does_not_claim_compacted_a_as_new_a(tmp_path: Path) -> None:
+    """Genuine new A after legacy A→B must insert A→B→A (Copilot R1 #3).
+
+    Greedy NULL-gen claim would wrongly stamp the old A with the new
+    generation when the old IDB record was compacted away.
+    """
+    repo = SqliteRepository(tmp_path / "legacy-ab.db")
     _setup(repo)
     tts = "200.000001"
-    # Simulate pre-v12 harvest without generation_id.
+    # Pre-v12 A→B without generation_id (A's IDB record later compacted).
     repo._upsert_thread_reply_observation(  # noqa: SLF001
         channel_id="C09J9G50PSQ",
         thread_ts=tts,
@@ -197,22 +242,8 @@ def test_legacy_null_generation_claimed_on_first_ident_harvest(tmp_path: Path) -
         source="idb.leveldb.historical",
         hlc="2-0-dev1",
     )
-    repo._upsert_thread_reply_observation(  # noqa: SLF001
-        channel_id="C09J9G50PSQ",
-        thread_ts=tts,
-        seen_at="2026-12-01T01:00:00.000003Z",
-        reply_count=3,
-        latest_reply="10.0",
-        reply_users=None,
-        source="idb.leveldb.historical",
-        hlc="3-0-dev1",
-    )
-    assert _obs_count(repo, tts) == 3
-    assert all(g is None for _, _, g in _obs_runs(repo, tts))
-
-    g_a1 = "gen-a1-legacy-claim000000000001"
-    g_b = "gen-b-legacy-claim00000000000002"
-    g_a2 = "gen-a2-legacy-claim000000000003"
+    assert _obs_count(repo, tts) == 2
+    g_new_a = "gen-new-a-after-compact000000001"
     repo._upsert_thread_reply_observation(  # noqa: SLF001
         channel_id="C09J9G50PSQ",
         thread_ts=tts,
@@ -221,34 +252,70 @@ def test_legacy_null_generation_claimed_on_first_ident_harvest(tmp_path: Path) -
         latest_reply="10.0",
         reply_users=None,
         source="idb.leveldb.historical",
-        hlc="4-0-dev1",
-        generation_id=g_a1,
-    )
-    repo._upsert_thread_reply_observation(  # noqa: SLF001
-        channel_id="C09J9G50PSQ",
-        thread_ts=tts,
-        seen_at="2026-12-08T16:28:46.000002Z",
-        reply_count=4,
-        latest_reply="20.0",
-        reply_users=None,
-        source="idb.leveldb.historical",
-        hlc="5-0-dev1",
-        generation_id=g_b,
-    )
-    repo._upsert_thread_reply_observation(  # noqa: SLF001
-        channel_id="C09J9G50PSQ",
-        thread_ts=tts,
-        seen_at="2026-12-08T16:28:46.000003Z",
-        reply_count=3,
-        latest_reply="10.0",
-        reply_users=None,
-        source="idb.leveldb.historical",
-        hlc="6-0-dev1",
-        generation_id=g_a2,
+        hlc="3-0-dev1",
+        generation_id=g_new_a,
     )
     assert _obs_count(repo, tts) == 3
-    gens = [g for _, _, g in _obs_runs(repo, tts)]
-    assert gens == [g_a1, g_b, g_a2]
+    runs = _obs_runs(repo, tts)
+    assert [r[:2] for r in runs] == [(3, "10.0"), (4, "20.0"), (3, "10.0")]
+    assert runs[0][2] is None  # legacy A untouched
+    assert runs[2][2] == g_new_a
+    repo.close()
+
+
+def test_split_preserves_covering_generation_id(tmp_path: Path) -> None:
+    """Delayed mid-window change keeps covering gen on fragments (Copilot R1 #4)."""
+    repo = SqliteRepository(tmp_path / "split-gen.db")
+    _setup(repo)
+    tts = "250.000001"
+    g_cover = "gen-cover-split-preserve00000001"
+    g_mid = "gen-mid-split-new000000000002"
+    src = "redux.messages"
+    # Multi-sighting covering run [T1, T3] with generation_id.
+    repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        reply_count=3,
+        latest_reply="10.0",
+        reply_users_json=None,
+        observed_at="2026-12-01T01:00:00.000001Z",
+        source=src,
+        generation_id=g_cover,
+    )
+    repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        reply_count=3,
+        latest_reply="10.0",
+        reply_users_json=None,
+        observed_at="2026-12-01T03:00:00.000001Z",
+        source=src,
+        generation_id=g_cover,
+    )
+    # Delayed different sig at T2 splits the covering run.
+    repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        reply_count=4,
+        latest_reply="20.0",
+        reply_users_json=None,
+        observed_at="2026-12-01T02:00:00.000001Z",
+        source=src,
+        generation_id=g_mid,
+    )
+    rows = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT reply_count, latest_reply, generation_id, observed_at
+        FROM thread_observations
+        WHERE channel_id=? AND thread_ts=? AND source=?
+        ORDER BY observed_at ASC
+        """,
+        ("C09J9G50PSQ", tts, src),
+    ).fetchall()
+    assert len(rows) == 3
+    assert int(rows[0]["reply_count"]) == 3 and rows[0]["generation_id"] == g_cover
+    assert int(rows[1]["reply_count"]) == 4 and rows[1]["generation_id"] == g_mid
+    assert int(rows[2]["reply_count"]) == 3 and rows[2]["generation_id"] == g_cover
     repo.close()
 
 
