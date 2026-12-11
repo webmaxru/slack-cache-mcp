@@ -186,21 +186,12 @@ def _decode_ts_cursor(cursor: str) -> str:
 
 
 def _raw_has_blocks_or_files(raw_json: str | None) -> bool:
-    if not raw_json:
-        return False
-    try:
-        obj = json.loads(raw_json)
-    except (TypeError, json.JSONDecodeError):
-        return False
-    if not isinstance(obj, dict):
-        return False
+    obj = _loads_dict(raw_json)
     files = obj.get("files")
     if isinstance(files, list) and any(isinstance(f, dict) and f.get("id") for f in files):
         return True
     blocks = obj.get("blocks")
-    if isinstance(blocks, list) and blocks:
-        return True
-    return False
+    return isinstance(blocks, list) and bool(blocks)
 
 
 def _parse_reply_users_json(raw: str | None) -> list[str]:
