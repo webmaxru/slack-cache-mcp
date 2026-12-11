@@ -5287,6 +5287,8 @@ class SqliteRepository:
         if not isinstance(clean, dict):
             raise TypeError("change_log payload must sanitize to a dict")
         # Identity excludes volatile watermarks / __meta__ / source flips (issue #25 P1-2).
+        # Sighting last_seen stays volatile by design (R1-11 / R20 #11 decline):
+        # salting advances would restore message×cycle outbox growth.
         sha = _payload_sha256(clean)
         # A→B→A returns: salt the first time a prior identity comes back after an
         # intervening fact. Replays of an already-completed return (common on
@@ -5328,7 +5330,8 @@ class SqliteRepository:
                     return {k: v for k, v in d.items() if k != "reply_observation"}
 
                 # Presence/body-only empty reply_observed_at must not identity-
-                # downgrade a dated tip into a new outbox row (R19 #5).
+                # downgrade a dated tip (R19 #5). Preserve tip eligibility so
+                # selection-watermark advances still salt when rivals exist (R20 #2).
                 if (
                     entity == "message_version"
                     and latest_id is not None
@@ -5336,7 +5339,22 @@ class SqliteRepository:
                     and bool(latest_id.get("reply_observation"))
                     and not bool(clean_id.get("reply_observation"))
                 ):
-                    return False
+                    try:
+                        tip_payload = json.loads(
+                            latest_row["payload_json"] or "{}"
+                        )
+                    except (TypeError, json.JSONDecodeError):
+                        tip_payload = {}
+                    tip_roa = (
+                        str(tip_payload.get("reply_observed_at") or "")
+                        if isinstance(tip_payload, dict)
+                        else ""
+                    )
+                    if tip_roa:
+                        clean = dict(clean)
+                        clean["reply_observed_at"] = tip_roa
+                        sha = _payload_sha256(clean)
+                        clean_id = _canonical_identity(clean)
                 if latest_id == clean_id and entity != "message_version":
                     # Directory identical tip: drop watermark-only restamps.
                     # Capture cycles refresh last_seen every run (R14 #7);
@@ -7063,12 +7081,22 @@ class SqliteRepository:
         if live:
             candidates.append(live)
         if mv_ls:
-            # Drop MV when it is exactly a historical harvest stamp: above live
-            # when live exists, or any hist_max match when historical-only
-            # (peer sighting merge can inflate MV without a live row) (R15 #2).
+            # Drop MV when it is not attested by a live sighting and sits above
+            # the live watermark while historical sightings exist. Matching only
+            # the current hist max fails after re-harvest overwrites that stamp
+            # (R15 #2 / R20 #4).
+            live_hit = self._conn.execute(
+                """
+                SELECT 1 FROM message_sightings
+                WHERE channel_id=? AND ts=? AND content_sha256=?
+                  AND source NOT LIKE '%historical%' AND last_seen=?
+                LIMIT 1
+                """,
+                (channel_id, ts, content_sha256, mv_ls),
+            ).fetchone()
             inflated = bool(
                 hist_max
-                and mv_ls == hist_max
+                and live_hit is None
                 and (not live or mv_ls > live)
             )
             if not inflated:
@@ -7754,6 +7782,18 @@ class SqliteRepository:
         folded_row: sqlite3.Row | None = None
         inserted_new = existed is None
         freeze_last_seen = hist_obs or (presence_only and not inserted_new)
+        # Snapshot pre-update quality so presence-only can still export upgrades
+        # after MAX/MIN writes (R20 #5).
+        prior_quality: sqlite3.Row | None = None
+        if existed is not None:
+            prior_quality = self._conn.execute(
+                """
+                SELECT source_rank, is_partial, is_deletion, raw_json
+                FROM message_versions
+                WHERE channel_id=? AND ts=? AND content_sha256=?
+                """,
+                (obs.channel_id, obs.ts, target_sha),
+            ).fetchone()
         # Normalize zero+evidence as unknown before lag validation — matches
         # _upsert_thread_reply_observation so (0, later_tip) is not rejected as
         # lag while the observation path would accept it (R13 #5).
@@ -7793,8 +7833,8 @@ class SqliteRepository:
             obs_fids = _msg_file_ids(obs.raw)
             existing_rows = self._conn.execute(
                 """
-                SELECT content_sha256, source_rank, is_partial, raw_json,
-                       first_seen, last_seen
+                SELECT content_sha256, source_rank, is_partial, is_deletion,
+                       raw_json, first_seen, last_seen
                 FROM message_versions
                 WHERE channel_id=? AND ts=?
                 """,
@@ -7891,6 +7931,7 @@ class SqliteRepository:
                     (target_sha, obs.channel_id, obs.ts, old_sha),
                 )
                 inserted_new = False
+                prior_quality = unfiled_match
             elif not obs_fids and filed_matches:
                 # Folding onto an existing filed version (R19 #3).
                 if presence_only:
@@ -7904,6 +7945,7 @@ class SqliteRepository:
                     ),
                 )
                 target_sha = str(best_filed["content_sha256"])
+                prior_quality = best_filed
                 self.record_content_sha_alias(
                     obs.channel_id, obs.ts, obs.content_sha256, target_sha
                 )
@@ -8062,40 +8104,102 @@ class SqliteRepository:
                 list(obs.reply_users or []),
             )
         if write_sighting:
-            # Always advance sighting last_seen for capture provenance / get_message
-            # (R19 #4). Selection salt is bounded by skipping presence-only version
-            # exports below and freezing MV.last_seen (R18 #1).
-            self._conn.execute(
-                """
-                INSERT INTO message_sightings(
-                  channel_id, ts, content_sha256, device_id, source,
-                  first_seen, last_seen, sightings, first_snapshot_id,
-                  last_snapshot_id, last_state_sha256, ingested_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-                ON CONFLICT(channel_id, ts, content_sha256, device_id, source)
-                DO UPDATE SET
-                  last_seen=excluded.last_seen,
-                  sightings=message_sightings.sightings + 1,
-                  last_snapshot_id=excluded.last_snapshot_id,
-                  last_state_sha256=excluded.last_state_sha256
-                """,
-                (
-                    obs.channel_id,
-                    obs.ts,
-                    target_sha,
-                    device_id,
-                    obs.source,
-                    seen_at,
-                    seen_at,
-                    snapshot_id,
-                    snapshot_id,
-                    state_sha256,
-                    write_time,
-                ),
-            )
+            # Presence-only: advance snapshot/ingested provenance but not
+            # last_seen, so live_selection / choose_current stay frozen (R20 #3).
+            # Full captures advance last_seen as before.
+            if presence_only and not inserted_new:
+                self._conn.execute(
+                    """
+                    INSERT INTO message_sightings(
+                      channel_id, ts, content_sha256, device_id, source,
+                      first_seen, last_seen, sightings, first_snapshot_id,
+                      last_snapshot_id, last_state_sha256, ingested_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                    ON CONFLICT(channel_id, ts, content_sha256, device_id, source)
+                    DO UPDATE SET
+                      sightings=message_sightings.sightings + 1,
+                      last_snapshot_id=excluded.last_snapshot_id,
+                      last_state_sha256=excluded.last_state_sha256,
+                      ingested_at=excluded.ingested_at
+                    """,
+                    (
+                        obs.channel_id,
+                        obs.ts,
+                        target_sha,
+                        device_id,
+                        obs.source,
+                        seen_at,
+                        seen_at,
+                        snapshot_id,
+                        snapshot_id,
+                        state_sha256,
+                        write_time,
+                    ),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO message_sightings(
+                      channel_id, ts, content_sha256, device_id, source,
+                      first_seen, last_seen, sightings, first_snapshot_id,
+                      last_snapshot_id, last_state_sha256, ingested_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                    ON CONFLICT(channel_id, ts, content_sha256, device_id, source)
+                    DO UPDATE SET
+                      last_seen=excluded.last_seen,
+                      sightings=message_sightings.sightings + 1,
+                      last_snapshot_id=excluded.last_snapshot_id,
+                      last_state_sha256=excluded.last_state_sha256,
+                      ingested_at=excluded.ingested_at
+                    """,
+                    (
+                        obs.channel_id,
+                        obs.ts,
+                        target_sha,
+                        device_id,
+                        obs.source,
+                        seen_at,
+                        seen_at,
+                        snapshot_id,
+                        snapshot_id,
+                        state_sha256,
+                        write_time,
+                    ),
+                )
+        presence_skip_export = False
         if write_change_log and presence_only and not inserted_new:
-            # Presence restamp: sightings only — no version outbox growth from
-            # eligibility downgrades or selection restamps (R18 #1 / R19 #4/#5).
+            # Suppress unchanged presence restamps only — still export stable
+            # metadata upgrades (rank / partial→complete / deletion) (R20 #5).
+            # Compare against pre-update quality (MAX already applied above).
+            quality_upgrade = False
+            if prior_quality is not None:
+                if int(obs.source_rank or 0) > int(prior_quality["source_rank"] or 0):
+                    quality_upgrade = True
+                if bool(obs.is_deletion) and not bool(prior_quality["is_deletion"]):
+                    quality_upgrade = True
+                if bool(prior_quality["is_partial"]) and not bool(obs.is_partial):
+                    quality_upgrade = True
+                try:
+                    stored_raw = json.loads(prior_quality["raw_json"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    stored_raw = {}
+                if isinstance(stored_raw, dict) and isinstance(obs.raw, dict):
+
+                    def _file_ids(raw: dict[str, Any]) -> set[str]:
+                        ids: set[str] = set()
+                        for f in raw.get("files") or []:
+                            if isinstance(f, dict):
+                                fid = f.get("id")
+                                if fid:
+                                    ids.add(str(fid))
+                            elif isinstance(f, str) and f:
+                                ids.add(f)
+                        return ids
+
+                    if _file_ids(obs.raw) - _file_ids(stored_raw):
+                        quality_upgrade = True
+            presence_skip_export = not quality_upgrade
+        if write_change_log and presence_skip_export:
             pass
         elif write_change_log:
             # P1-2: emit message_version on new insert *and* on reply-meta /
@@ -8395,6 +8499,11 @@ class SqliteRepository:
             or obs.reply_count is not None
             or obs.latest_reply is not None
             or obs.reply_users
+            # Subscription-only roots may lack thread_ts / reply meta (R20 #10).
+            or (
+                isinstance(obs.raw, dict)
+                and ("subscribed" in obs.raw or "_subscribed" in obs.raw)
+            )
         ):
             self._upsert_thread_reply_observation(
                 channel_id=obs.channel_id,
@@ -8434,6 +8543,8 @@ class SqliteRepository:
         ).fetchall()
         if not rows:
             return None
+        # Solo versions have no rival — skip live_selection queries (R20 #9).
+        multi = len(rows) > 1
         versions = [
             VersionCandidate(
                 channel_id=r["channel_id"],
@@ -8444,12 +8555,16 @@ class SqliteRepository:
                 is_deletion=bool(r["is_deletion"]),
                 source_rank=r["source_rank"],
                 last_seen=(
-                    self.live_selection_last_seen(
-                        str(r["channel_id"]),
-                        str(r["ts"]),
-                        str(r["content_sha256"]),
+                    (
+                        self.live_selection_last_seen(
+                            str(r["channel_id"]),
+                            str(r["ts"]),
+                            str(r["content_sha256"]),
+                        )
+                        or str(r["last_seen"] or "")
                     )
-                    or str(r["last_seen"] or "")
+                    if multi
+                    else str(r["last_seen"] or "")
                 ),
                 text=r["text"],
                 search_text=r["search_text"],

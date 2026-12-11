@@ -4971,12 +4971,13 @@ def test_copilot_r15_body_only_suppresses_reply_observation_export(
             (f"C09J9G50PSQ|{ts}|{sha}",),
         ).fetchone()["c"]
     )
-    # Body-only after a dated tip must not eligibility-downgrade into a new
-    # outbox row (R19 #5); peers keep the dated observation only.
-    assert after_n == before_n
+    # With rivals, body-only may salt a selection advance (R20 #2) but must
+    # preserve tip reply_observed_at — never invent t3 reply evidence (R19 #5).
+    assert after_n == before_n + 1
     assert tip.get("reply_count") == 1
     assert tip.get("latest_reply") == lr
     assert tip.get("reply_observed_at") == t1
+    assert tip.get("last_seen") == t3
     # Dated tip records at t1; body-only restamp must not invent t3 evidence.
     peer = SqliteRepository(tmp_path / "r15-body-only-peer.db")
     _setup(peer)
@@ -5886,7 +5887,7 @@ def test_copilot_r19_presence_preserves_reply_meta(tmp_path: Path) -> None:
 def test_copilot_r19_presence_advances_sighting_not_version_outbox(
     tmp_path: Path,
 ) -> None:
-    """Presence restamp updates sighting time without salting version tips (R19 #4)."""
+    """Presence restamp updates snapshot provenance without salting tips (R19 #4 / R20 #3)."""
     repo = SqliteRepository(tmp_path / "r19-sighting.db")
     _setup(repo)
     ts = "1795443569.208079"
@@ -5946,8 +5947,10 @@ def test_copilot_r19_presence_advances_sighting_not_version_outbox(
         """,
         ("C09J9G50PSQ", ts, sha_b),
     ).fetchone()
-    assert sight["last_seen"] == t2
+    # Selection watermark stays frozen; snapshot provenance advances (R20 #3).
+    assert sight["last_seen"] == t1
     assert sight["last_snapshot_id"] == "snap2"
+    assert repo.live_selection_last_seen("C09J9G50PSQ", ts, sha_b) == t1
     mv_ls = repo._conn.execute(  # noqa: SLF001
         """
         SELECT last_seen FROM message_versions
@@ -6122,4 +6125,397 @@ def test_copilot_r19_fold_presence_freezes_filed_target(tmp_path: Path) -> None:
         ("C09J9G50PSQ", ts, filed.content_sha256),
     ).fetchone()["last_seen"]
     assert mv_ls == t1
+    repo.close()
+
+
+def test_copilot_r20_eligibility_preserve_allows_selection_salt(
+    tmp_path: Path,
+) -> None:
+    """Dated tip + body-only watermark advance must still salt with rivals (R20 #2)."""
+    repo = SqliteRepository(tmp_path / "r20-elig-salt.db")
+    _setup(repo)
+    key = "C09J9G50PSQ|1.0|sha"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    t3 = "2026-12-01T03:00:00.000000Z"
+    base = {
+        "channel_id": "C09J9G50PSQ",
+        "ts": "1.0",
+        "content_sha256": "sha",
+        "text": "A",
+        "raw": {"text": "A"},
+        "source_rank": 80,
+        "source": "redux.messages",
+        "reply_count": 1,
+        "latest_reply": "10.0",
+        "first_seen": t1,
+    }
+    # Seed rival so watermark advances salt.
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO message_versions(
+          channel_id, ts, content_sha256, edited_ts, is_deletion, is_partial,
+          source_rank, user_id, thread_ts, subtype, text, search_text, raw_json,
+          reply_count, latest_reply, first_seen, last_seen, ingested_at
+        ) VALUES (
+          'C09J9G50PSQ', '1.0', 'sha', NULL, 0, 0, 80, 'U1', NULL, NULL,
+          'A', 'A', '{}', 1, '10.0', ?, ?, ?
+        )
+        """,
+        (t1, t1, t1),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO message_versions(
+          channel_id, ts, content_sha256, edited_ts, is_deletion, is_partial,
+          source_rank, user_id, thread_ts, subtype, text, search_text, raw_json,
+          reply_count, latest_reply, first_seen, last_seen, ingested_at
+        ) VALUES (
+          'C09J9G50PSQ', '1.0', 'shaB', NULL, 0, 0, 80, 'U1', NULL, NULL,
+          'B', 'B', '{}', NULL, NULL, ?, ?, ?
+        )
+        """,
+        (t2, t2, t2),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    assert repo.append_entity_change(
+        hlc="1-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=key,
+        payload={**base, "last_seen": t1, "reply_observed_at": t1},
+        commit=True,
+    )
+    assert repo.append_entity_change(
+        hlc="2-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=key,
+        payload={
+            **base,
+            "last_seen": t3,
+            "reply_observed_at": "",
+            "selection_watermark_only": True,
+        },
+        commit=True,
+    )
+    n = repo._conn.execute(  # noqa: SLF001
+        "SELECT COUNT(*) AS c FROM change_log WHERE entity_key=?", (key,)
+    ).fetchone()["c"]
+    assert int(n) == 2
+    tip = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT payload_json FROM change_log
+        WHERE entity_key=? ORDER BY seq DESC LIMIT 1
+        """,
+        (key,),
+    ).fetchone()
+    import json
+
+    payload = json.loads(tip["payload_json"])
+    assert payload.get("last_seen") == t3
+    assert payload.get("reply_observed_at") == t1
+    repo.close()
+
+
+def test_copilot_r20_presence_exports_rank_upgrade(tmp_path: Path) -> None:
+    """Presence-only must still export source_rank upgrades (R20 #5)."""
+    from dataclasses import replace
+
+    repo = SqliteRepository(tmp_path / "r20-rank.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    obs_low = replace(_msg("C09J9G50PSQ", ts, "A", source="idb.leveldb"), source_rank=80)
+    sha = obs_low.content_sha256
+    repo.ingest_observation(
+        obs_low,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    before = int(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT COUNT(*) AS c FROM change_log
+            WHERE entity='message_version' AND entity_key=?
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha}",),
+        ).fetchone()["c"]
+    )
+    obs_hi = replace(
+        _msg("C09J9G50PSQ", ts, "A", source="redux.messages"),
+        source_rank=100,
+    )
+    assert obs_hi.content_sha256 == sha
+    repo.ingest_observation(
+        obs_hi,
+        device_id="dev1",
+        snapshot_id="snap2",
+        state_sha256="s2",
+        seen_at=t1,
+        hlc="2-0-dev1",
+        record_thread_observations=False,
+    )
+    after = int(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT COUNT(*) AS c FROM change_log
+            WHERE entity='message_version' AND entity_key=?
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha}",),
+        ).fetchone()["c"]
+    )
+    assert after == before + 1
+    rank = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT source_rank FROM message_versions
+        WHERE channel_id=? AND ts=? AND content_sha256=?
+        """,
+        ("C09J9G50PSQ", ts, sha),
+    ).fetchone()["source_rank"]
+    assert int(rank) == 100
+    repo.close()
+
+
+def test_copilot_r20_corrective_uses_local_hlc(tmp_path: Path) -> None:
+    """Peer-triggered correctives must use a local-authored HLC (R20 #6)."""
+    from slack_cache_mcp.ingest.hlc import parse_hlc
+
+    repo = SqliteRepository(tmp_path / "r20-hlc.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t3 = "2026-12-01T03:00:00.000000Z"
+    obs_a = _msg("C09J9G50PSQ", ts, "A")
+    obs_b = _msg("C09J9G50PSQ", ts, "B")
+    sha_a = obs_a.content_sha256
+    sha_b = obs_b.content_sha256
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t3,
+        hlc="1000-0-dev1",
+    )
+    peer_hlc = "2000-0-peer1"
+    apply_change_row(
+        repo,
+        {
+            "device_id": "peer1",
+            "entity": "message_version",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha_b}",
+            "op": "upsert",
+            "hlc": peer_hlc,
+            "payload": {
+                "channel_id": "C09J9G50PSQ",
+                "ts": ts,
+                "content_sha256": sha_b,
+                "text": "B",
+                "search_text": "B",
+                "raw": dict(obs_b.raw),
+                "source": "redux.messages",
+                "source_rank": 80,
+                "is_partial": False,
+                "is_deletion": False,
+                "first_seen": t1,
+                "last_seen": t1,
+            },
+        },
+        record_outbox=False,
+    )
+    row = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT hlc, payload_json FROM change_log
+        WHERE device_id='dev1' AND entity='message_version'
+          AND entity_key=?
+        ORDER BY seq DESC LIMIT 1
+        """,
+        (f"C09J9G50PSQ|{ts}|{sha_a}",),
+    ).fetchone()
+    assert row is not None
+    _wall, _ctr, device = parse_hlc(str(row["hlc"]))
+    assert device == "dev1"
+    assert str(row["hlc"]) != peer_hlc
+    repo.close()
+
+
+def test_copilot_r20_subscription_without_thread_ts(
+    tmp_path: Path,
+) -> None:
+    """Empty reply_obs_at must still apply raw.subscribed on roots (R20 #10)."""
+    repo = SqliteRepository(tmp_path / "r20-sub.db")
+    _setup(repo)
+    ts = "100.000001"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    obs = _msg("C09J9G50PSQ", ts, "root", raw_extra={"subscribed": True})
+    sha = obs.content_sha256
+    apply_change_row(
+        repo,
+        {
+            "device_id": "peer1",
+            "entity": "message_version",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha}",
+            "op": "upsert",
+            "hlc": "1-0-peer1",
+            "payload": {
+                "channel_id": "C09J9G50PSQ",
+                "ts": ts,
+                "workspace_key": "T09J9G50P00",
+                "content_sha256": sha,
+                "text": "root",
+                "search_text": "root",
+                "raw": dict(obs.raw),
+                "source": "redux.messages",
+                "source_rank": 80,
+                "is_partial": False,
+                "is_deletion": False,
+                "user_id": "U1",
+                "first_seen": t1,
+                "last_seen": t1,
+                "reply_observed_at": "",
+            },
+        },
+        record_outbox=False,
+    )
+    thr = repo._conn.execute(  # noqa: SLF001
+        "SELECT subscribed FROM threads WHERE channel_id=? AND thread_ts=?",
+        ("C09J9G50PSQ", ts),
+    ).fetchone()
+    assert thr is not None
+    assert int(thr["subscribed"] or 0) == 1
+    repo.close()
+
+
+def test_copilot_r20_sighting_watermark_stays_volatile(tmp_path: Path) -> None:
+    """Sighting last_seen stays out of outbox identity (R1-11 / R20 #11 decline)."""
+    repo = SqliteRepository(tmp_path / "r20-sight.db")
+    _setup(repo)
+    key = "C09J9G50PSQ|1.0|sha|dev1|redux.messages"
+    base = {
+        "channel_id": "C09J9G50PSQ",
+        "ts": "1.0",
+        "content_sha256": "sha",
+        "device_id": "dev1",
+        "source": "redux.messages",
+        "first_seen": "2026-12-01T01:00:00.000000Z",
+        "snapshot_id": "snap1",
+        "state_sha256": "s1",
+    }
+    assert repo.append_entity_change(
+        hlc="1-0-dev1",
+        device_id="dev1",
+        entity="sighting",
+        entity_key=key,
+        payload={**base, "last_seen": "2026-12-01T01:00:00.000000Z"},
+        commit=True,
+    )
+    # Idle same-watermark and later advances both collide — P1-2.
+    assert (
+        repo.append_entity_change(
+            hlc="2-0-dev1",
+            device_id="dev1",
+            entity="sighting",
+            entity_key=key,
+            payload={**base, "last_seen": "2026-12-01T01:00:00.000000Z"},
+            commit=True,
+        )
+        is False
+    )
+    assert (
+        repo.append_entity_change(
+            hlc="3-0-dev1",
+            device_id="dev1",
+            entity="sighting",
+            entity_key=key,
+            payload={**base, "last_seen": "2026-12-01T02:00:00.000000Z"},
+            commit=True,
+        )
+        is False
+    )
+    n = repo._conn.execute(  # noqa: SLF001
+        "SELECT COUNT(*) AS c FROM change_log WHERE entity_key=?", (key,)
+    ).fetchone()["c"]
+    assert int(n) == 1
+    repo.close()
+
+
+def test_copilot_r20_hist_stamp_stays_untrusted_after_reharvest(
+    tmp_path: Path,
+) -> None:
+    """Prior hist-inflated MV must not regain trust when hist max moves (R20 #4)."""
+    repo = SqliteRepository(tmp_path / "r20-hist-trust.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t3 = "2026-12-01T03:00:00.000000Z"
+    t4 = "2026-12-01T04:00:00.000000Z"
+    obs = _msg("C09J9G50PSQ", ts, "A", source="redux.messages")
+    sha = obs.content_sha256
+    repo.ingest_observation(
+        obs,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    apply_change_row(
+        repo,
+        {
+            "device_id": "peer1",
+            "entity": "sighting",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha}|peer1|idb.leveldb.historical",
+            "op": "upsert",
+            "hlc": "2-0-peer1",
+            "payload": {
+                "channel_id": "C09J9G50PSQ",
+                "ts": ts,
+                "content_sha256": sha,
+                "device_id": "peer1",
+                "source": "idb.leveldb.historical",
+                "first_seen": t3,
+                "last_seen": t3,
+                "snapshot_id": "sync",
+                "state_sha256": "sync",
+            },
+        },
+        record_outbox=False,
+    )
+    # Simulate pre-fix inflated MV at t3.
+    repo._conn.execute(  # noqa: SLF001
+        """
+        UPDATE message_versions SET last_seen=?
+        WHERE channel_id=? AND ts=? AND content_sha256=?
+        """,
+        (t3, "C09J9G50PSQ", ts, sha),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    # Later hist max moves to t4 — t3 must stay untrusted.
+    apply_change_row(
+        repo,
+        {
+            "device_id": "peer1",
+            "entity": "sighting",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha}|peer1|idb.leveldb.historical2",
+            "op": "upsert",
+            "hlc": "3-0-peer1",
+            "payload": {
+                "channel_id": "C09J9G50PSQ",
+                "ts": ts,
+                "content_sha256": sha,
+                "device_id": "peer1",
+                "source": "idb.leveldb.historical",
+                "first_seen": t4,
+                "last_seen": t4,
+                "snapshot_id": "sync",
+                "state_sha256": "sync",
+            },
+        },
+        record_outbox=False,
+    )
+    assert repo.live_selection_last_seen("C09J9G50PSQ", ts, sha) == t1
     repo.close()

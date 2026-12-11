@@ -676,12 +676,19 @@ def _apply_message_version(
             local_id = str(row["device_id"] or "")
             if not local_id:
                 continue
+            # Author correctives under local_id with a clock that dominates the
+            # peer event and that device's tip (R20 #6).
+            local_clock = HLC(device_id=local_id)
+            local_clock.observe(hlc)
+            local_max = repo.max_local_hlc(local_id)
+            if local_max:
+                local_clock.observe(local_max)
             repo._export_corrective_selection_watermarks(  # noqa: SLF001
                 channel_id=obs.channel_id,
                 ts=obs.ts,
                 exclude_sha=target_sha,
                 device_id=local_id,
-                hlc=hlc,
+                hlc=local_clock.now(),
                 workspace_key=obs.workspace_key,
             )
     # Never stamp thread observations from a prior sighting time: content hash
