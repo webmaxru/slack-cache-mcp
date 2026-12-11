@@ -27,7 +27,19 @@ class MigrateMixin:
         ``device_id``. Without this index those paths full-scan the table
         (70+ min on a ~2M-row archive). Same name / ``IF NOT EXISTS`` as the
         S1 hot-fix so already-indexed archives are no-ops.
+
+        Called from ``ensure_schema`` *before* ``schema.sql`` so upgrade-time
+        builds print progress instead of blocking silently inside
+        ``executescript``. No-op when ``change_log`` does not exist yet (fresh DB).
         """
+        table = self._conn.execute(
+            """
+            SELECT 1 FROM sqlite_master
+            WHERE type='table' AND name='change_log'
+            """
+        ).fetchone()
+        if not table:
+            return
         present = self._conn.execute(
             """
             SELECT 1 FROM sqlite_master

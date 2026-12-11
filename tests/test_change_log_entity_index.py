@@ -111,6 +111,27 @@ def test_ensure_index_prints_progress_when_missing(tmp_path: Path) -> None:
     repo.close()
 
 
+def test_reopen_without_index_prints_progress_before_schema_ddl(tmp_path: Path) -> None:
+    """ensure_schema must log before schema.sql CREATE INDEX (upgrade path)."""
+    db = tmp_path / "reopen.db"
+    repo = SqliteRepository(db)
+    repo._conn.execute("DROP INDEX change_log_entity_key")  # noqa: SLF001
+    repo._conn.commit()  # noqa: SLF001
+    repo.close()
+
+    buf = io.StringIO()
+    with redirect_stderr(buf):
+        repo2 = SqliteRepository(db)
+    text = buf.getvalue()
+    assert "creating index change_log_entity_key" in text
+    assert "ready in" in text
+    rows = repo2._conn.execute(  # noqa: SLF001
+        "SELECT name FROM sqlite_master WHERE type='index' AND name='change_log_entity_key'"
+    ).fetchall()
+    assert len(rows) == 1
+    repo2.close()
+
+
 def test_stub_repair_stays_fast_with_large_change_log(tmp_path: Path) -> None:
     """Synthetic large outbox must not make channel stub repair wall-clock hang.
 
