@@ -7863,6 +7863,22 @@ class SqliteRepository:
                 if presence_only:
                     freeze_last_seen = True
                 old_sha = str(unfiled_match["content_sha256"])
+                # Presence / suppressed reply meta must not let enriched raw
+                # resurrect stale reply_users over the accepted list (R21 #3).
+                fold_raw = raw
+                if presence_only or not apply_reply_pair:
+                    try:
+                        prior_raw = json.loads(unfiled_match["raw_json"] or "{}")
+                    except (TypeError, json.JSONDecodeError):
+                        prior_raw = {}
+                    if (
+                        isinstance(prior_raw, dict)
+                        and isinstance(obs.raw, dict)
+                        and isinstance(prior_raw.get("reply_users"), list)
+                    ):
+                        merged_raw = dict(obs.raw)
+                        merged_raw["reply_users"] = list(prior_raw["reply_users"])
+                        fold_raw = json.dumps(merged_raw, ensure_ascii=False)
                 self.record_content_sha_alias(
                     obs.channel_id, obs.ts, old_sha, target_sha
                 )
@@ -7910,7 +7926,7 @@ class SqliteRepository:
                         obs.subtype,
                         obs.text,
                         obs.search_text,
-                        raw,
+                        fold_raw,
                         1 if apply_reply_pair else 0,
                         version_reply_count,
                         1 if apply_reply_pair else 0,
@@ -8106,8 +8122,16 @@ class SqliteRepository:
         if write_sighting:
             # Presence-only: advance snapshot/ingested provenance but not
             # last_seen, so live_selection / choose_current stay frozen (R20 #3).
+            # New device/source rows seed bounds from the trusted selection
+            # watermark — never the fresh presence stamp (R21 #2).
             # Full captures advance last_seen as before.
             if presence_only and not inserted_new:
+                seed_ls = (
+                    self.live_selection_last_seen(
+                        obs.channel_id, obs.ts, target_sha
+                    )
+                    or seen_at
+                )
                 self._conn.execute(
                     """
                     INSERT INTO message_sightings(
@@ -8128,8 +8152,8 @@ class SqliteRepository:
                         target_sha,
                         device_id,
                         obs.source,
-                        seen_at,
-                        seen_at,
+                        seed_ls,
+                        seed_ls,
                         snapshot_id,
                         snapshot_id,
                         state_sha256,
@@ -8184,19 +8208,8 @@ class SqliteRepository:
                 except (TypeError, json.JSONDecodeError):
                     stored_raw = {}
                 if isinstance(stored_raw, dict) and isinstance(obs.raw, dict):
-
-                    def _file_ids(raw: dict[str, Any]) -> set[str]:
-                        ids: set[str] = set()
-                        for f in raw.get("files") or []:
-                            if isinstance(f, dict):
-                                fid = f.get("id")
-                                if fid:
-                                    ids.add(str(fid))
-                            elif isinstance(f, str) and f:
-                                ids.add(f)
-                        return ids
-
-                    if _file_ids(obs.raw) - _file_ids(stored_raw):
+                    # Same shapes as fold (`files`/`file`/`file_id`/`file_ids`) (R21 #4).
+                    if set(_msg_file_ids(obs.raw)) - set(_msg_file_ids(stored_raw)):
                         quality_upgrade = True
             presence_skip_export = not quality_upgrade
         if write_change_log and presence_skip_export:
@@ -8454,29 +8467,50 @@ class SqliteRepository:
                     hlc=hlc,
                     workspace_key=obs.workspace_key,
                 )
-            if write_sighting:
-                sighting_payload = {
-                    "channel_id": obs.channel_id,
-                    "ts": obs.ts,
-                    "content_sha256": target_sha,
-                    "device_id": device_id,
-                    "source": obs.source,
-                    "first_seen": seen_at,
-                    "last_seen": seen_at,
-                    "snapshot_id": snapshot_id,
-                    "state_sha256": state_sha256,
-                }
-                sighting_key = (
-                    f"{obs.channel_id}|{obs.ts}|{target_sha}|{device_id}|{obs.source}"
-                )
-                self.append_entity_change(
-                    hlc=hlc,
-                    device_id=device_id,
-                    entity="sighting",
-                    entity_key=sighting_key,
-                    payload=sighting_payload,
-                    commit=False,
-                )
+        # Sighting export is independent of presence version suppression so a
+        # new device/source key still leaves the archive (R21 #5). Use persisted
+        # (possibly frozen) bounds, not the fresh presence stamp.
+        if write_change_log and write_sighting:
+            sight_row = self._conn.execute(
+                """
+                SELECT first_seen, last_seen FROM message_sightings
+                WHERE channel_id=? AND ts=? AND content_sha256=?
+                  AND device_id=? AND source=?
+                """,
+                (obs.channel_id, obs.ts, target_sha, device_id, obs.source),
+            ).fetchone()
+            sight_first = (
+                str(sight_row["first_seen"] or seen_at)
+                if sight_row is not None
+                else seen_at
+            )
+            sight_last = (
+                str(sight_row["last_seen"] or seen_at)
+                if sight_row is not None
+                else seen_at
+            )
+            sighting_payload = {
+                "channel_id": obs.channel_id,
+                "ts": obs.ts,
+                "content_sha256": target_sha,
+                "device_id": device_id,
+                "source": obs.source,
+                "first_seen": sight_first,
+                "last_seen": sight_last,
+                "snapshot_id": snapshot_id,
+                "state_sha256": state_sha256,
+            }
+            sighting_key = (
+                f"{obs.channel_id}|{obs.ts}|{target_sha}|{device_id}|{obs.source}"
+            )
+            self.append_entity_change(
+                hlc=hlc,
+                device_id=device_id,
+                entity="sighting",
+                entity_key=sighting_key,
+                payload=sighting_payload,
+                commit=False,
+            )
         # thread meta + observations (issue #12 P1-4/5; issue #21/#23 chimera fix)
         # A reply message is not a thread-level observation under a raw source.
         is_reply_msg = bool(obs.thread_ts) and obs.thread_ts != obs.ts

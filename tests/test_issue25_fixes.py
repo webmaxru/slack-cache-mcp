@@ -6519,3 +6519,348 @@ def test_copilot_r20_hist_stamp_stays_untrusted_after_reharvest(
     )
     assert repo.live_selection_last_seen("C09J9G50PSQ", ts, sha) == t1
     repo.close()
+
+
+def test_copilot_r21_peer_live_watermark_trusted_with_hist(
+    tmp_path: Path,
+) -> None:
+    """Non-historical peer MV advance must beat hist rows in selection (R21 #1)."""
+    repo = SqliteRepository(tmp_path / "r21-peer-live.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    t3 = "2026-12-01T03:00:00.000000Z"
+    obs_a = _msg("C09J9G50PSQ", ts, "A", source="redux.messages")
+    obs_b = _msg("C09J9G50PSQ", ts, "B", source="redux.messages")
+    sha_a = obs_a.content_sha256
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    repo.ingest_observation(
+        obs_b,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at=t2,
+        hlc="2-0-dev1",
+    )
+    apply_change_row(
+        repo,
+        {
+            "device_id": "peer1",
+            "entity": "sighting",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha_a}|peer1|idb.leveldb.historical",
+            "op": "upsert",
+            "hlc": "3-0-peer1",
+            "payload": {
+                "channel_id": "C09J9G50PSQ",
+                "ts": ts,
+                "content_sha256": sha_a,
+                "device_id": "peer1",
+                "source": "idb.leveldb.historical",
+                "first_seen": t1,
+                "last_seen": t1,
+                "snapshot_id": "sync",
+                "state_sha256": "sync",
+            },
+        },
+        record_outbox=False,
+    )
+    apply_change_row(
+        repo,
+        {
+            "device_id": "peer1",
+            "entity": "message_version",
+            "entity_key": f"C09J9G50PSQ|{ts}|{sha_a}",
+            "op": "upsert",
+            "hlc": "4-0-peer1",
+            "payload": {
+                "channel_id": "C09J9G50PSQ",
+                "ts": ts,
+                "content_sha256": sha_a,
+                "text": "A",
+                "raw": obs_a.raw,
+                "source": "redux.messages",
+                "source_rank": 100,
+                "first_seen": t1,
+                "last_seen": t3,
+                "reply_observed_at": "",
+            },
+        },
+        record_outbox=False,
+    )
+    assert repo.live_selection_last_seen("C09J9G50PSQ", ts, sha_a) == t3
+    repo.close()
+
+
+def test_copilot_r21_presence_new_source_seeds_trusted_bounds(
+    tmp_path: Path,
+) -> None:
+    """Presence-only new device/source must not invent a fresh selection stamp (R21 #2)."""
+    repo = SqliteRepository(tmp_path / "r21-presence-seed.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    t3 = "2026-12-01T03:00:00.000000Z"
+    obs_a = _msg("C09J9G50PSQ", ts, "A", source="redux.messages")
+    obs_b = _msg("C09J9G50PSQ", ts, "B", source="redux.messages")
+    sha_a = obs_a.content_sha256
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    repo.ingest_observation(
+        obs_b,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at=t2,
+        hlc="2-0-dev1",
+    )
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev2",
+        snapshot_id="snap3",
+        state_sha256="s3",
+        seen_at=t3,
+        hlc="3-0-dev2",
+        record_thread_observations=False,
+    )
+    sight = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT first_seen, last_seen FROM message_sightings
+        WHERE channel_id=? AND ts=? AND content_sha256=?
+          AND device_id='dev2' AND source='redux.messages'
+        """,
+        ("C09J9G50PSQ", ts, sha_a),
+    ).fetchone()
+    assert sight is not None
+    assert str(sight["last_seen"]) == t1
+    assert str(sight["first_seen"]) == t1
+    assert repo.live_selection_last_seen("C09J9G50PSQ", ts, sha_a) == t1
+    repo.close()
+
+
+def test_copilot_r21_presence_fold_preserves_reply_users(
+    tmp_path: Path,
+) -> None:
+    """Unfiled→filed presence fold must keep accepted reply_users (R21 #3)."""
+    from dataclasses import replace
+
+    repo = SqliteRepository(tmp_path / "r21-fold-users.db")
+    _setup(repo)
+    ts = "100.000001"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    base = _msg(
+        "C09J9G50PSQ",
+        ts,
+        "A",
+        thread_ts=ts,
+        reply_count=1,
+        latest_reply="150.000001",
+        reply_users=["U_KEEP"],
+    )
+    sha_unfiled = base.content_sha256
+    repo.ingest_observation(
+        base,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    filed_raw = dict(base.raw)
+    filed_raw["files"] = [{"id": "F1"}]
+    filed = replace(
+        base,
+        raw=filed_raw,
+        content_sha256=content_sha256(filed_raw),
+        reply_users=["U_STALE"],
+    )
+    repo.ingest_observation(
+        filed,
+        device_id="dev1",
+        snapshot_id="snap2",
+        state_sha256="s2",
+        seen_at=t1,
+        hlc="2-0-dev1",
+        record_thread_observations=False,
+    )
+    row = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT raw_json, content_sha256 FROM message_versions
+        WHERE channel_id=? AND ts=?
+        """,
+        ("C09J9G50PSQ", ts),
+    ).fetchone()
+    import json
+
+    raw = json.loads(row["raw_json"])
+    assert raw.get("reply_users") == ["U_KEEP"]
+    assert row["content_sha256"] != sha_unfiled
+    assert "F1" in {
+        f.get("id") for f in raw.get("files") or [] if isinstance(f, dict)
+    }
+    repo.close()
+
+
+def test_copilot_r21_presence_exports_file_id_shape(tmp_path: Path) -> None:
+    """Presence quality upgrade must detect file_id / file_ids shapes (R21 #4)."""
+    from dataclasses import replace
+
+    repo = SqliteRepository(tmp_path / "r21-file-id.db")
+    _setup(repo)
+    ts = "100.000002"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    base = _msg("C09J9G50PSQ", ts, "A")
+    repo.ingest_observation(
+        base,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    before = int(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT COUNT(*) AS c FROM change_log
+            WHERE entity='message_version' AND entity_key LIKE ?
+            """,
+            (f"C09J9G50PSQ|{ts}|%",),
+        ).fetchone()["c"]
+    )
+    filed_raw = dict(base.raw)
+    filed_raw["file_id"] = "F99"
+    filed = replace(base, raw=filed_raw, content_sha256=content_sha256(filed_raw))
+    repo.ingest_observation(
+        filed,
+        device_id="dev1",
+        snapshot_id="snap2",
+        state_sha256="s2",
+        seen_at=t1,
+        hlc="2-0-dev1",
+        record_thread_observations=False,
+    )
+    after = int(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT COUNT(*) AS c FROM change_log
+            WHERE entity='message_version' AND entity_key LIKE ?
+            """,
+            (f"C09J9G50PSQ|{ts}|%",),
+        ).fetchone()["c"]
+    )
+    assert after >= before + 1
+    repo.close()
+
+
+def test_copilot_r21_presence_exports_new_sighting_key(
+    tmp_path: Path,
+) -> None:
+    """Presence skip of version export must still emit a new sighting key (R21 #5)."""
+    repo = SqliteRepository(tmp_path / "r21-sight-export.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    obs = _msg("C09J9G50PSQ", ts, "A", source="redux.messages")
+    sha = obs.content_sha256
+    repo.ingest_observation(
+        obs,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    key = f"C09J9G50PSQ|{ts}|{sha}|dev2|redux.messages"
+    before = int(
+        repo._conn.execute(  # noqa: SLF001
+            "SELECT COUNT(*) AS c FROM change_log WHERE entity_key=?",
+            (key,),
+        ).fetchone()["c"]
+    )
+    repo.ingest_observation(
+        obs,
+        device_id="dev2",
+        snapshot_id="snap2",
+        state_sha256="s2",
+        seen_at=t2,
+        hlc="2-0-dev2",
+        record_thread_observations=False,
+    )
+    after = int(
+        repo._conn.execute(  # noqa: SLF001
+            "SELECT COUNT(*) AS c FROM change_log WHERE entity_key=?",
+            (key,),
+        ).fetchone()["c"]
+    )
+    assert after == before + 1
+    repo.close()
+
+
+def test_copilot_r21_coverage_requires_reply_users_match(
+    tmp_path: Path,
+) -> None:
+    """Same count/tip with different reply_users must not fast-path skip (R21 #6)."""
+    from slack_cache_mcp.sync.apply import _needs_dated_thread_observation
+
+    repo = SqliteRepository(tmp_path / "r21-users-cover.db")
+    _setup(repo)
+    ts = "100.000003"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    lr = "150.000001"
+    obs_a = _msg(
+        "C09J9G50PSQ",
+        ts,
+        "A",
+        thread_ts=ts,
+        reply_count=1,
+        latest_reply=lr,
+        reply_users=["U_A"],
+    )
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1b",
+        seen_at=t2,
+        hlc="1-1-dev1",
+    )
+    payload_b = {
+        "channel_id": "C09J9G50PSQ",
+        "ts": ts,
+        "thread_ts": ts,
+        "source": "redux.messages",
+        "reply_count": 1,
+        "latest_reply": lr,
+        "reply_users": ["U_B"],
+        "reply_observed_at": t2,
+        "last_seen": t2,
+    }
+    assert _needs_dated_thread_observation(repo, payload_b) is True
+    payload_a = dict(payload_b)
+    payload_a["reply_users"] = ["U_A"]
+    assert _needs_dated_thread_observation(repo, payload_a) is False
+    repo.close()

@@ -297,10 +297,16 @@ def _needs_dated_thread_observation(
                 local_users = [str(u) for u in parsed]
         incoming_users = [str(u) for u in users] if isinstance(users, list) else []
         return incoming_users != local_users
-    # Require same source and an observation interval covering ``seen``.
-    row = repo._conn.execute(  # noqa: SLF001
+    # Require same source, count/tip, *and* normalized reply_users so an
+    # A→B→A users flip is not treated as already covered (R21 #6).
+    from slack_cache_mcp.store.sqlite.repo import _parse_reply_users_json
+
+    incoming_users = (
+        sorted(str(u) for u in users) if isinstance(users, list) else []
+    )
+    rows = repo._conn.execute(  # noqa: SLF001
         """
-        SELECT 1 FROM thread_observations
+        SELECT reply_users_json FROM thread_observations
         WHERE channel_id=? AND thread_ts=?
           AND source NOT IN ('captured_floor','recovered_backup')
           AND source NOT LIKE 'derived.%'
@@ -308,11 +314,14 @@ def _needs_dated_thread_observation(
           AND IFNULL(latest_reply, '')=IFNULL(?, '')
           AND (? = '' OR source = ?)
           AND first_seen <= ? AND last_seen >= ?
-        LIMIT 1
         """,
         (channel_id, thread_ts, rc, lr, source, source, seen, seen),
-    ).fetchone()
-    return row is None
+    ).fetchall()
+    for cov in rows:
+        local_users = sorted(_parse_reply_users_json(cov["reply_users_json"]))
+        if local_users == incoming_users:
+            return False
+    return True
 
 
 def apply_change_row(
@@ -631,6 +640,27 @@ def _apply_message_version(
             last_seen=last_seen or selection_seen,
             commit=False,
             historical=hist_payload,
+        )
+    # Non-historical peer/version watermarks need live sighting provenance so
+    # live_selection_last_seen trusts them when historical rows also exist (R21 #1).
+    peer_source = str(payload.get("source") or "sync.peer")
+    if (
+        not hist_payload
+        and "historical" not in peer_source
+        and (first_seen or last_seen)
+    ):
+        repo.upsert_sighting_only(
+            channel_id=obs.channel_id,
+            ts=obs.ts,
+            content_sha256=target_sha,
+            device_id=device_id,
+            source=peer_source,
+            seen_at=last_seen or selection_seen,
+            first_seen=first_seen or last_seen or selection_seen,
+            snapshot_id=str(payload.get("snapshot_id") or "sync"),
+            state_sha256=str(payload.get("state_sha256") or "sync"),
+            commit=False,
+            bump_count=False,
         )
     # Sightings may have arrived earlier; pull their bounds onto this version
     # (projection / first_seen / last_seen only — never reply_count history).
