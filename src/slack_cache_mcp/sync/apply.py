@@ -18,6 +18,7 @@ from slack_cache_mcp.store.sqlite.repo import (
     _dump_field_hlcs,
     _hlc_dominates,
     _load_field_hlcs,
+    _loads_dict,
     _pad_bare_iso_z,
 )
 from slack_cache_mcp.sync.outbox import payload_sha256
@@ -173,14 +174,10 @@ def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> b
     if isinstance(incoming_users, list) and (
         incoming_users or incoming_rc is not None or incoming_lr is not None
     ):
-        try:
-            local_raw = json.loads(row["raw_json"] or "{}")
-        except (TypeError, json.JSONDecodeError):
-            local_raw = {}
+        local_raw = _loads_dict(row["raw_json"])
         local_users = (
             list(local_raw["reply_users"])
-            if isinstance(local_raw, dict)
-            and isinstance(local_raw.get("reply_users"), list)
+            if isinstance(local_raw.get("reply_users"), list)
             else []
         )
         if list(incoming_users) != local_users:
@@ -289,12 +286,9 @@ def _needs_dated_thread_observation(
         ).fetchone()
         local_users: list[str] = []
         if thr is not None and thr["reply_users_json"]:
-            try:
-                parsed = json.loads(thr["reply_users_json"])
-            except (TypeError, json.JSONDecodeError):
-                parsed = None
-            if isinstance(parsed, list):
-                local_users = [str(u) for u in parsed]
+            from slack_cache_mcp.store.sqlite.repo import _parse_reply_users_json as _pru
+
+            local_users = list(_pru(thr["reply_users_json"]))
         incoming_users = [str(u) for u in users] if isinstance(users, list) else []
         return incoming_users != local_users
     # Require same source, count/tip, *and* normalized reply_users so an
@@ -867,11 +861,8 @@ def _apply_channel(
         prev_assoc and _hlc_dominates(prev_assoc, hlc)
     )
     if do_reset and existing is not None and existing["updated_hlc"]:
-        try:
-            existing_raw = json.loads(existing["raw_json"] or "{}")
-        except json.JSONDecodeError:
-            existing_raw = {}
-        existing_stub = isinstance(existing_raw, dict) and (
+        existing_raw = _loads_dict(existing["raw_json"])
+        existing_stub = bool(
             existing_raw.get("isNonExistent") or existing_raw.get("is_non_existent")
         )
         # Older repair must not wipe associations already established by a newer

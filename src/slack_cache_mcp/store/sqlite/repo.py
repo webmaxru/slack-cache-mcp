@@ -303,20 +303,25 @@ def _hlc_dominates(incoming: str, existing: str | None) -> bool:
         return incoming >= existing
 
 
-def _load_field_hlcs(raw: str | None) -> dict[str, str]:
+def _loads_dict(raw: str | None, *, default: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Parse JSON object text; return ``default`` or ``{}`` on failure / non-object."""
+    fallback = default if default is not None else {}
     if not raw:
-        return {}
+        return fallback
     try:
         data = json.loads(raw)
     except (TypeError, json.JSONDecodeError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    out: dict[str, str] = {}
-    for key, value in data.items():
-        if isinstance(key, str) and isinstance(value, str):
-            out[key] = value
-    return out
+        return fallback
+    return data if isinstance(data, dict) else fallback
+
+
+def _load_field_hlcs(raw: str | None) -> dict[str, str]:
+    data = _loads_dict(raw)
+    return {
+        key: value
+        for key, value in data.items()
+        if isinstance(key, str) and isinstance(value, str)
+    }
 
 
 def _dump_field_hlcs(field_hlcs: dict[str, str]) -> str:
@@ -362,6 +367,122 @@ def _merge_sparse_field(
     if _hlc_dominates(incoming_hlc, pinned):
         return incoming_val, incoming_hlc
     return existing_val, pinned
+
+
+def _directory_seed_field_hlcs(
+    pairs: tuple[tuple[str, Any], ...] | list[tuple[str, Any]],
+    *,
+    hlc: str,
+    incoming_field_hlcs: dict[str, str] | None,
+    fill_nulls_only: bool,
+) -> dict[str, str]:
+    """Seed per-field clocks for a new directory row (workspace/channel/user)."""
+    field_hlcs: dict[str, str] = {}
+    for key, val in pairs:
+        if val is None:
+            continue
+        if incoming_field_hlcs is not None:
+            field_hlcs[key] = incoming_field_hlcs.get(key, _UNKNOWN_FIELD_HLC)
+        elif fill_nulls_only:
+            field_hlcs[key] = _UNKNOWN_FIELD_HLC
+        else:
+            field_hlcs[key] = hlc
+    if incoming_field_hlcs and incoming_field_hlcs.get(_REPAIR_HLC_KEY):
+        field_hlcs[_REPAIR_HLC_KEY] = incoming_field_hlcs[_REPAIR_HLC_KEY]
+    return field_hlcs
+
+
+def _directory_take_field(
+    field_hlcs: dict[str, str],
+    field: str,
+    current: Any,
+    incoming: Any,
+    *,
+    hlc: str,
+    incoming_field_hlcs: dict[str, str] | None,
+    force_fields: bool,
+    effective_fill_nulls: bool,
+) -> Any:
+    """Shared directory LWW / fill-nulls / force_fields merge for one sparse field."""
+    if effective_fill_nulls:
+        if current is not None or incoming is None:
+            return current
+        field_hlcs[field] = _UNKNOWN_FIELD_HLC
+        return incoming
+    if force_fields:
+        if incoming is None:
+            return current
+        # Compare the incoming field's own clock (not only row HLC).
+        incoming_clock = hlc
+        if incoming_field_hlcs is not None and incoming_field_hlcs.get(field):
+            incoming_clock = incoming_field_hlcs[field]
+        current_clock = field_hlcs.get(field)
+        if (
+            current is not None
+            and current_clock
+            and current_clock != _UNKNOWN_FIELD_HLC
+            and not _hlc_dominates(incoming_clock, current_clock)
+        ):
+            return current
+        forced = (
+            incoming_field_hlcs.get(field) if incoming_field_hlcs is not None else None
+        )
+        if not forced:
+            # Missing provenance: do not mint row-HLC authority.
+            if current is not None:
+                cur_clock = field_hlcs.get(field)
+                if cur_clock in (None, _UNKNOWN_FIELD_HLC):
+                    # Both unknown: deterministic value LWW.
+                    if str(incoming) > str(current):
+                        field_hlcs[field] = _UNKNOWN_FIELD_HLC
+                        return incoming
+                return current
+            field_hlcs[field] = _UNKNOWN_FIELD_HLC
+            return incoming
+        field_hlcs[field] = forced
+        return incoming
+    if incoming_field_hlcs is not None:
+        clock_in: str | None = incoming_field_hlcs.get(field)
+        replace_unknown = False
+    else:
+        clock_in = hlc
+        replace_unknown = True
+    value, clock = _merge_sparse_field(
+        current,
+        field_hlcs.get(field),
+        incoming,
+        clock_in,
+        replace_unknown=replace_unknown,
+    )
+    if clock:
+        field_hlcs[field] = clock
+    else:
+        field_hlcs.pop(field, None)
+    return value
+
+
+def _directory_apply_repair_hlc(
+    field_hlcs: dict[str, str],
+    *,
+    force_fields: bool,
+    effective_fill_nulls: bool,
+    incoming_field_hlcs: dict[str, str] | None,
+) -> None:
+    if force_fields and not effective_fill_nulls and incoming_field_hlcs:
+        repair_hlc = incoming_field_hlcs.get(_REPAIR_HLC_KEY)
+        if repair_hlc:
+            field_hlcs[_REPAIR_HLC_KEY] = repair_hlc
+
+
+def _directory_row_wins(
+    *,
+    hlc: str,
+    existing_updated_hlc: str | None,
+    effective_fill_nulls: bool,
+) -> bool:
+    if effective_fill_nulls:
+        return False
+    return _hlc_dominates(hlc, existing_updated_hlc)
 
 
 def _filter_clause(filters: dict[str, Any], *, alias: str = "m") -> tuple[str, list[Any]]:
@@ -5212,8 +5333,6 @@ class SqliteRepository:
         previously suppressed watermark advances on siblings become
         selection-relevant for peers and must be exported (R9 #2).
         """
-        import json as _json
-
         siblings = self._conn.execute(
             """
             SELECT content_sha256, edited_ts, is_deletion, is_partial, source_rank,
@@ -5224,6 +5343,26 @@ class SqliteRepository:
             """,
             (channel_id, ts, exclude_sha),
         ).fetchall()
+        if not siblings:
+            return
+        # Prefetch tip payloads for all siblings (avoids N+1 tip lookups).
+        entity_keys = [f"{channel_id}|{ts}|{sib['content_sha256']}" for sib in siblings]
+        tip_by_key: dict[str, dict[str, Any]] = {}
+        placeholders = ",".join("?" for _ in entity_keys)
+        tip_rows = self._conn.execute(
+            f"""
+            SELECT entity_key, payload_json, seq FROM change_log
+            WHERE device_id=? AND entity='message_version'
+              AND entity_key IN ({placeholders})
+            ORDER BY seq DESC
+            """,
+            (device_id, *entity_keys),
+        ).fetchall()
+        for tip in tip_rows:
+            key = str(tip["entity_key"])
+            if key in tip_by_key:
+                continue  # first row per key is highest seq
+            tip_by_key[key] = _loads_dict(tip["payload_json"])
         for sib in siblings:
             sha = str(sib["content_sha256"])
             # Prefer live sighting watermark over MV.last_seen which may still
@@ -5234,28 +5373,12 @@ class SqliteRepository:
             if not live_ls:
                 continue
             entity_key = f"{channel_id}|{ts}|{sha}"
-            tip = self._conn.execute(
-                """
-                SELECT payload_json FROM change_log
-                WHERE device_id=? AND entity='message_version' AND entity_key=?
-                ORDER BY seq DESC
-                LIMIT 1
-                """,
-                (device_id, entity_key),
-            ).fetchone()
-            exported_ls = ""
-            tip_payload: dict[str, Any] = {}
-            if tip is None:
+            tip_payload = tip_by_key.get(entity_key)
+            if tip_payload is None:
                 # Peer-only sibling: this device never exported it — do not
                 # mint a locally authored corrective tip (R12 #3).
                 continue
-            try:
-                parsed = _json.loads(tip["payload_json"] or "{}")
-            except (TypeError, _json.JSONDecodeError):
-                parsed = {}
-            if isinstance(parsed, dict):
-                tip_payload = parsed
-                exported_ls = str(parsed.get("last_seen") or "")
+            exported_ls = str(tip_payload.get("last_seen") or "")
             if exported_ls and live_ls <= exported_ls:
                 continue
             # Provenance of the sighting that produced live_ls — not the old
@@ -5279,12 +5402,7 @@ class SqliteRepository:
             # Do not export a corrective that is still purely historical.
             if "historical" in wm_source:
                 continue
-            try:
-                raw = _json.loads(sib["raw_json"] or "{}")
-            except (TypeError, _json.JSONDecodeError):
-                raw = {}
-            if not isinstance(raw, dict):
-                raw = {}
+            raw = _loads_dict(sib["raw_json"])
             # Prefer persisted version users (incl. explicit empty) over a
             # stale outbox tip list that may predate a peer reply-meta update
             # (R13 #1).
@@ -6040,24 +6158,18 @@ class SqliteRepository:
             (ws.workspace_key,),
         ).fetchone()
         if existing is None:
-            field_hlcs: dict[str, str] = {}
-            for key, val in (
-                ("team_id", ws.team_id),
-                ("enterprise_id", ws.enterprise_id),
-                ("name", ws.name),
-                ("domain", ws.domain),
-                ("self_user_id", ws.self_user_id),
-            ):
-                if val is None:
-                    continue
-                if incoming_field_hlcs is not None:
-                    field_hlcs[key] = incoming_field_hlcs.get(key, _UNKNOWN_FIELD_HLC)
-                elif fill_nulls_only:
-                    field_hlcs[key] = _UNKNOWN_FIELD_HLC
-                else:
-                    field_hlcs[key] = hlc
-            if incoming_field_hlcs and incoming_field_hlcs.get(_REPAIR_HLC_KEY):
-                field_hlcs[_REPAIR_HLC_KEY] = incoming_field_hlcs[_REPAIR_HLC_KEY]
+            field_hlcs = _directory_seed_field_hlcs(
+                (
+                    ("team_id", ws.team_id),
+                    ("enterprise_id", ws.enterprise_id),
+                    ("name", ws.name),
+                    ("domain", ws.domain),
+                    ("self_user_id", ws.self_user_id),
+                ),
+                hlc=hlc,
+                incoming_field_hlcs=incoming_field_hlcs,
+                fill_nulls_only=fill_nulls_only,
+            )
             self._conn.execute(
                 """
                 INSERT INTO workspaces(
@@ -6088,72 +6200,32 @@ class SqliteRepository:
             )
 
             def _take(field: str, current: Any, incoming: Any) -> Any:
-                if effective_fill_nulls:
-                    if current is not None or incoming is None:
-                        return current
-                    field_hlcs[field] = _UNKNOWN_FIELD_HLC
-                    return incoming
-                if force_fields:
-                    if incoming is None:
-                        return current
-                    incoming_clock = hlc
-                    if incoming_field_hlcs is not None and incoming_field_hlcs.get(field):
-                        incoming_clock = incoming_field_hlcs[field]
-                    current_clock = field_hlcs.get(field)
-                    if (
-                        current is not None
-                        and current_clock
-                        and current_clock != _UNKNOWN_FIELD_HLC
-                        and not _hlc_dominates(incoming_clock, current_clock)
-                    ):
-                        return current
-                    forced = (
-                        incoming_field_hlcs.get(field) if incoming_field_hlcs is not None else None
-                    )
-                    if not forced:
-                        if current is not None:
-                            cur_clock = field_hlcs.get(field)
-                            if cur_clock in (None, _UNKNOWN_FIELD_HLC):
-                                if str(incoming) > str(current):
-                                    field_hlcs[field] = _UNKNOWN_FIELD_HLC
-                                    return incoming
-                            return current
-                        field_hlcs[field] = _UNKNOWN_FIELD_HLC
-                        return incoming
-                    field_hlcs[field] = forced
-                    return incoming
-                if incoming_field_hlcs is not None:
-                    clock_in: str | None = incoming_field_hlcs.get(field)
-                    replace_unknown = False
-                else:
-                    clock_in = hlc
-                    replace_unknown = True
-                value, clock = _merge_sparse_field(
+                return _directory_take_field(
+                    field_hlcs,
+                    field,
                     current,
-                    field_hlcs.get(field),
                     incoming,
-                    clock_in,
-                    replace_unknown=replace_unknown,
+                    hlc=hlc,
+                    incoming_field_hlcs=incoming_field_hlcs,
+                    force_fields=force_fields,
+                    effective_fill_nulls=effective_fill_nulls,
                 )
-                if clock:
-                    field_hlcs[field] = clock
-                else:
-                    field_hlcs.pop(field, None)
-                return value
 
             team_id = _take("team_id", existing["team_id"], ws.team_id)
             enterprise_id = _take("enterprise_id", existing["enterprise_id"], ws.enterprise_id)
             name = _take("name", existing["name"], ws.name)
             domain = _take("domain", existing["domain"], ws.domain)
             self_user_id = _take("self_user_id", existing["self_user_id"], ws.self_user_id)
-            if force_fields and not effective_fill_nulls and incoming_field_hlcs:
-                repair_hlc = incoming_field_hlcs.get(_REPAIR_HLC_KEY)
-                if repair_hlc:
-                    field_hlcs[_REPAIR_HLC_KEY] = repair_hlc
-            row_wins = (
-                False
-                if effective_fill_nulls
-                else _hlc_dominates(hlc, existing["updated_hlc"])
+            _directory_apply_repair_hlc(
+                field_hlcs,
+                force_fields=force_fields,
+                effective_fill_nulls=effective_fill_nulls,
+                incoming_field_hlcs=incoming_field_hlcs,
+            )
+            row_wins = _directory_row_wins(
+                hlc=hlc,
+                existing_updated_hlc=existing["updated_hlc"],
+                effective_fill_nulls=effective_fill_nulls,
             )
             self_is_guest = (
                 (1 if ws.self_is_guest else 0) if row_wins else existing["self_is_guest"]
@@ -6244,6 +6316,8 @@ class SqliteRepository:
                 (ch.channel_id,),
             ).fetchone()
             if existing is None:
+                # workspace_key is required on insert; seed its clock even when
+                # sparse fields below may be null.
                 if incoming_field_hlcs is not None:
                     field_hlcs = {
                         "workspace_key": incoming_field_hlcs.get(
@@ -6254,23 +6328,20 @@ class SqliteRepository:
                     field_hlcs = {"workspace_key": _UNKNOWN_FIELD_HLC}
                 else:
                     field_hlcs = {"workspace_key": hlc}
-                for key, val in (
-                    ("name", ch.name),
-                    ("topic", ch.topic),
-                    ("purpose", ch.purpose),
-                    ("im_user_id", ch.im_user_id),
-                    ("context_team_id", ch.context_team_id),
-                ):
-                    if val is None:
-                        continue
-                    if incoming_field_hlcs is not None:
-                        field_hlcs[key] = incoming_field_hlcs.get(key, _UNKNOWN_FIELD_HLC)
-                    elif fill_nulls_only:
-                        field_hlcs[key] = _UNKNOWN_FIELD_HLC
-                    else:
-                        field_hlcs[key] = hlc
-                if incoming_field_hlcs and incoming_field_hlcs.get(_REPAIR_HLC_KEY):
-                    field_hlcs[_REPAIR_HLC_KEY] = incoming_field_hlcs[_REPAIR_HLC_KEY]
+                field_hlcs.update(
+                    _directory_seed_field_hlcs(
+                        (
+                            ("name", ch.name),
+                            ("topic", ch.topic),
+                            ("purpose", ch.purpose),
+                            ("im_user_id", ch.im_user_id),
+                            ("context_team_id", ch.context_team_id),
+                        ),
+                        hlc=hlc,
+                        incoming_field_hlcs=incoming_field_hlcs,
+                        fill_nulls_only=fill_nulls_only,
+                    )
+                )
                 self._conn.execute(
                     """
                     INSERT INTO channels(
@@ -6305,63 +6376,16 @@ class SqliteRepository:
                 )
 
                 def _take(field: str, current: Any, incoming: Any) -> Any:
-                    if effective_fill_nulls:
-                        if current is not None or incoming is None:
-                            return current
-                        field_hlcs[field] = _UNKNOWN_FIELD_HLC
-                        return incoming
-                    if force_fields:
-                        if incoming is None:
-                            return current
-                        # Compare the incoming field's own clock (not only row HLC).
-                        incoming_clock = hlc
-                        if incoming_field_hlcs is not None and incoming_field_hlcs.get(field):
-                            incoming_clock = incoming_field_hlcs[field]
-                        current_clock = field_hlcs.get(field)
-                        if (
-                            current is not None
-                            and current_clock
-                            and current_clock != _UNKNOWN_FIELD_HLC
-                            and not _hlc_dominates(incoming_clock, current_clock)
-                        ):
-                            return current
-                        forced = (
-                            incoming_field_hlcs.get(field)
-                            if incoming_field_hlcs is not None
-                            else None
-                        )
-                        if not forced:
-                            # Missing provenance: do not mint row-HLC authority.
-                            if current is not None:
-                                cur_clock = field_hlcs.get(field)
-                                if cur_clock in (None, _UNKNOWN_FIELD_HLC):
-                                    # Both unknown: deterministic value LWW.
-                                    if str(incoming) > str(current):
-                                        field_hlcs[field] = _UNKNOWN_FIELD_HLC
-                                        return incoming
-                                return current
-                            field_hlcs[field] = _UNKNOWN_FIELD_HLC
-                            return incoming
-                        field_hlcs[field] = forced
-                        return incoming
-                    if incoming_field_hlcs is not None:
-                        clock_in: str | None = incoming_field_hlcs.get(field)
-                        replace_unknown = False
-                    else:
-                        clock_in = hlc
-                        replace_unknown = True
-                    value, clock = _merge_sparse_field(
+                    return _directory_take_field(
+                        field_hlcs,
+                        field,
                         current,
-                        field_hlcs.get(field),
                         incoming,
-                        clock_in,
-                        replace_unknown=replace_unknown,
+                        hlc=hlc,
+                        incoming_field_hlcs=incoming_field_hlcs,
+                        force_fields=force_fields,
+                        effective_fill_nulls=effective_fill_nulls,
                     )
-                    if clock:
-                        field_hlcs[field] = clock
-                    else:
-                        field_hlcs.pop(field, None)
-                    return value
 
                 # workspace_key is required; still LWW by its own field clock so
                 # opposite delivery orders converge.
@@ -6373,24 +6397,23 @@ class SqliteRepository:
                 context_team_id = _take(
                     "context_team_id", existing["context_team_id"], ch.context_team_id
                 )
-                if force_fields and not effective_fill_nulls and incoming_field_hlcs:
-                    repair_hlc = incoming_field_hlcs.get(_REPAIR_HLC_KEY)
-                    if repair_hlc:
-                        field_hlcs[_REPAIR_HLC_KEY] = repair_hlc
+                _directory_apply_repair_hlc(
+                    field_hlcs,
+                    force_fields=force_fields,
+                    effective_fill_nulls=effective_fill_nulls,
+                    incoming_field_hlcs=incoming_field_hlcs,
+                )
                 # Normal LWW for kind/raw/flags. force_fields may only override when the
                 # stored raw is still an isNonExistent stub (do not rewind newer real rows).
-                row_wins = (
-                    False
-                    if effective_fill_nulls
-                    else _hlc_dominates(hlc, existing["updated_hlc"])
+                row_wins = _directory_row_wins(
+                    hlc=hlc,
+                    existing_updated_hlc=existing["updated_hlc"],
+                    effective_fill_nulls=effective_fill_nulls,
                 )
                 if force_fields and not effective_fill_nulls and not row_wins:
-                    try:
-                        existing_raw = json.loads(existing["raw_json"] or "{}")
-                    except json.JSONDecodeError:
-                        existing_raw = {}
-                    if isinstance(existing_raw, dict) and (
-                        existing_raw.get("isNonExistent") or existing_raw.get("is_non_existent")
+                    existing_raw = _loads_dict(existing["raw_json"])
+                    if existing_raw.get("isNonExistent") or existing_raw.get(
+                        "is_non_existent"
                     ):
                         row_wins = True
                 kind = ch.kind if row_wins else existing["kind"]
@@ -6606,25 +6629,19 @@ class SqliteRepository:
                 (user.user_id,),
             ).fetchone()
             if existing is None:
-                field_hlcs = {}
-                for key, val in (
-                    ("name", user.name),
-                    ("real_name", user.real_name),
-                    ("display_name", user.display_name),
-                    ("title", user.title),
-                    ("tz", user.tz),
-                    ("team_id", user.team_id),
-                ):
-                    if val is None:
-                        continue
-                    if incoming_field_hlcs is not None:
-                        field_hlcs[key] = incoming_field_hlcs.get(key, _UNKNOWN_FIELD_HLC)
-                    elif fill_nulls_only:
-                        field_hlcs[key] = _UNKNOWN_FIELD_HLC
-                    else:
-                        field_hlcs[key] = hlc
-                if incoming_field_hlcs and incoming_field_hlcs.get(_REPAIR_HLC_KEY):
-                    field_hlcs[_REPAIR_HLC_KEY] = incoming_field_hlcs[_REPAIR_HLC_KEY]
+                field_hlcs = _directory_seed_field_hlcs(
+                    (
+                        ("name", user.name),
+                        ("real_name", user.real_name),
+                        ("display_name", user.display_name),
+                        ("title", user.title),
+                        ("tz", user.tz),
+                        ("team_id", user.team_id),
+                    ),
+                    hlc=hlc,
+                    incoming_field_hlcs=incoming_field_hlcs,
+                    fill_nulls_only=fill_nulls_only,
+                )
                 self._conn.execute(
                     """
                     INSERT INTO users(
@@ -6661,63 +6678,16 @@ class SqliteRepository:
                 )
 
                 def _take(field: str, current: Any, incoming: Any) -> Any:
-                    if effective_fill_nulls:
-                        if current is not None or incoming is None:
-                            return current
-                        field_hlcs[field] = _UNKNOWN_FIELD_HLC
-                        return incoming
-                    if force_fields:
-                        if incoming is None:
-                            return current
-                        # Compare the incoming field's own clock (not only row HLC).
-                        incoming_clock = hlc
-                        if incoming_field_hlcs is not None and incoming_field_hlcs.get(field):
-                            incoming_clock = incoming_field_hlcs[field]
-                        current_clock = field_hlcs.get(field)
-                        if (
-                            current is not None
-                            and current_clock
-                            and current_clock != _UNKNOWN_FIELD_HLC
-                            and not _hlc_dominates(incoming_clock, current_clock)
-                        ):
-                            return current
-                        forced = (
-                            incoming_field_hlcs.get(field)
-                            if incoming_field_hlcs is not None
-                            else None
-                        )
-                        if not forced:
-                            # Missing provenance: do not mint row-HLC authority.
-                            if current is not None:
-                                cur_clock = field_hlcs.get(field)
-                                if cur_clock in (None, _UNKNOWN_FIELD_HLC):
-                                    # Both unknown: deterministic value LWW.
-                                    if str(incoming) > str(current):
-                                        field_hlcs[field] = _UNKNOWN_FIELD_HLC
-                                        return incoming
-                                return current
-                            field_hlcs[field] = _UNKNOWN_FIELD_HLC
-                            return incoming
-                        field_hlcs[field] = forced
-                        return incoming
-                    if incoming_field_hlcs is not None:
-                        clock_in: str | None = incoming_field_hlcs.get(field)
-                        replace_unknown = False
-                    else:
-                        clock_in = hlc
-                        replace_unknown = True
-                    value, clock = _merge_sparse_field(
+                    return _directory_take_field(
+                        field_hlcs,
+                        field,
                         current,
-                        field_hlcs.get(field),
                         incoming,
-                        clock_in,
-                        replace_unknown=replace_unknown,
+                        hlc=hlc,
+                        incoming_field_hlcs=incoming_field_hlcs,
+                        force_fields=force_fields,
+                        effective_fill_nulls=effective_fill_nulls,
                     )
-                    if clock:
-                        field_hlcs[field] = clock
-                    else:
-                        field_hlcs.pop(field, None)
-                    return value
 
                 name = _take("name", existing["name"], user.name)
                 real_name = _take("real_name", existing["real_name"], user.real_name)
@@ -6725,14 +6695,16 @@ class SqliteRepository:
                 title = _take("title", existing["title"], user.title)
                 tz = _take("tz", existing["tz"], user.tz)
                 team_id = _take("team_id", existing["team_id"], user.team_id)
-                if force_fields and not effective_fill_nulls and incoming_field_hlcs:
-                    repair_hlc = incoming_field_hlcs.get(_REPAIR_HLC_KEY)
-                    if repair_hlc:
-                        field_hlcs[_REPAIR_HLC_KEY] = repair_hlc
-                row_wins = (
-                    False
-                    if effective_fill_nulls
-                    else _hlc_dominates(hlc, existing["updated_hlc"])
+                _directory_apply_repair_hlc(
+                    field_hlcs,
+                    force_fields=force_fields,
+                    effective_fill_nulls=effective_fill_nulls,
+                    incoming_field_hlcs=incoming_field_hlcs,
+                )
+                row_wins = _directory_row_wins(
+                    hlc=hlc,
+                    existing_updated_hlc=existing["updated_hlc"],
+                    effective_fill_nulls=effective_fill_nulls,
                 )
                 flags = {
                     "is_bot": (1 if user.is_bot else 0) if row_wins else existing["is_bot"],
@@ -7801,30 +7773,21 @@ class SqliteRepository:
         if write_sighting and snapshot_id:
             self._ensure_snapshot_for_sighting(snapshot_id, device_id)
 
-        existed = self._conn.execute(
+        # One lookup for existence + pre-update quality (presence upgrade export).
+        prior_quality = self._conn.execute(
             """
-            SELECT 1 FROM message_versions
+            SELECT source_rank, is_partial, is_deletion, raw_json
+            FROM message_versions
             WHERE channel_id=? AND ts=? AND content_sha256=?
             """,
             (obs.channel_id, obs.ts, obs.content_sha256),
         ).fetchone()
+        existed = prior_quality
         raw = json.dumps(obs.raw, ensure_ascii=False)
         target_sha = obs.content_sha256
         folded_row: sqlite3.Row | None = None
         inserted_new = existed is None
         freeze_last_seen = hist_obs or (presence_only and not inserted_new)
-        # Snapshot pre-update quality so presence-only can still export upgrades
-        # after MAX/MIN writes (R20 #5).
-        prior_quality: sqlite3.Row | None = None
-        if existed is not None:
-            prior_quality = self._conn.execute(
-                """
-                SELECT source_rank, is_partial, is_deletion, raw_json
-                FROM message_versions
-                WHERE channel_id=? AND ts=? AND content_sha256=?
-                """,
-                (obs.channel_id, obs.ts, target_sha),
-            ).fetchone()
         # Normalize zero+evidence as unknown before lag validation — matches
         # _upsert_thread_reply_observation so (0, later_tip) is not rejected as
         # lag while the observation path would accept it (R13 #5).
