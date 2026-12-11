@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import sqlite3
@@ -217,8 +218,13 @@ class SqliteIdbBackend:
             for row in cur:
                 raw_val = row[blob_idx]
                 if q_keys:
-                    parts = [str(row[i]) for i in range(len(q_keys))]
-                    key_s = parts[0] if len(parts) == 1 else "|".join(parts)
+                    parts = [row[i] for i in range(len(q_keys))]
+                    if len(parts) == 1:
+                        key_s = "" if parts[0] is None else str(parts[0])
+                    else:
+                        # JSON array keeps composite PK components unambiguous
+                        # (avoid '|' collisions — Copilot R9/R10).
+                        key_s = json.dumps(parts, separators=(",", ":"), ensure_ascii=False)
                 else:
                     key_s = ""
                 decoded: Any | None = None

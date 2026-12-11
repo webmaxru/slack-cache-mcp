@@ -132,3 +132,31 @@ def test_scan_without_rowid_falls_back_to_values(tmp_path: Path) -> None:
     rows = [r for r in backend.iter_records() if r.store == "wr"]
     assert len(rows) == 1
     assert rows[0].key == "a"
+
+
+def test_scan_composite_pk_encoding_unambiguous(tmp_path: Path) -> None:
+    """Composite PK components must not collide via naive join (#29 R10)."""
+    mirror = tmp_path / "mirror"
+    idb = mirror / "IndexedDB"
+    idb.mkdir(parents=True)
+    db_path = idb / "synth.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE comp(a TEXT, b TEXT, value BLOB, PRIMARY KEY(a, b))"
+    )
+    conn.execute(
+        "INSERT INTO comp(a, b, value) VALUES (?, ?, ?)",
+        ("a|b", "c", b"garbage-1"),
+    )
+    conn.execute(
+        "INSERT INTO comp(a, b, value) VALUES (?, ?, ?)",
+        ("a", "b|c", b"garbage-2"),
+    )
+    conn.commit()
+    conn.close()
+
+    backend = SqliteIdbBackend(mirror)
+    keys = sorted(r.key for r in backend.iter_records() if r.store == "comp")
+    assert len(keys) == 2
+    assert keys[0] != keys[1]
+    assert keys == ['["a","b|c"]', '["a|b","c"]']
