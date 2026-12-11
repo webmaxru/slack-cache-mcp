@@ -77,6 +77,15 @@ def run_doctor(settings: Settings) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             source_yield = []
 
+    from slack_cache_mcp.housekeeping import data_dir_size_report
+
+    sizes = data_dir_size_report(settings)
+    # Redact absolute data_dir from nested size report for doctor output.
+    sizes = {
+        **sizes,
+        "data_dir": redact_path(settings.data_dir),
+    }
+
     edge_profiles = [p for p in profiles if p.is_edge_browser]
     return {
         "profiles": [
@@ -112,4 +121,13 @@ def run_doctor(settings: Settings) -> dict[str, Any]:
         "vault_objects": vault_objects,
         "vault_keep": settings.vault_keep,
         "vault_keep_days": settings.vault_keep_days,
+        "data_dir_sizes": sizes,
+        "data_dir_over_budget": bool(sizes.get("over_budget")),
+        "data_dir_budget_bytes": sizes.get("budget_bytes"),
+        "housekeeping": {
+            "enabled": settings.housekeeping_enabled,
+            "backup_keep_per_schema": settings.backup_keep_per_schema,
+            "backup_max_age_days": settings.backup_max_age_days,
+            "orphan_tmp_min_age_hours": settings.orphan_tmp_min_age_hours,
+        },
     }

@@ -34,7 +34,13 @@ class JsonLineFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False, default=str)
 
 
-def setup_daemon_logging(logs_dir: Path, *, level: int = logging.INFO) -> logging.Logger:
+def setup_daemon_logging(
+    logs_dir: Path,
+    *,
+    level: int = logging.INFO,
+    backup_count: int = 14,
+    max_bytes: int | None = None,
+) -> logging.Logger:
     logs_dir.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger("slackcache.daemon")
     logger.setLevel(level)
@@ -48,10 +54,12 @@ def setup_daemon_logging(logs_dir: Path, *, level: int = logging.INFO) -> loggin
             pass
     logger.propagate = False
     path = logs_dir / "daemon.log"
+    # Timed midnight rotation; optional size cap via housekeeping.rotate_oversized_logs.
+    _ = max_bytes  # documented for callers; size rotation is file-based in housekeeping
     handler = TimedRotatingFileHandler(
         path,
         when="midnight",
-        backupCount=14,
+        backupCount=max(int(backup_count), 1),
         encoding="utf-8",
         utc=True,
     )

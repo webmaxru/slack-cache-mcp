@@ -642,11 +642,19 @@ class MigrateMixin:
         """One-shot v10 repair/backfill (idempotent via meta flag)."""
         # Best-effort local backup before destructive observation repair.
         backup_path = ""
+        marker_path: Path | None = None
         with contextlib.suppress(Exception):
             from slack_cache_mcp.backup import backup_archive
+            from slack_cache_mcp.housekeeping import (
+                MIGRATE_IN_PROGRESS_NAME,
+                clear_activity_marker,
+                write_activity_marker,
+            )
 
             db_path = Path(self._conn.execute("PRAGMA database_list").fetchone()[2] or "")
             if db_path.is_file():
+                marker_path = db_path.parent / MIGRATE_IN_PROGRESS_NAME
+                write_activity_marker(marker_path)
                 backups_dir = db_path.parent / "backups"
                 result = backup_archive(db_path, backups_dir)
                 if result.get("ok"):
@@ -767,7 +775,22 @@ class MigrateMixin:
                 """,
                 (k, v),
             )
+        # Schedule grace-period prune of the migrate backup (missing path is fine).
+        with contextlib.suppress(Exception):
+            from slack_cache_mcp.config import Settings
+            from slack_cache_mcp.housekeeping import set_migrate_backup_prune_after
+
+            set_migrate_backup_prune_after(
+                self._conn,
+                meta_key="issue23_v10_backup_path",
+                grace_hours=float(Settings().backup_migrate_grace_hours),
+            )
         self._conn.commit()
+        if marker_path is not None:
+            with contextlib.suppress(Exception):
+                from slack_cache_mcp.housekeeping import clear_activity_marker
+
+                clear_activity_marker(marker_path)
 
     def _normalize_thread_observation_iso_pks(self) -> int:
         """Pad ``observed_at`` PK values, merging collisions into the padded row."""
@@ -1131,45 +1154,69 @@ class MigrateMixin:
         # Best-effort local backup before destructive observation/change-log repair.
         # v10 archives skip the v10 backup path, so v11 must take its own snapshot.
         backup_path = ""
+        marker_path: Path | None = None
         with contextlib.suppress(Exception):
             from slack_cache_mcp.backup import backup_archive
+            from slack_cache_mcp.housekeeping import (
+                MIGRATE_IN_PROGRESS_NAME,
+                write_activity_marker,
+            )
 
             db_path = Path(
                 self._conn.execute("PRAGMA database_list").fetchone()[2] or ""
             )
             if db_path.is_file():
+                marker_path = db_path.parent / MIGRATE_IN_PROGRESS_NAME
+                write_activity_marker(marker_path)
                 backups_dir = db_path.parent / "backups"
                 # Distinct v11 label so a same-second v10 backup is not overwritten.
                 result = backup_archive(db_path, backups_dir, label="v11")
                 if result.get("ok"):
                     backup_path = str(result.get("path") or "")
-        deleted = self._delete_chimera_and_lag_observations_v11()
-        ingested_fixed = self._rebackfill_ingested_at_min_v11()
-        orphans_fixed = self._repair_orphan_snapshot_refs_v11()
-        hlc_fixed = self._repair_change_log_hlc_monotonic_v10()
-        rehashed = self._rehash_change_log_canonical_identity_v11()
-        # Selection rules changed under v11 (live_selection_last_seen); rebuild
-        # multi-version projections + search docs before the completion marker
-        # so reads are not stuck on a hist-inflated winner (R23 #1).
-        reprojected = self._reproject_multi_version_messages_v11()
-        for k, v in (
-            ("issue25_observation_integrity_v11", "1"),
-            ("issue25_v11_backup_path", backup_path),
-            ("issue25_chimeras_deleted", str(deleted)),
-            ("issue25_ingested_at_rebackfilled", str(ingested_fixed)),
-            ("issue25_orphan_snapshots_repaired", str(orphans_fixed)),
-            ("issue25_hlc_monotonic_fixed", str(hlc_fixed)),
-            ("issue25_change_log_rehashed", str(rehashed)),
-            ("issue25_multi_version_reprojected", str(reprojected)),
-        ):
-            self._conn.execute(
-                """
-                INSERT INTO meta(key, value) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value=excluded.value
-                """,
-                (k, v),
-            )
-        self._conn.commit()
+        try:
+            deleted = self._delete_chimera_and_lag_observations_v11()
+            ingested_fixed = self._rebackfill_ingested_at_min_v11()
+            orphans_fixed = self._repair_orphan_snapshot_refs_v11()
+            hlc_fixed = self._repair_change_log_hlc_monotonic_v10()
+            rehashed = self._rehash_change_log_canonical_identity_v11()
+            # Selection rules changed under v11 (live_selection_last_seen); rebuild
+            # multi-version projections + search docs before the completion marker
+            # so reads are not stuck on a hist-inflated winner (R23 #1).
+            reprojected = self._reproject_multi_version_messages_v11()
+            for k, v in (
+                ("issue25_observation_integrity_v11", "1"),
+                ("issue25_v11_backup_path", backup_path),
+                ("issue25_chimeras_deleted", str(deleted)),
+                ("issue25_ingested_at_rebackfilled", str(ingested_fixed)),
+                ("issue25_orphan_snapshots_repaired", str(orphans_fixed)),
+                ("issue25_hlc_monotonic_fixed", str(hlc_fixed)),
+                ("issue25_change_log_rehashed", str(rehashed)),
+                ("issue25_multi_version_reprojected", str(reprojected)),
+            ):
+                self._conn.execute(
+                    """
+                    INSERT INTO meta(key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                    """,
+                    (k, v),
+                )
+            # Grace prune: meta path may later be missing; housekeeping tolerates that.
+            with contextlib.suppress(Exception):
+                from slack_cache_mcp.config import Settings
+                from slack_cache_mcp.housekeeping import set_migrate_backup_prune_after
+
+                set_migrate_backup_prune_after(
+                    self._conn,
+                    meta_key="issue25_v11_backup_path",
+                    grace_hours=float(Settings().backup_migrate_grace_hours),
+                )
+            self._conn.commit()
+        finally:
+            if marker_path is not None:
+                with contextlib.suppress(Exception):
+                    from slack_cache_mcp.housekeeping import clear_activity_marker
+
+                    clear_activity_marker(marker_path)
 
     def _migrate_issue29_schema(self) -> None:
         """Schema v12: IDB record/generation identity on thread observations (issue #29).

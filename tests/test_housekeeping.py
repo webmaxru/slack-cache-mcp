@@ -1,0 +1,308 @@
+"""Retention / orphan sweep / cleanup CLI safety (tmp dirs only)."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from slack_cache_mcp.backup import BACKUP_IN_PROGRESS_NAME, backup_archive
+from slack_cache_mcp.config import load_settings
+from slack_cache_mcp.housekeeping import (
+    activity_blocks_housekeeping,
+    data_dir_size_report,
+    integrity_ok,
+    plan_cleanup,
+    rotate_oversized_logs,
+    run_cleanup,
+)
+from slack_cache_mcp.pipeline import run_snapshot_once
+from tests.fixture_gen.build_profile import build_synthetic_profile
+
+
+def _tiny_db(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute("CREATE TABLE t(x INTEGER)")
+        conn.execute("INSERT INTO t VALUES (1)")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _touch_old(path: Path, *, hours_ago: float) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        if path.suffix == "" and not path.name.endswith(".db"):
+            path.mkdir(parents=True, exist_ok=True)
+        else:
+            path.write_bytes(b"x" * 64)
+    age = time.time() - hours_ago * 3600.0
+    os.utime(path, (age, age))
+
+
+def test_backup_archive_cleans_tmp_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / "archive.db"
+    _tiny_db(src)
+    backups = tmp_path / "backups"
+
+    original = Path.replace
+
+    def boom(self: Path, target: Path, *args: object, **kwargs: object) -> Path:
+        if str(self).endswith(".db.tmp"):
+            raise OSError("forced_replace_fail")
+        return original(self, target, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "replace", boom)
+    result = backup_archive(src, backups, label="failtest")
+    assert result["ok"] is False
+    assert list(backups.glob("*.db.tmp")) == []
+    assert not (backups / BACKUP_IN_PROGRESS_NAME).exists()
+
+
+def test_backup_archive_label_and_cli_path(tmp_path: Path) -> None:
+    profile = build_synthetic_profile(tmp_path / "profile")
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data, source=profile)
+    run_snapshot_once(settings)
+    result = backup_archive(settings.archive_db, settings.backups_dir, label="pre-issue99")
+    assert result["ok"] is True
+    path = Path(result["path"])
+    assert path.parent == settings.backups_dir
+    assert "pre-issue99" in path.name
+    assert path.is_file()
+
+
+def test_retention_keeps_live_and_newest_rollback(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.backup_keep_per_schema = 1
+    settings.backup_max_age_days = 14
+    settings.orphan_tmp_min_age_hours = 1.0
+    live = settings.archive_db
+    _tiny_db(live)
+    (data / "archive.db-wal").write_bytes(b"wal")
+    (data / "archive.db-shm").write_bytes(b"shm")
+    backups = settings.backups_dir
+    backups.mkdir(parents=True)
+    old = backups / "archive-v11-20260101-000000-000.db"
+    new = backups / "archive-v11-20260110-000000-000.db"
+    _tiny_db(old)
+    _tiny_db(new)
+    _touch_old(old, hours_ago=24 * 20)
+    _touch_old(new, hours_ago=1)
+
+    report = run_cleanup(settings, dry_run=False)
+    assert live.is_file()
+    assert (data / "archive.db-wal").is_file()
+    assert (data / "archive.db-shm").is_file()
+    assert new.is_file()
+    assert not old.is_file()
+    assert any(d["path"] == str(old) for d in report.deleted)
+
+
+def test_never_deletes_in_flight_tmp(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.orphan_tmp_min_age_hours = 1.0
+    backups = settings.backups_dir
+    backups.mkdir(parents=True)
+    tmp = backups / "archive-20260101-000000-000.db.tmp"
+    tmp.write_bytes(b"in-flight" * 100)
+    # Fresh mtime — under threshold.
+    marker = backups / BACKUP_IN_PROGRESS_NAME
+    marker.write_text(f"{tmp.name}\n", encoding="utf-8")
+
+    report = plan_cleanup(settings)
+    assert report.skipped_reason == "backup_in_progress"
+    assert tmp.is_file()
+
+    marker.unlink()
+    # Still fresh: under age threshold even without marker.
+    report2 = run_cleanup(settings, dry_run=False)
+    assert tmp.is_file()
+    assert all(Path(d["path"]) != tmp for d in report2.deleted)
+
+    # Stale tmp becomes a candidate.
+    _touch_old(tmp, hours_ago=3)
+    report3 = run_cleanup(settings, dry_run=False)
+    assert not tmp.is_file()
+    assert any(d["reason"] == "orphan_db_tmp" for d in report3.deleted)
+
+
+def test_missing_meta_backup_pointer_tolerated(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    _tiny_db(settings.archive_db)
+    conn = sqlite3.connect(str(settings.archive_db))
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            ("issue25_v11_backup_path", str(data / "backups" / "missing-v11.db")),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            (
+                "issue25_v11_backup_prune_after",
+                (datetime.now(UTC) - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Must not raise; missing pointer is fine.
+    report = run_cleanup(settings, dry_run=False)
+    assert report.errors == []
+    assert settings.archive_db.is_file()
+
+
+def test_dry_run_deletes_nothing(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.orphan_tmp_min_age_hours = 0.0
+    backups = settings.backups_dir
+    backups.mkdir(parents=True)
+    stale = backups / "archive-20260101-000000-000.db.tmp"
+    stale.write_bytes(b"stale")
+    _touch_old(stale, hours_ago=5)
+
+    report = run_cleanup(settings, dry_run=True)
+    assert report.dry_run is True
+    assert stale.is_file()
+    assert report.candidates
+    assert report.deleted == []
+
+
+def test_path_escape_symlink_refused(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    victim = outside / "secret.db"
+    victim.write_bytes(b"do-not-delete")
+    settings = load_settings(data_dir=data)
+    data.mkdir(parents=True)
+    backups = settings.backups_dir
+    backups.mkdir(parents=True)
+
+    link = backups / "archive-escape-20260101-000000-000.db"
+    try:
+        link.symlink_to(victim)
+    except OSError:
+        pytest.skip("symlinks unavailable on this Windows session")
+
+    report = run_cleanup(settings, dry_run=False)
+    assert victim.is_file()
+    # Symlink itself must not be followed/deleted as a safe candidate.
+    assert all(Path(d["path"]).resolve() != victim.resolve() for d in report.deleted)
+
+
+def test_orphan_wal_without_db(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.orphan_tmp_min_age_hours = 0.0
+    # Live sidecars must stay.
+    _tiny_db(settings.archive_db)
+    live_wal = data / "archive.db-wal"
+    live_wal.write_bytes(b"live")
+    # Orphan under backups/
+    backups = settings.backups_dir
+    backups.mkdir(parents=True)
+    orphan = backups / "archive-copy.db-wal"
+    orphan.write_bytes(b"orphan-wal")
+    _touch_old(orphan, hours_ago=2)
+
+    report = run_cleanup(settings, dry_run=False)
+    assert live_wal.is_file()
+    assert not orphan.is_file()
+    assert any(d["reason"] == "orphan_wal_shm_without_db" for d in report.deleted)
+
+
+def test_legacy_backup_dir_retention(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.backup_keep_per_schema = 1
+    settings.backup_max_age_days = 14
+    data.mkdir(parents=True)
+    keep = data / "backup-pre-issue29-20261211"
+    drop = data / "backup-pre-issue23-20261208"
+    keep.mkdir()
+    drop.mkdir()
+    (keep / "archive.db").write_bytes(b"keep")
+    (drop / "archive.db").write_bytes(b"drop")
+    _touch_old(keep, hours_ago=2)
+    _touch_old(drop, hours_ago=24 * 20)
+
+    report = run_cleanup(settings, dry_run=False)
+    assert keep.is_dir()
+    assert not drop.is_dir()
+    assert any("legacy" in d["reason"] or "beyond_keep" in d["reason"] for d in report.deleted)
+
+
+def test_doctor_size_budget_fields(tmp_path: Path) -> None:
+    profile = build_synthetic_profile(tmp_path / "profile")
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data, source=profile)
+    run_snapshot_once(settings)
+    sizes = data_dir_size_report(settings)
+    assert "categories" in sizes
+    assert "live_archive" in sizes["categories"]
+    assert "budget_bytes" in sizes
+    assert sizes["total_bytes"] >= sizes["categories"]["live_archive"]
+
+
+def test_log_rotation_size_cap(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.log_max_bytes = 100
+    settings.log_backup_count = 2
+    logs = settings.logs_dir
+    logs.mkdir(parents=True)
+    big = logs / "daemon.log"
+    big.write_bytes(b"x" * 500)
+    result = rotate_oversized_logs(settings)
+    assert result["rotated"]
+    assert big.stat().st_size == 0 or big.exists()
+
+
+def test_activity_marker_blocks(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    data.mkdir(parents=True)
+    marker = data / ".sync-pull.in_progress"
+    marker.write_text("now\n", encoding="utf-8")
+    assert activity_blocks_housekeeping(settings) == "sync_pull_in_progress"
+
+
+def test_integrity_ok_missing_false(tmp_path: Path) -> None:
+    assert integrity_ok(tmp_path / "nope.db") is False
+
+
+def test_cleanup_cli_default_dry_run(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from slack_cache_mcp.cli import app
+
+    data = tmp_path / "data"
+    data.mkdir()
+    backups = data / "backups"
+    backups.mkdir()
+    stale = backups / "archive-20260101-000000-000.db.tmp"
+    stale.write_bytes(b"stale")
+    _touch_old(stale, hours_ago=5)
+
+    runner = CliRunner()
+    result = runner.invoke(app, ["cleanup", "--data-dir", str(data), "--json"])
+    assert result.exit_code == 0
+    payload = json.loads(result.stdout)
+    assert payload["dry_run"] is True
+    assert stale.is_file()

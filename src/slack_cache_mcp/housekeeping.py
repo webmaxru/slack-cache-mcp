@@ -1,0 +1,872 @@
+"""Data-dir retention, orphan sweep, and size inventory (offline-only).
+
+Never touches live ``archive.db`` / ``-wal`` / ``-shm``, ``models/``, ``mirror/``,
+``vault/``, ``scripts/``, OneDrive exchange bundles, or anything outside the
+configured data dir (and its ``backups/`` subtree).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import re
+import shutil
+import sqlite3
+import time
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from slack_cache_mcp.backup import BACKUP_IN_PROGRESS_NAME
+from slack_cache_mcp.config import Settings
+from slack_cache_mcp.desktop.snapshot import _is_linkish, _resolved_under
+
+# Activity markers under data_dir / backups_dir — housekeeping skips when fresh.
+MIGRATE_IN_PROGRESS_NAME = ".migrate.in_progress"
+SYNC_PULL_IN_PROGRESS_NAME = ".sync-pull.in_progress"
+HOUSEKEEP_STATE_NAME = ".housekeeping_last_run"
+
+# Top-level names that must never be deleted or swept into.
+_PROTECTED_TOP = frozenset(
+    {
+        "archive.db",
+        "archive.db-wal",
+        "archive.db-shm",
+        "models",
+        "mirror",
+        "vault",
+        "scripts",
+        "device.json",
+        "device.secrets",
+        "logs",  # rotated separately; not deleted wholesale
+        "backups",  # contents pruned; directory itself kept
+    }
+)
+
+_LEGACY_BACKUP_DIR_RE = re.compile(r"^backup-pre-issue", re.IGNORECASE)
+_BACKUP_STAMP_RE = re.compile(r"(?:^|-)(\d{8}-\d{6}(?:-\d{3})?)$")
+_VERIFY_DIR_RE = re.compile(r"^(?:verify|tmp|temp)[-_]", re.IGNORECASE)
+
+_META_BACKUP_KEYS = (
+    "issue23_v10_backup_path",
+    "issue25_v11_backup_path",
+)
+
+
+@dataclass(frozen=True)
+class CleanupCandidate:
+    path: Path
+    size_bytes: int
+    reason: str
+    category: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "path": str(self.path),
+            "bytes": self.size_bytes,
+            "reason": self.reason,
+            "category": self.category,
+        }
+
+
+@dataclass
+class CleanupReport:
+    dry_run: bool
+    skipped_reason: str | None = None
+    candidates: list[CleanupCandidate] = field(default_factory=list)
+    deleted: list[dict[str, Any]] = field(default_factory=list)
+    errors: list[dict[str, str]] = field(default_factory=list)
+    kept: list[dict[str, Any]] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "ok": not self.errors or bool(self.deleted) or self.dry_run,
+            "dry_run": self.dry_run,
+            "skipped_reason": self.skipped_reason,
+            "candidates": [c.as_dict() for c in self.candidates],
+            "deleted": list(self.deleted),
+            "errors": list(self.errors),
+            "kept": list(self.kept),
+            "candidate_bytes": sum(c.size_bytes for c in self.candidates),
+            "deleted_bytes": sum(int(d.get("bytes") or 0) for d in self.deleted),
+        }
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def _path_size(path: Path) -> int:
+    try:
+        if path.is_symlink():
+            return 0
+        if path.is_file():
+            return int(path.stat().st_size)
+        if path.is_dir():
+            total = 0
+            for child in path.rglob("*"):
+                with contextlib.suppress(OSError):
+                    if child.is_file() and not child.is_symlink():
+                        total += int(child.stat().st_size)
+            return total
+    except OSError:
+        return 0
+    return 0
+
+
+def _safe_under_data_dir(path: Path, data_dir: Path) -> bool:
+    """True when path resolves under data_dir without symlink/junction escape."""
+    try:
+        if _is_linkish(path, up_to=data_dir):
+            return False
+        return _resolved_under(path, data_dir, profile=data_dir)
+    except OSError:
+        return False
+
+
+def _is_live_archive_sidecar(path: Path, data_dir: Path) -> bool:
+    name = path.name.lower()
+    if name not in {"archive.db", "archive.db-wal", "archive.db-shm"}:
+        return False
+    try:
+        return path.parent.resolve() == data_dir.resolve()
+    except OSError:
+        return False
+
+
+def _marker_active(path: Path, *, max_age_s: float) -> bool:
+    try:
+        if not path.is_file():
+            return False
+        age = time.time() - path.stat().st_mtime
+        return age <= max_age_s
+    except OSError:
+        return False
+
+
+def activity_blocks_housekeeping(settings: Settings) -> str | None:
+    """Return a reason string when migrate/backup/sync-pull appears active."""
+    data_dir = settings.data_dir
+    backups_dir = settings.backups_dir
+    # Backup marker: allow up to orphan_tmp_min_age so long backups are protected.
+    max_age = max(float(settings.orphan_tmp_min_age_hours) * 3600.0, 3600.0)
+    checks = (
+        (backups_dir / BACKUP_IN_PROGRESS_NAME, "backup_in_progress"),
+        (data_dir / MIGRATE_IN_PROGRESS_NAME, "migrate_in_progress"),
+        (data_dir / SYNC_PULL_IN_PROGRESS_NAME, "sync_pull_in_progress"),
+    )
+    for marker, reason in checks:
+        if _marker_active(marker, max_age_s=max_age):
+            return reason
+    return None
+
+
+def write_activity_marker(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{_utcnow().isoformat()}\n", encoding="utf-8")
+
+
+def clear_activity_marker(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
+
+
+def integrity_ok(db_path: Path) -> bool:
+    """Offline integrity_check; missing file is tolerated (meta pointers may be stale)."""
+    if not db_path.is_file():
+        return False
+    try:
+        uri = db_path.resolve().as_uri()
+        uri = f"{uri}&mode=ro" if "?" in uri else f"{uri}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            row = conn.execute("PRAGMA integrity_check").fetchone()
+            return row is not None and row[0] == "ok"
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+def _parse_backup_label(name: str) -> str | None:
+    """Extract label from ``archive-{label}-{stamp}.db``; None if unlabeled/invalid."""
+    lower = name.lower()
+    if not lower.endswith(".db") or lower.endswith(".db.tmp"):
+        return None
+    stem = name[: -len(".db")]
+    if not stem.lower().startswith("archive-"):
+        return None
+    rest = stem[len("archive-") :]
+    m = _BACKUP_STAMP_RE.search(rest)
+    if not m:
+        return None
+    if m.start() == 0:
+        return None  # archive-{stamp}.db
+    prefix = rest[: m.start()].rstrip("-")
+    return prefix or None
+
+
+def _backup_mtime(path: Path) -> float:
+    try:
+        return float(path.stat().st_mtime)
+    except OSError:
+        return 0.0
+
+
+def _read_meta_backup_paths(archive_db: Path) -> dict[str, str]:
+    """Best-effort meta *_backup_path reads; missing archive or keys → empty."""
+    out: dict[str, str] = {}
+    if not archive_db.is_file():
+        return out
+    try:
+        uri = archive_db.resolve().as_uri()
+        uri = f"{uri}&mode=ro" if "?" in uri else f"{uri}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            for key in _META_BACKUP_KEYS:
+                row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+                if row and row[0]:
+                    out[key] = str(row[0])
+            # Grace timestamps written after successful migrate.
+            for key in (
+                "issue23_v10_backup_prune_after",
+                "issue25_v11_backup_prune_after",
+            ):
+                row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+                if row and row[0]:
+                    out[key] = str(row[0])
+        finally:
+            conn.close()
+    except Exception:
+        return out
+    return out
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    with contextlib.suppress(ValueError):
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        return datetime.fromisoformat(text)
+    return None
+
+
+def _collect_orphan_tmp(
+    settings: Settings,
+    *,
+    now: float,
+) -> list[CleanupCandidate]:
+    """Stale ``*.db.tmp`` (+ WAL/SHM) and abandoned verify/tmp dirs."""
+    data_dir = settings.data_dir
+    min_age_s = float(settings.orphan_tmp_min_age_hours) * 3600.0
+    out: list[CleanupCandidate] = []
+    if not data_dir.is_dir():
+        return out
+
+    # Walk only data_dir top-level + backups/ (never models/mirror/vault/scripts).
+    search_roots: list[Path] = [data_dir]
+    if settings.backups_dir.is_dir():
+        search_roots.append(settings.backups_dir)
+
+    seen: set[Path] = set()
+    for root in search_roots:
+        if not _safe_under_data_dir(root, data_dir) and root != data_dir:
+            continue
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry in seen:
+                continue
+            seen.add(entry)
+            if not _safe_under_data_dir(entry, data_dir):
+                continue
+            if _is_live_archive_sidecar(entry, data_dir):
+                continue
+            name = entry.name
+            # Skip protected top-level dirs entirely (except backups contents via root).
+            if root == data_dir and name.lower() in {n.lower() for n in _PROTECTED_TOP}:
+                if name.lower() != "backups":
+                    continue
+
+            # Orphan .db.tmp (+ sidecars)
+            if entry.is_file() and name.lower().endswith(".db.tmp"):
+                try:
+                    age = now - entry.stat().st_mtime
+                except OSError:
+                    continue
+                if age < min_age_s:
+                    continue
+                # Skip when a live backup marker names this tmp.
+                marker = settings.backups_dir / BACKUP_IN_PROGRESS_NAME
+                if marker.is_file():
+                    with contextlib.suppress(OSError):
+                        if name in marker.read_text(encoding="utf-8"):
+                            continue
+                size = _path_size(entry)
+                out.append(
+                    CleanupCandidate(
+                        path=entry,
+                        size_bytes=size,
+                        reason="orphan_db_tmp",
+                        category="orphan_tmp",
+                    )
+                )
+                for side in (Path(str(entry) + "-wal"), Path(str(entry) + "-shm")):
+                    if side.is_file() and _safe_under_data_dir(side, data_dir):
+                        out.append(
+                            CleanupCandidate(
+                                path=side,
+                                size_bytes=_path_size(side),
+                                reason="orphan_db_tmp_sidecar",
+                                category="orphan_tmp",
+                            )
+                        )
+                continue
+
+            # Raw -wal/-shm without matching .db (never live archive sidecars).
+            lower = name.lower()
+            if entry.is_file() and (lower.endswith(".db-wal") or lower.endswith(".db-shm")):
+                if _is_live_archive_sidecar(entry, data_dir):
+                    continue
+                base = name[: -len("-wal")] if lower.endswith("-wal") else name[: -len("-shm")]
+                sibling = entry.with_name(base)
+                # Also accept archive-*.db.tmp as the "matching" parent for .tmp-wal.
+                if sibling.is_file() or Path(str(sibling) + ".tmp").is_file():
+                    # Matching DB exists — not an orphan (unless under legacy backup
+                    # folders handled as whole-dir retention).
+                    continue
+                try:
+                    age = now - entry.stat().st_mtime
+                except OSError:
+                    continue
+                if age < min_age_s:
+                    continue
+                out.append(
+                    CleanupCandidate(
+                        path=entry,
+                        size_bytes=_path_size(entry),
+                        reason="orphan_wal_shm_without_db",
+                        category="orphan_wal",
+                    )
+                )
+                continue
+
+            # Abandoned verify/tmp dirs at data_dir top level.
+            if (
+                root == data_dir
+                and entry.is_dir()
+                and not entry.is_symlink()
+                and _VERIFY_DIR_RE.match(name)
+            ):
+                try:
+                    age = now - entry.stat().st_mtime
+                except OSError:
+                    continue
+                if age < min_age_s:
+                    continue
+                out.append(
+                    CleanupCandidate(
+                        path=entry,
+                        size_bytes=_path_size(entry),
+                        reason="abandoned_temp_verify_dir",
+                        category="orphan_dir",
+                    )
+                )
+    return out
+
+
+def _collect_retention_candidates(
+    settings: Settings,
+    *,
+    now_dt: datetime,
+) -> tuple[list[CleanupCandidate], list[dict[str, Any]]]:
+    """Select backup files/folders to prune; return (candidates, kept summaries)."""
+    data_dir = settings.data_dir
+    backups_dir = settings.backups_dir
+    keep_n = max(int(settings.backup_keep_per_schema), 0)
+    max_age = timedelta(days=max(int(settings.backup_max_age_days), 0))
+    candidates: list[CleanupCandidate] = []
+    kept: list[dict[str, Any]] = []
+
+    # Group product backups under backups/: label -> [(mtime, path)]
+    by_label: dict[str, list[tuple[float, Path]]] = {}
+    if backups_dir.is_dir() and _safe_under_data_dir(backups_dir, data_dir):
+        try:
+            entries = list(backups_dir.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            if not _safe_under_data_dir(entry, data_dir):
+                continue
+            if not entry.name.lower().endswith(".db"):
+                continue
+            if entry.name.lower().endswith(".db.tmp"):
+                continue
+            label = _parse_backup_label(entry.name) or "_unlabeled"
+            by_label.setdefault(label, []).append((_backup_mtime(entry), entry))
+
+    meta = _read_meta_backup_paths(settings.archive_db)
+    # Migration backups eligible for grace prune once prune_after has passed.
+    migrate_paths: dict[Path, str] = {}
+    for meta_key, prune_key, migrate_reason in (
+        (
+            "issue23_v10_backup_path",
+            "issue23_v10_backup_prune_after",
+            "migrate_backup_past_grace",
+        ),
+        (
+            "issue25_v11_backup_path",
+            "issue25_v11_backup_prune_after",
+            "migrate_backup_past_grace",
+        ),
+    ):
+        raw = meta.get(meta_key) or ""
+        if not raw:
+            continue
+        path = Path(raw)
+        # Tolerate missing files: nothing to prune, pointer may already be stale.
+        if not path.is_file():
+            continue
+        if not _safe_under_data_dir(path, data_dir):
+            continue
+        prune_after = _parse_iso(meta.get(prune_key))
+        if prune_after is not None and now_dt >= prune_after:
+            migrate_paths[path.resolve()] = migrate_reason
+
+    queued: set[Path] = set()
+    for label, items in by_label.items():
+        items.sort(key=lambda t: t[0], reverse=True)
+        # Verify newest keepers before pruning older ones. Migrate backups past
+        # their grace window are eligible even when they are the newest of a label.
+        keepers: list[Path] = []
+        for _mtime, path in items[:keep_n]:
+            resolved = path.resolve()
+            if resolved in migrate_paths:
+                candidates.append(
+                    CleanupCandidate(
+                        path=path,
+                        size_bytes=_path_size(path),
+                        reason=migrate_paths[resolved],
+                        category="retention",
+                    )
+                )
+                queued.add(resolved)
+                continue
+            if integrity_ok(path):
+                keepers.append(path)
+                kept.append(
+                    {
+                        "path": str(path),
+                        "label": label,
+                        "reason": "newest_per_schema",
+                    }
+                )
+            else:
+                # Corrupt keeper is itself a prune candidate.
+                candidates.append(
+                    CleanupCandidate(
+                        path=path,
+                        size_bytes=_path_size(path),
+                        reason="backup_integrity_failed",
+                        category="retention",
+                    )
+                )
+                queued.add(resolved)
+        keeper_set = {p.resolve() for p in keepers}
+        for mtime, path in items:
+            resolved = path.resolve()
+            if resolved in keeper_set or resolved in queued:
+                continue
+            age = now_dt - datetime.fromtimestamp(mtime, tz=UTC)
+            prune_reason: str | None = None
+            if resolved in migrate_paths:
+                prune_reason = migrate_paths[resolved]
+            elif age > max_age:
+                prune_reason = f"older_than_{settings.backup_max_age_days}d"
+            elif keep_n >= 0 and path not in keepers:
+                # Beyond keep-N even if young (schema gens keep only newest N).
+                prune_reason = f"beyond_keep_{keep_n}_per_schema"
+            if prune_reason is None:
+                kept.append(
+                    {
+                        "path": str(path),
+                        "label": label,
+                        "reason": "within_age_and_keep",
+                    }
+                )
+                continue
+            candidates.append(
+                CleanupCandidate(
+                    path=path,
+                    size_bytes=_path_size(path),
+                    reason=prune_reason,
+                    category="retention",
+                )
+            )
+            queued.add(resolved)
+
+    # Legacy deploy folders backup-pre-issue* at data_dir root.
+    if data_dir.is_dir():
+        try:
+            top = list(data_dir.iterdir())
+        except OSError:
+            top = []
+        legacy: list[tuple[float, Path]] = []
+        for entry in top:
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            if not _LEGACY_BACKUP_DIR_RE.match(entry.name):
+                continue
+            if not _safe_under_data_dir(entry, data_dir):
+                continue
+            legacy.append((_backup_mtime(entry), entry))
+        legacy.sort(key=lambda t: t[0], reverse=True)
+        # Keep newest N legacy folders (same keep_n); age-prune the rest.
+        for idx, (mtime, entry) in enumerate(legacy):
+            age = now_dt - datetime.fromtimestamp(mtime, tz=UTC)
+            if idx < keep_n and age <= max_age:
+                kept.append(
+                    {
+                        "path": str(entry),
+                        "label": "legacy_pre_issue",
+                        "reason": "newest_legacy_within_age",
+                    }
+                )
+                continue
+            if idx < keep_n and age > max_age:
+                # Still keep newest if within keep_n regardless of age? Spec says
+                # newest N per schema generation + age for others. Treat legacy as
+                # one generation: keep newest N always; age-prune older.
+                kept.append(
+                    {
+                        "path": str(entry),
+                        "label": "legacy_pre_issue",
+                        "reason": "newest_legacy_keep_n",
+                    }
+                )
+                continue
+            reason = (
+                f"beyond_keep_{keep_n}_legacy"
+                if idx >= keep_n
+                else f"older_than_{settings.backup_max_age_days}d"
+            )
+            candidates.append(
+                CleanupCandidate(
+                    path=entry,
+                    size_bytes=_path_size(entry),
+                    reason=reason,
+                    category="legacy_backup_dir",
+                )
+            )
+
+    return candidates, kept
+
+
+def plan_cleanup(settings: Settings) -> CleanupReport:
+    """List every cleanup candidate with size and reason (no deletes)."""
+    report = CleanupReport(dry_run=True)
+    block = activity_blocks_housekeeping(settings)
+    if block:
+        report.skipped_reason = block
+        return report
+
+    now = time.time()
+    now_dt = _utcnow()
+    orphans = _collect_orphan_tmp(settings, now=now)
+    retention, kept = _collect_retention_candidates(settings, now_dt=now_dt)
+    # Deduplicate by resolved path.
+    seen: set[str] = set()
+    for c in [*orphans, *retention]:
+        key = str(c.path.resolve()) if c.path.exists() else str(c.path)
+        if key in seen:
+            continue
+        seen.add(key)
+        report.candidates.append(c)
+    report.kept = kept
+    return report
+
+
+def _delete_candidate(path: Path, data_dir: Path) -> None:
+    if not _safe_under_data_dir(path, data_dir):
+        raise PermissionError("path_escape")
+    if _is_live_archive_sidecar(path, data_dir):
+        raise PermissionError("live_archive_protected")
+    # Refuse protected top-level names.
+    try:
+        if path.parent.resolve() == data_dir.resolve() and path.name in _PROTECTED_TOP:
+            raise PermissionError("protected_top_level")
+    except OSError as exc:
+        raise PermissionError("resolve_failed") from exc
+    if path.is_symlink() or _is_linkish(path, up_to=data_dir):
+        raise PermissionError("symlink_refused")
+    if path.is_dir():
+        shutil.rmtree(path)
+    elif path.is_file():
+        path.unlink()
+    else:
+        # Missing is fine (race / already pruned).
+        return
+
+
+def run_cleanup(
+    settings: Settings,
+    *,
+    dry_run: bool = True,
+    force: bool = False,
+) -> CleanupReport:
+    """Plan and optionally apply cleanup. Default is dry-run (no deletes)."""
+    report = plan_cleanup(settings)
+    report.dry_run = dry_run
+    if report.skipped_reason and not force:
+        return report
+    if dry_run:
+        return report
+
+    data_dir = settings.data_dir
+    for cand in report.candidates:
+        try:
+            _delete_candidate(cand.path, data_dir)
+            report.deleted.append(cand.as_dict())
+        except Exception as exc:
+            report.errors.append(
+                {
+                    "path": str(cand.path),
+                    "error": type(exc).__name__,
+                    "detail": str(exc)[:200],
+                }
+            )
+    return report
+
+
+def data_dir_size_report(settings: Settings) -> dict[str, Any]:
+    """Categorize data-dir disk use and warn when over budget."""
+    data_dir = settings.data_dir
+    categories = {
+        "live_archive": 0,
+        "live_wal_shm": 0,
+        "backups": 0,
+        "legacy_backup_dirs": 0,
+        "orphan_tmp": 0,
+        "models": 0,
+        "mirror": 0,
+        "vault": 0,
+        "logs": 0,
+        "scripts": 0,
+        "other": 0,
+    }
+    if not data_dir.is_dir():
+        return {
+            "data_dir": str(data_dir),
+            "categories": categories,
+            "total_bytes": 0,
+            "budget_bytes": _budget_bytes(settings, live_archive_bytes=0),
+            "over_budget": False,
+            "warnings": ["data_dir_missing"],
+        }
+
+    warnings: list[str] = []
+    try:
+        entries = list(data_dir.iterdir())
+    except OSError as exc:
+        return {
+            "data_dir": str(data_dir),
+            "categories": categories,
+            "total_bytes": 0,
+            "budget_bytes": 0,
+            "over_budget": False,
+            "warnings": [f"listdir_error:{type(exc).__name__}"],
+        }
+
+    for entry in entries:
+        if not _safe_under_data_dir(entry, data_dir) and entry.name.lower() not in {
+            n.lower() for n in _PROTECTED_TOP
+        }:
+            # Count linkish escapes under other but never follow into them for delete.
+            warnings.append(f"skipped_unsafe:{entry.name}")
+            continue
+        name = entry.name
+        lower = name.lower()
+        size = _path_size(entry)
+        if lower == "archive.db":
+            categories["live_archive"] += size
+        elif lower in {"archive.db-wal", "archive.db-shm"}:
+            categories["live_wal_shm"] += size
+        elif lower == "backups":
+            categories["backups"] += size
+        elif _LEGACY_BACKUP_DIR_RE.match(name):
+            categories["legacy_backup_dirs"] += size
+        elif lower == "models":
+            categories["models"] += size
+        elif lower == "mirror":
+            categories["mirror"] += size
+        elif lower == "vault":
+            categories["vault"] += size
+        elif lower == "logs":
+            categories["logs"] += size
+        elif lower == "scripts":
+            categories["scripts"] += size
+        elif lower.endswith(".db.tmp") or lower.endswith(".tmp-wal") or lower.endswith(".tmp-shm"):
+            categories["orphan_tmp"] += size
+        else:
+            categories["other"] += size
+
+    total = sum(categories.values())
+    live = categories["live_archive"]
+    budget = _budget_bytes(settings, live_archive_bytes=live)
+    over = total > budget
+    if over:
+        warnings.append("data_dir_over_budget")
+    return {
+        "data_dir": str(data_dir),
+        "categories": categories,
+        "total_bytes": total,
+        "budget_bytes": budget,
+        "over_budget": over,
+        "warnings": warnings,
+    }
+
+
+def _budget_bytes(settings: Settings, *, live_archive_bytes: int) -> int:
+    if settings.data_dir_budget_bytes is not None:
+        return int(settings.data_dir_budget_bytes)
+    scaled = int(live_archive_bytes * float(settings.data_dir_budget_live_multiplier))
+    return max(scaled, int(settings.data_dir_budget_min_bytes))
+
+
+def rotate_oversized_logs(settings: Settings) -> dict[str, Any]:
+    """Cap log file growth: rotate any log exceeding log_max_bytes."""
+    logs_dir = settings.logs_dir
+    max_bytes = int(settings.log_max_bytes)
+    keep = max(int(settings.log_backup_count), 1)
+    rotated: list[str] = []
+    if not logs_dir.is_dir() or not _safe_under_data_dir(logs_dir, settings.data_dir):
+        return {"rotated": rotated}
+    try:
+        files = list(logs_dir.iterdir())
+    except OSError:
+        return {"rotated": rotated}
+    for path in files:
+        if not path.is_file() or path.is_symlink():
+            continue
+        if not path.name.endswith(".log"):
+            continue
+        if not _safe_under_data_dir(path, settings.data_dir):
+            continue
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        if size <= max_bytes:
+            continue
+        stamp = _utcnow().strftime("%Y%m%d-%H%M%S")
+        dest = path.with_name(f"{path.stem}-{stamp}.log")
+        with contextlib.suppress(OSError):
+            path.replace(dest)
+            path.touch()
+            rotated.append(str(dest))
+        # Prune excess rotated copies for this stem.
+        siblings = sorted(
+            (p for p in logs_dir.glob(f"{path.stem}-*.log") if p.is_file() and not p.is_symlink()),
+            key=lambda p: p.stat().st_mtime if p.exists() else 0,
+            reverse=True,
+        )
+        for old in siblings[keep:]:
+            with contextlib.suppress(OSError):
+                if _safe_under_data_dir(old, settings.data_dir):
+                    old.unlink()
+    return {"rotated": rotated}
+
+
+def should_run_housekeeping(settings: Settings, *, now: float | None = None) -> bool:
+    if not settings.housekeeping_enabled:
+        return False
+    state = settings.data_dir / HOUSEKEEP_STATE_NAME
+    ts = now if now is not None else time.time()
+    try:
+        if not state.is_file():
+            return True
+        last = float(state.read_text(encoding="utf-8").strip().splitlines()[0])
+        return (ts - last) >= float(settings.housekeeping_interval_s)
+    except (OSError, ValueError):
+        return True
+
+
+def mark_housekeeping_ran(settings: Settings, *, now: float | None = None) -> None:
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    ts = now if now is not None else time.time()
+    state = settings.data_dir / HOUSEKEEP_STATE_NAME
+    with contextlib.suppress(OSError):
+        state.write_text(f"{ts}\n{_utcnow().isoformat()}\n", encoding="utf-8")
+
+
+def run_daemon_housekeeping(
+    settings: Settings,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Quiet housekeeping for the daemon: orphan sweep + retention + log rotate.
+
+    Skips when migrate/backup/sync-pull markers are active. Never raises.
+    """
+    result: dict[str, Any] = {"ok": True, "ran": False}
+    try:
+        if not settings.housekeeping_enabled:
+            result["skipped_reason"] = "disabled"
+            return result
+        if not force and not should_run_housekeeping(settings):
+            result["skipped_reason"] = "interval_not_elapsed"
+            return result
+        block = activity_blocks_housekeeping(settings)
+        if block:
+            result["skipped_reason"] = block
+            return result
+        log_rot = rotate_oversized_logs(settings)
+        cleanup = run_cleanup(settings, dry_run=False, force=False)
+        mark_housekeeping_ran(settings)
+        result.update(
+            {
+                "ran": True,
+                "log_rotation": log_rot,
+                "cleanup": cleanup.as_dict(),
+                "sizes": data_dir_size_report(settings),
+            }
+        )
+        return result
+    except Exception as exc:
+        return {
+            "ok": False,
+            "ran": False,
+            "error": type(exc).__name__,
+            "detail": str(exc)[:200],
+        }
+
+
+def set_migrate_backup_prune_after(
+    conn: Any,
+    *,
+    meta_key: str,
+    grace_hours: float,
+) -> str:
+    """Write ISO prune-after timestamp for a migrate backup meta key.
+
+    ``meta_key`` is the backup_path key (e.g. issue25_v11_backup_path);
+    stores sibling ``{meta_key with _path -> _prune_after}``.
+    """
+    prune_key = meta_key.replace("_backup_path", "_backup_prune_after")
+    when = (_utcnow() + timedelta(hours=float(grace_hours))).isoformat().replace("+00:00", "Z")
+    conn.execute(
+        """
+        INSERT INTO meta(key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """,
+        (prune_key, when),
+    )
+    return when
