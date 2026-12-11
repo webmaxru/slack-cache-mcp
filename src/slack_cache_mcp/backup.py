@@ -5,9 +5,11 @@ from __future__ import annotations
 import contextlib
 import os
 import sqlite3
+import sys
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 # Per-process marker so concurrent backups cannot clear each other's in-progress signal.
 # Legacy single-file name still recognized by housekeeping.
@@ -16,8 +18,9 @@ BACKUP_IN_PROGRESS_PREFIX = ".backup.in_progress."
 
 
 def _utc_stamp() -> str:
-    # Milliseconds avoid same-second collisions when v10 and v11 back up in one upgrade.
-    return datetime.now(UTC).strftime("%Y%m%d-%H%M%S-%f")[:-3]
+    # Milliseconds + short uuid avoid same-ms collisions across threads/processes.
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S-%f")[:-3]
+    return f"{stamp}-{uuid.uuid4().hex[:8]}"
 
 
 def _connect_readonly(path: Path) -> sqlite3.Connection:
@@ -50,6 +53,45 @@ def backup_in_progress_markers(backups_dir: Path) -> list[Path]:
             if entry.is_file() and not entry.is_symlink():
                 out.append(entry)
     return out
+
+
+def marker_lock_held(path: Path) -> bool:
+    """True when another process holds an exclusive lock on the marker file."""
+    if not path.is_file():
+        return False
+    try:
+        with path.open("a+b") as fh:
+            return not _try_lock(fh)
+    except OSError:
+        return False
+
+
+def _try_lock(fh: TextIO | Any) -> bool:
+    """Non-blocking exclusive lock; True if acquired (caller must unlock)."""
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+        import fcntl
+
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(fh: TextIO | Any) -> None:
+    with contextlib.suppress(OSError):
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def backup_archive(
@@ -85,8 +127,15 @@ def backup_archive(
     # Unique marker per attempt — concurrent backups must not unlink each other.
     marker = backups_dir / f"{BACKUP_IN_PROGRESS_PREFIX}{os.getpid()}-{stamp}"
 
+    marker_fh: Any | None = None
     with contextlib.suppress(OSError):
         marker.write_text(f"{tmp.name}\n{datetime.now(UTC).isoformat()}\n", encoding="utf-8")
+        marker_fh = marker.open("a+b")
+        if not _try_lock(marker_fh):
+            # Another holder on this path is unexpected; still proceed with unique stamp.
+            with contextlib.suppress(OSError):
+                marker_fh.close()
+            marker_fh = None
 
     src: sqlite3.Connection | None = None
     dst: sqlite3.Connection | None = None
@@ -134,5 +183,9 @@ def backup_archive(
         if src is not None:
             with contextlib.suppress(Exception):
                 src.close()
+        if marker_fh is not None:
+            _unlock(marker_fh)
+            with contextlib.suppress(OSError):
+                marker_fh.close()
         with contextlib.suppress(OSError):
             marker.unlink(missing_ok=True)

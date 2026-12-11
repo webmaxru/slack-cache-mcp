@@ -779,13 +779,13 @@ class MigrateMixin:
             from slack_cache_mcp.config import Settings
             from slack_cache_mcp.housekeeping import set_migrate_backup_prune_after
 
+            _grace = getattr(self, "_backup_migrate_grace_hours", None)
+            if _grace is None:
+                _grace = Settings().backup_migrate_grace_hours
             set_migrate_backup_prune_after(
                 self._conn,
                 meta_key="issue23_v10_backup_path",
-                grace_hours=float(
-                    getattr(self, "_backup_migrate_grace_hours", None)
-                    or Settings().backup_migrate_grace_hours
-                ),
+                grace_hours=float(_grace),
             )
         self._conn.commit()
         if marker_path is not None:
@@ -1205,13 +1205,13 @@ class MigrateMixin:
                 from slack_cache_mcp.config import Settings
                 from slack_cache_mcp.housekeeping import set_migrate_backup_prune_after
 
+                _grace = getattr(self, "_backup_migrate_grace_hours", None)
+                if _grace is None:
+                    _grace = Settings().backup_migrate_grace_hours
                 set_migrate_backup_prune_after(
                     self._conn,
                     meta_key="issue25_v11_backup_path",
-                    grace_hours=float(
-                        getattr(self, "_backup_migrate_grace_hours", None)
-                        or Settings().backup_migrate_grace_hours
-                    ),
+                    grace_hours=float(_grace),
                 )
             self._conn.commit()
         finally:

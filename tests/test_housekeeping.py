@@ -411,6 +411,57 @@ def test_cleanup_report_ok_false_on_errors(tmp_path: Path) -> None:
     assert report.as_dict()["ok"] is False
 
 
+def test_corrupt_grace_does_not_displace_valid(tmp_path: Path) -> None:
+    """Corrupt migrate-in-grace backup must not fill keep_n over a valid older one."""
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.backup_keep_per_schema = 1
+    settings.backup_max_age_days = 14
+    _tiny_db(settings.archive_db)
+    backups = settings.backups_dir
+    backups.mkdir(parents=True)
+    good = backups / "archive-v11-20260101-000000-000.db"
+    bad = backups / "archive-v11-20260110-000000-000.db"
+    _tiny_db(good)
+    bad.write_bytes(b"not-sqlite")
+    _touch_old(good, hours_ago=24 * 20)
+    _touch_old(bad, hours_ago=1)
+    conn = sqlite3.connect(str(settings.archive_db))
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            ("issue25_v11_backup_path", str(bad)),
+        )
+        future = (datetime.now(UTC) + timedelta(hours=12)).isoformat().replace("+00:00", "Z")
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            ("issue25_v11_backup_prune_after", future),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    report = run_cleanup(settings, dry_run=False)
+    assert good.is_file()
+    assert bad.is_file()  # held by grace, not deleted yet
+    assert report.deleted == []
+
+
+def test_legacy_without_archive_not_wiped(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.backup_keep_per_schema = 1
+    settings.backup_max_age_days = 14
+    data.mkdir(parents=True)
+    odd = data / "backup-pre-issue99-models"
+    odd.mkdir()
+    (odd / "models.bin").write_bytes(b"not-a-db")
+    _touch_old(odd, hours_ago=2)
+    report = run_cleanup(settings, dry_run=False)
+    assert odd.is_dir()
+    assert report.deleted == []
+
+
 def test_cleanup_cli_default_dry_run(tmp_path: Path) -> None:
     from typer.testing import CliRunner
 

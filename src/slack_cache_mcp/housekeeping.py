@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from slack_cache_mcp.backup import backup_in_progress_markers
+from slack_cache_mcp.backup import backup_in_progress_markers, marker_lock_held
 from slack_cache_mcp.config import Settings
 from slack_cache_mcp.desktop.snapshot import _is_linkish, _resolved_under
 
@@ -154,7 +154,7 @@ def activity_blocks_housekeeping(settings: Settings) -> str | None:
     # Backup marker: allow up to orphan_tmp_min_age so long backups are protected.
     max_age = max(float(settings.orphan_tmp_min_age_hours) * 3600.0, 3600.0)
     for marker in backup_in_progress_markers(backups_dir):
-        if _marker_active(marker, max_age_s=max_age):
+        if marker_lock_held(marker) or _marker_active(marker, max_age_s=max_age):
             return "backup_in_progress"
     checks = (
         (data_dir / MIGRATE_IN_PROGRESS_NAME, "migrate_in_progress"),
@@ -176,21 +176,38 @@ def clear_activity_marker(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
-def integrity_ok(db_path: Path) -> bool:
-    """Offline integrity_check; missing file is tolerated (meta pointers may be stale)."""
+def integrity_status(db_path: Path) -> str:
+    """Return ``ok``, ``corrupt``, or ``unverifiable`` (busy/lock/IO — never delete)."""
     if not db_path.is_file():
-        return False
+        return "corrupt"
     try:
         uri = db_path.resolve().as_uri()
         uri = f"{uri}&mode=ro" if "?" in uri else f"{uri}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True)
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
         try:
             row = conn.execute("PRAGMA integrity_check").fetchone()
-            return row is not None and row[0] == "ok"
+            if row is not None and row[0] == "ok":
+                return "ok"
+            return "corrupt"
         finally:
             conn.close()
+    except sqlite3.DatabaseError as exc:
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg:
+            return "unverifiable"
+        # "file is not a database" / malformed → safe to treat as corrupt.
+        if "not a database" in msg or "malformed" in msg or "corrupt" in msg:
+            return "corrupt"
+        return "unverifiable"
+    except OSError:
+        return "unverifiable"
     except Exception:
-        return False
+        return "unverifiable"
+
+
+def integrity_ok(db_path: Path) -> bool:
+    """True only when integrity_check returns ok (not locked/unverifiable)."""
+    return integrity_status(db_path) == "ok"
 
 
 def _parse_backup_label(name: str) -> str | None:
@@ -307,12 +324,13 @@ def _collect_orphan_tmp(
                     continue
                 if age < min_age_s:
                     continue
-                # Skip only when a *fresh* marker still names this tmp (stale
-                # crash markers eventually expire so abandoned .tmp is reclaimed).
+                # Skip when a *live* marker (lock held or fresh mtime) names this tmp.
+                # Stale crash markers (unlocked + old) do not shield forever.
                 skip_tmp = False
                 marker_max = max(min_age_s, 3600.0)
                 for marker in backup_in_progress_markers(settings.backups_dir):
-                    if not _marker_active(marker, max_age_s=marker_max):
+                    live = marker_lock_held(marker) or _marker_active(marker, max_age_s=marker_max)
+                    if not live:
                         continue
                     with contextlib.suppress(OSError):
                         if name in marker.read_text(encoding="utf-8"):
@@ -472,33 +490,58 @@ def _collect_retention_candidates(
         # Walk newest→oldest until keep_n *verified* keepers. Corrupt newest must
         # not cause every older (still valid) rollback to be deleted.
         keepers: list[Path] = []
+        grace_hold: set[Path] = set()
         for _mtime, path in items:
-            if len(keepers) >= keep_n:
-                break
             resolved = path.resolve()
             if resolved in migrate_past_grace:
                 # Past grace: not a keeper; pruned below even if newest.
                 continue
+            status = integrity_status(path)
             if resolved in migrate_in_grace:
-                keepers.append(path)
-                kept.append(
-                    {
-                        "path": str(path),
-                        "label": label,
-                        "reason": "migrate_grace_protected",
-                    }
-                )
+                # Grace protects from prune, but only *verified* files fill keep_n
+                # (corrupt grace must not displace a valid older rollback).
+                if status == "ok" or status == "unverifiable":
+                    if len(keepers) < keep_n:
+                        keepers.append(path)
+                        kept.append(
+                            {
+                                "path": str(path),
+                                "label": label,
+                                "reason": "migrate_grace_protected",
+                            }
+                        )
+                    else:
+                        grace_hold.add(resolved)
+                        kept.append(
+                            {
+                                "path": str(path),
+                                "label": label,
+                                "reason": "migrate_grace_protected",
+                            }
+                        )
+                else:
+                    # Corrupt but still in grace: hold (no prune yet), do not fill keep_n.
+                    grace_hold.add(resolved)
+                    kept.append(
+                        {
+                            "path": str(path),
+                            "label": label,
+                            "reason": "migrate_grace_corrupt_hold",
+                        }
+                    )
                 continue
-            if integrity_ok(path):
+            if len(keepers) >= keep_n:
+                continue
+            if status == "ok" or status == "unverifiable":
                 keepers.append(path)
                 kept.append(
                     {
                         "path": str(path),
                         "label": label,
-                        "reason": "newest_per_schema",
+                        "reason": ("newest_per_schema" if status == "ok" else "unverifiable_kept"),
                     }
                 )
-            else:
+            elif status == "corrupt":
                 candidates.append(
                     CleanupCandidate(
                         path=path,
@@ -511,7 +554,7 @@ def _collect_retention_candidates(
         keeper_set = {p.resolve() for p in keepers}
         for mtime, path in items:
             resolved = path.resolve()
-            if resolved in keeper_set or resolved in queued:
+            if resolved in keeper_set or resolved in queued or resolved in grace_hold:
                 continue
             if resolved in migrate_in_grace:
                 kept.append(
@@ -535,6 +578,16 @@ def _collect_retention_candidates(
                         "path": str(path),
                         "label": label,
                         "reason": "within_age_and_keep",
+                    }
+                )
+                continue
+            # Never delete a backup we could not verify (busy/lock).
+            if integrity_status(path) == "unverifiable":
+                kept.append(
+                    {
+                        "path": str(path),
+                        "label": label,
+                        "reason": "unverifiable_kept",
                     }
                 )
                 continue
@@ -571,7 +624,11 @@ def _collect_retention_candidates(
             if len(legacy_keepers) >= keep_n:
                 break
             archive = _legacy_archive_db(entry)
-            if archive is None or not integrity_ok(archive):
+            if archive is None:
+                # No recognized DB — do not wipe unknown content; age-gate only.
+                continue
+            status = integrity_status(archive)
+            if status == "corrupt":
                 candidates.append(
                     CleanupCandidate(
                         path=entry,
@@ -582,6 +639,7 @@ def _collect_retention_candidates(
                 )
                 legacy_queued.add(entry.resolve())
                 continue
+            # ok or unverifiable: keep as keeper (never delete on lock).
             legacy_keepers.append(entry)
             kept.append(
                 {

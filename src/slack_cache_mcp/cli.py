@@ -328,7 +328,11 @@ def rebuild_cmd(
     from slack_cache_mcp.store.sqlite.repo import SqliteRepository
 
     settings = load_settings(data_dir=data_dir)
-    repo = SqliteRepository(settings.archive_db, read_only=False)
+    repo = SqliteRepository(
+        settings.archive_db,
+        read_only=False,
+        backup_migrate_grace_hours=settings.backup_migrate_grace_hours,
+    )
     result: dict[str, object] = {"ok": True}
     do_all = all_derived or not (fts or embeddings or projection)
     explicit_hashing = os.environ.get("SLACKCACHE_EMBEDDER", "").lower() == "hashing"
@@ -508,7 +512,10 @@ def sync_init_cmd(
     from slack_cache_mcp.sync.bundle import ensure_local_device
 
     settings = load_settings(data_dir=data_dir)
-    repo = SqliteRepository(settings.archive_db)
+    repo = SqliteRepository(
+        settings.archive_db,
+        backup_migrate_grace_hours=settings.backup_migrate_grace_hours,
+    )
     identity = ensure_local_device(repo, settings.data_dir)
     repo.close()
     typer.echo(json.dumps(identity.public_info().to_dict(), indent=2))
@@ -544,7 +551,10 @@ def sync_peers_cmd(
     from slack_cache_mcp.sync.device import peer_from_dict
 
     settings = load_settings(data_dir=data_dir)
-    repo = SqliteRepository(settings.archive_db)
+    repo = SqliteRepository(
+        settings.archive_db,
+        backup_migrate_grace_hours=settings.backup_migrate_grace_hours,
+    )
     ensure_local_device(repo, settings.data_dir)
     if action == "list":
         typer.echo(json.dumps(repo.list_devices(), indent=2, default=str))
@@ -603,7 +613,10 @@ def sync_export_cmd(
     exchange = _resolve_exchange_dir(to_dir, create=True)
     peer_key = exchange_peer_key(exchange, peer)
     settings = load_settings(data_dir=data_dir)
-    repo = SqliteRepository(settings.archive_db)
+    repo = SqliteRepository(
+        settings.archive_db,
+        backup_migrate_grace_hours=settings.backup_migrate_grace_hours,
+    )
     identity = ensure_local_device(repo, settings.data_dir)
     result = export_bundle(repo, identity=identity, to_dir=exchange, peer=peer_key)
     result["exchange_dir"] = str(exchange)
@@ -649,7 +662,10 @@ def sync_import_cmd(
     write_activity_marker(marker)
     result: dict[str, object]
     try:
-        repo = SqliteRepository(settings.archive_db)
+        repo = SqliteRepository(
+            settings.archive_db,
+            backup_migrate_grace_hours=settings.backup_migrate_grace_hours,
+        )
         try:
             identity = ensure_local_device(repo, settings.data_dir)
             result = import_bundles(repo, identity=identity, from_dir=exchange, peer=peer_key)

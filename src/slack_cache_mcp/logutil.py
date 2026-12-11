@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from datetime import UTC, datetime
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
@@ -79,6 +80,8 @@ def setup_daemon_logging(
     handler.namer = _daemon_namer
     # TimedRotatingFileHandler renames to daemon.log.<suffix>; PLAN wants daemon-YYYYMMDD.log
     handler.suffix = "%Y%m%d"
+    # Match custom suffix so backupCount actually prunes daily rotated files.
+    handler.extMatch = re.compile(r"^\d{8}(\.\w+)?$", re.ASCII)
     handler.setFormatter(JsonLineFormatter())
     logger.addHandler(handler)
     # Also mirror to stderr for interactive runs
