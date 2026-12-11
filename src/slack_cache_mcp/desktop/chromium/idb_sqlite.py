@@ -280,8 +280,10 @@ class SqliteIdbBackend:
                 if q_keys:
                     parts = [row[i] for i in range(len(q_keys))]
                     # Any NULL in a PK makes SQLite allow duplicates — treat as
-                    # keyless for generation identity (Copilot R12/R13).
+                    # keyless for generation identity (Copilot R12–R14). Use ""
+                    # (not None) so pipeline does not fall back to logical key.
                     if any(p is None for p in parts):
+                        identity_key = ""
                         if not key_s and len(parts) == 1 and isinstance(parts[0], str):
                             key_s = parts[0]
                     else:

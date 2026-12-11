@@ -132,6 +132,24 @@ def test_scan_empty_key_when_only_object_store_id(tmp_path: Path) -> None:
     assert all(r.identity_key is None for r in rows)
 
 
+def test_record_identity_key_empty_does_not_fall_back_to_logical() -> None:
+    """Explicit empty identity_key must not use canvas logical key (#29 R14)."""
+    from slack_cache_mcp.desktop.chromium.idb_backend import IdbRecord
+    from slack_cache_mcp.pipeline import _record_identity_key
+
+    rec = IdbRecord(
+        database="canvas",
+        store="docs",
+        key="syncer.Document/D123",
+        value=None,
+        seq=None,
+        state="live",
+        source="idb.sqlite",
+        identity_key="",
+    )
+    assert _record_identity_key(rec) == ""
+
+
 def test_scan_uses_integer_primary_key_not_object_store_id(tmp_path: Path) -> None:
     """Declared INTEGER PRIMARY KEY is durable; object_store_id is ignored (#29 R9)."""
     mirror = tmp_path / "mirror"
@@ -247,7 +265,7 @@ def test_scan_null_key_treated_as_keyless(tmp_path: Path) -> None:
     rows = [r for r in backend.iter_records() if r.store == "soft"]
     assert len(rows) == 2
     assert all(r.key == "" for r in rows)
-    assert all(r.identity_key is None for r in rows)
+    assert all(r.identity_key == "" for r in rows)  # explicit keyless, not None
 
 
 def test_scan_surrogate_pk_still_exposes_logical_key(tmp_path: Path) -> None:
@@ -275,7 +293,7 @@ def test_scan_surrogate_pk_still_exposes_logical_key(tmp_path: Path) -> None:
 
 
 def test_scan_partial_null_composite_pk_is_keyless_identity(tmp_path: Path) -> None:
-    """Any NULL in a composite PK → no identity_key (#29 R13)."""
+    """Any NULL in a composite PK → empty identity_key (#29 R13/R14)."""
     mirror = tmp_path / "mirror"
     idb = mirror / "IndexedDB"
     idb.mkdir(parents=True)
@@ -288,11 +306,11 @@ def test_scan_partial_null_composite_pk_is_keyless_identity(tmp_path: Path) -> N
     )
     conn.execute(
         "INSERT INTO msgs(object_store_id, key, value) VALUES (?, ?, ?)",
-        (1, None, b"garbage-a"),
+        (None, "syncer.Document/D123", b"garbage-a"),
     )
     conn.execute(
         "INSERT INTO msgs(object_store_id, key, value) VALUES (?, ?, ?)",
-        (1, None, b"garbage-b"),
+        (None, "syncer.Document/D123", b"garbage-b"),
     )
     conn.commit()
     conn.close()
@@ -300,7 +318,11 @@ def test_scan_partial_null_composite_pk_is_keyless_identity(tmp_path: Path) -> N
     backend = SqliteIdbBackend(mirror)
     rows = [r for r in backend.iter_records() if r.store == "msgs"]
     assert len(rows) == 2
-    assert all(r.identity_key is None for r in rows)
+    assert all(r.key == "syncer.Document/D123" for r in rows)
+    assert all(r.identity_key == "" for r in rows)
+    from slack_cache_mcp.pipeline import _record_identity_key
+
+    assert all(_record_identity_key(r) == "" for r in rows)
 
 
 def test_scan_without_rowid_falls_back_to_values(tmp_path: Path) -> None:

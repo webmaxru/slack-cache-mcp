@@ -227,10 +227,13 @@ def _idb_record_generation_id(
 
 
 def _record_identity_key(rec: Any) -> str:
-    """Generation identity key: typed ``identity_key`` when present, else ``key``."""
-    ident = getattr(rec, "identity_key", None)
-    if ident is not None and str(ident) != "":
-        return str(ident)
+    """Generation identity key: typed ``identity_key`` when set, else ``key``.
+
+    An explicit empty ``identity_key`` means keyless/ambiguous (do not fall
+    back to the logical canvas key — Copilot R14).
+    """
+    if getattr(rec, "identity_key", None) is not None:
+        return str(rec.identity_key)
     return str(getattr(rec, "key", "") or "")
 
 
