@@ -401,9 +401,17 @@ class MessagesMixin:
         observed_at: str,
         source: str,
         max_merge_on_conflict: bool = False,
+        generation_id: str | None = None,
     ) -> str:
-        """Coalesce adjacent identical observations in O(1) or split runs losslessly."""
+        """Coalesce adjacent identical observations in O(1) or split runs losslessly.
+
+        ``generation_id`` (issue #29) is a stable IDB record/generation fingerprint.
+        Re-harvests of the same generation merge into the existing run without
+        inventing new µs watermarks; distinct generations stay distinct even for
+        A→B→A signature returns.
+        """
         observed_at = _pad_bare_iso_z(observed_at)
+        generation_id = (generation_id or "").strip() or None
 
         def _norm_sig(
             rc: int | None, lr: str | None, ru: str | None
@@ -518,21 +526,70 @@ class MessagesMixin:
                 return _norm_sig(n_rc, n_lr, n_ru if n_ru is not None else o_ru)
             return _norm_sig(m_rc, m_lr, m_ru)
 
+        def _bump_obs_at(stamp: str, micros: int = 1) -> str:
+            """Advance a padded ISO stamp by ``micros`` microseconds."""
+            from datetime import datetime, timedelta
+
+            try:
+                dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            except ValueError:
+                return stamp
+            bumped = dt + timedelta(microseconds=max(1, int(micros)))
+            return _pad_bare_iso_z(bumped.strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z")
+
         def _insert_run(
             run_sig: tuple[int | None, str | None, str | None],
             pairs: list[tuple[str, int]],
+            *,
+            gen_id: str | None = None,
         ) -> str:
             ordered = sorted(pairs, key=lambda p: p[0])
             oa = ordered[0][0]
             last = ordered[-1][0]
             total_sg = sum(c for _, c in ordered)
+            # PK is (channel, thread, observed_at, source). Distinct profile-scoped
+            # generation ids can share a dense-rank wall-clock stamp in one cycle
+            # (issue #29 Copilot R2 #1) — bump until the PK is free or the
+            # colliding row is the same generation (then treat as merge).
+            if gen_id:
+                for _ in range(10_000):
+                    hit = self._conn.execute(
+                        """
+                        SELECT generation_id FROM thread_observations
+                        WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
+                        """,
+                        (channel_id, thread_ts, oa, source),
+                    ).fetchone()
+                    if hit is None:
+                        break
+                    if str(hit["generation_id"] or "") == gen_id:
+                        # Same generation already owns this stamp — merge.
+                        _record_sighting(oa, oa, total_sg)
+                        self._conn.execute(
+                            """
+                            UPDATE thread_observations
+                            SET sightings=COALESCE(sightings, 1) + ?,
+                                last_seen=MAX(COALESCE(NULLIF(last_seen, ''), observed_at), ?)
+                            WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
+                            """,
+                            (total_sg, last, channel_id, thread_ts, oa, source),
+                        )
+                        return oa
+                    oa = _bump_obs_at(oa, 1)
+                    if last < oa:
+                        last = oa
+                else:
+                    raise RuntimeError(
+                        "thread_observations PK exhausted while uniquifying "
+                        f"generation_id={gen_id}"
+                    )
             self._conn.execute(
                 """
                 INSERT INTO thread_observations(
                   channel_id, thread_ts, reply_count, latest_reply,
                   reply_users_json, observed_at, source,
-                  first_seen, last_seen, sightings
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  first_seen, last_seen, sightings, generation_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     channel_id,
@@ -545,11 +602,27 @@ class MessagesMixin:
                     oa,
                     last,
                     total_sg,
+                    gen_id,
                 ),
             )
             for sa, cnt in ordered:
-                _record_sighting(oa, sa, cnt)
+                seed = sa if sa >= oa else oa
+                _record_sighting(oa, seed, cnt)
             return oa
+
+        def _stamp_generation(run_oa: str) -> None:
+            """Attach generation_id to a keeper run when still unset."""
+            if not generation_id:
+                return
+            self._conn.execute(
+                """
+                UPDATE thread_observations
+                SET generation_id=?
+                WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
+                  AND (generation_id IS NULL OR generation_id='')
+                """,
+                (generation_id, channel_id, thread_ts, run_oa, source),
+            )
 
         def _merge_adjacent_runs() -> dict[str, str]:
             runs = self._conn.execute(
@@ -557,7 +630,8 @@ class MessagesMixin:
                 SELECT reply_count, latest_reply, reply_users_json, observed_at,
                        COALESCE(NULLIF(first_seen, ''), observed_at) AS first_seen,
                        COALESCE(NULLIF(last_seen, ''), observed_at) AS last_seen,
-                       COALESCE(sightings, 1) AS sightings
+                       COALESCE(sightings, 1) AS sightings,
+                       generation_id
                 FROM thread_observations
                 WHERE channel_id=? AND thread_ts=? AND source=?
                 ORDER BY COALESCE(NULLIF(first_seen, ''), observed_at) ASC, observed_at ASC
@@ -586,13 +660,24 @@ class MessagesMixin:
                         ),
                     )
 
+            def _gen_key(r: sqlite3.Row) -> str | None:
+                g = str(r["generation_id"] or "") or None
+                return g
+
             for r in runs:
                 r_sig = _row_sig(r)
                 r_oa = str(r["observed_at"])
                 r_fs = str(r["first_seen"] or r_oa)
                 r_ls = str(r["last_seen"] or r_oa)
                 r_sg = max(1, int(r["sightings"] or 1))
-                if keeper is None or r_sig != keeper["sig"]:
+                r_gen = _gen_key(r)
+                # Distinct generation identities must never collapse — including
+                # generated vs NULL-legacy neighbours (issue #29 Copilot R3 #3).
+                incompatible_gen = keeper is not None and (
+                    (keeper["gen"] is not None and r_gen is not None and keeper["gen"] != r_gen)
+                    or ((keeper["gen"] is None) != (r_gen is None))
+                )
+                if keeper is None or r_sig != keeper["sig"] or incompatible_gen:
                     _flush(keeper)
                     keeper = {
                         "observed_at": r_oa,
@@ -600,6 +685,7 @@ class MessagesMixin:
                         "last_seen": r_ls,
                         "sightings": r_sg,
                         "sig": r_sig,
+                        "gen": r_gen,
                         "dirty": False,
                     }
                     continue
@@ -624,6 +710,16 @@ class MessagesMixin:
                 if r_ls > keeper["last_seen"]:
                     keeper["last_seen"] = r_ls
                 keeper["sightings"] += r_sg
+                if keeper["gen"] is None and r_gen is not None:
+                    keeper["gen"] = r_gen
+                    self._conn.execute(
+                        """
+                        UPDATE thread_observations SET generation_id=?
+                        WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
+                          AND (generation_id IS NULL OR generation_id='')
+                        """,
+                        (r_gen, channel_id, thread_ts, keeper["observed_at"], source),
+                    )
                 keeper["dirty"] = True
                 remap[r_oa] = keeper["observed_at"]
             _flush(keeper)
@@ -664,7 +760,8 @@ class MessagesMixin:
             SELECT reply_count, latest_reply, reply_users_json, observed_at,
                    COALESCE(NULLIF(first_seen, ''), observed_at) AS first_seen,
                    COALESCE(NULLIF(last_seen, ''), observed_at) AS last_seen,
-                   COALESCE(sightings, 1) AS sightings
+                   COALESCE(sightings, 1) AS sightings,
+                   generation_id
             FROM thread_observations
             WHERE channel_id=? AND thread_ts=? AND source=?
             ORDER BY COALESCE(NULLIF(first_seen, ''), observed_at) ASC, observed_at ASC
@@ -680,103 +777,6 @@ class MessagesMixin:
             # Live edge.redux captures may advance last_seen; only historical
             # replays clamp to the producing generation (issue #25 Copilot R3).
             return "historical" in str(src or "")
-
-        covering = next(
-            (
-                r
-                for r in existing
-                if str(r["observed_at"]) == observed_at
-                or str(r["first_seen"]) <= observed_at <= str(r["last_seen"])
-            ),
-            None,
-        )
-        if covering is not None:
-            cov_sig = _row_sig(covering)
-            cov_oa = str(covering["observed_at"])
-            if cov_sig == sig:
-                _ensure_run_seeded(covering)
-                if _is_historical_replay(source):
-                    # Historical re-sight: bump count only; clamp later µs replays.
-                    self._conn.execute(
-                        """
-                        UPDATE thread_observations
-                        SET first_seen=MIN(COALESCE(NULLIF(first_seen, ''), observed_at), ?),
-                            sightings=COALESCE(sightings, 1) + 1
-                        WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
-                        """,
-                        (observed_at, channel_id, thread_ts, cov_oa, source),
-                    )
-                    cov_last = str(covering["last_seen"] or cov_oa)
-                    seed_at = observed_at if observed_at <= cov_last else cov_last
-                    _record_sighting(cov_oa, seed_at, 1)
-                else:
-                    self._conn.execute(
-                        """
-                        UPDATE thread_observations
-                        SET first_seen=MIN(COALESCE(NULLIF(first_seen, ''), observed_at), ?),
-                            last_seen=MAX(COALESCE(NULLIF(last_seen, ''), observed_at), ?),
-                            sightings=COALESCE(sightings, 1) + 1
-                        WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
-                        """,
-                        (
-                            observed_at,
-                            observed_at,
-                            channel_id,
-                            thread_ts,
-                            cov_oa,
-                            source,
-                        ),
-                    )
-                    _record_sighting(cov_oa, observed_at, 1)
-                return cov_oa
-
-            # Rare delayed change inside/at covering run: split using child sighting table.
-            pairs = _load_sightings(covering)
-            left_pairs = [(sa, cnt) for sa, cnt in pairs if sa < observed_at]
-            same_count = sum(cnt for sa, cnt in pairs if sa == observed_at)
-            right_pairs = [(sa, cnt) for sa, cnt in pairs if sa > observed_at]
-            self._conn.execute(
-                """
-                DELETE FROM thread_observation_sightings
-                WHERE channel_id=? AND thread_ts=? AND source=? AND run_observed_at=?
-                """,
-                (channel_id, thread_ts, source, cov_oa),
-            )
-            self._conn.execute(
-                """
-                DELETE FROM thread_observations
-                WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
-                """,
-                (channel_id, thread_ts, cov_oa, source),
-            )
-            if left_pairs:
-                _insert_run(cov_sig, left_pairs)
-            mid_sig = _merge_sigs(cov_sig, sig) if same_count > 0 else sig
-            mid_oa = _insert_run(mid_sig, [(observed_at, same_count + 1)])
-            if right_pairs:
-                _insert_run(cov_sig, right_pairs)
-            remap = _merge_adjacent_runs()
-            surviving_cov = self._conn.execute(
-                """
-                SELECT 1 FROM thread_observations
-                WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
-                """,
-                (channel_id, thread_ts, cov_oa, source),
-            ).fetchone()
-            final_mid = remap.get(mid_oa, mid_oa)
-            if surviving_cov is None and cov_oa not in remap:
-                remap[cov_oa] = final_mid
-            _remap_thread_provenance(remap)
-            return final_mid
-
-        # Strictly between existing runs: coalesce only with an adjacent identical run in O(1).
-        pred: sqlite3.Row | None = None
-        succ: sqlite3.Row | None = None
-        for r in existing:
-            if str(r["last_seen"]) < observed_at:
-                pred = r
-            elif succ is None and str(r["first_seen"]) > observed_at:
-                succ = r
 
         def _merge_into_existing_run(r: sqlite3.Row, *, extend_last: bool) -> str:
             """Merge a re-sight into an existing same-signature run (issue #25 P1-3)."""
@@ -822,19 +822,165 @@ class MessagesMixin:
                     (observed_at, observed_at, channel_id, thread_ts, keeper_oa, source),
                 )
                 _record_sighting(keeper_oa, observed_at, 1)
+            _stamp_generation(keeper_oa)
             return keeper_oa
 
-        if pred is not None and _row_sig(pred) == sig:
+        # Issue #29: stable IDB generation identity merges re-harvests before
+        # time-window coalesce, so fresh wall-clock µs cannot grow A→B→A into
+        # A→B→A→B→A. Do NOT claim NULL-generation same-sig legacy runs — that
+        # can erase a genuine new A after compacted A→B history (Copilot R1 #3).
+        if generation_id:
+            gen_hit = next(
+                (
+                    r
+                    for r in existing
+                    if str(r["generation_id"] or "") == generation_id
+                ),
+                None,
+            )
+            if gen_hit is not None:
+                # Same generation always absorbs, even if extracted sig drifted —
+                # never mint a parallel run that shares generation_id (issue #29).
+                return _merge_into_existing_run(gen_hit, extend_last=True)
+
+        covering = next(
+            (
+                r
+                for r in existing
+                if str(r["observed_at"]) == observed_at
+                or str(r["first_seen"]) <= observed_at <= str(r["last_seen"])
+            ),
+            None,
+        )
+        if covering is not None:
+            cov_sig = _row_sig(covering)
+            cov_oa = str(covering["observed_at"])
+            cov_gen = str(covering["generation_id"] or "") or None
+            # Distinct generation identities must not absorb or split each
+            # other's time window — including when the covering row is a
+            # NULL-generation legacy run (issue #29 R2 #1 / R3 #2).
+            distinct_gen_cover = bool(
+                generation_id
+                and (cov_gen is None or cov_gen != generation_id)
+            )
+            if not distinct_gen_cover and cov_sig == sig:
+                _ensure_run_seeded(covering)
+                if _is_historical_replay(source):
+                    # Historical re-sight: bump count only; clamp later µs replays.
+                    self._conn.execute(
+                        """
+                        UPDATE thread_observations
+                        SET first_seen=MIN(COALESCE(NULLIF(first_seen, ''), observed_at), ?),
+                            sightings=COALESCE(sightings, 1) + 1
+                        WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
+                        """,
+                        (observed_at, channel_id, thread_ts, cov_oa, source),
+                    )
+                    cov_last = str(covering["last_seen"] or cov_oa)
+                    seed_at = observed_at if observed_at <= cov_last else cov_last
+                    _record_sighting(cov_oa, seed_at, 1)
+                else:
+                    self._conn.execute(
+                        """
+                        UPDATE thread_observations
+                        SET first_seen=MIN(COALESCE(NULLIF(first_seen, ''), observed_at), ?),
+                            last_seen=MAX(COALESCE(NULLIF(last_seen, ''), observed_at), ?),
+                            sightings=COALESCE(sightings, 1) + 1
+                        WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
+                        """,
+                        (
+                            observed_at,
+                            observed_at,
+                            channel_id,
+                            thread_ts,
+                            cov_oa,
+                            source,
+                        ),
+                    )
+                    _record_sighting(cov_oa, observed_at, 1)
+                _stamp_generation(cov_oa)
+                return cov_oa
+
+            if not distinct_gen_cover:
+                # Rare delayed change inside/at covering run: split using child
+                # sighting table. Preserve covering generation on left/right
+                # fragments (issue #29 Copilot R1 #4); mid takes incoming id.
+                pairs = _load_sightings(covering)
+                left_pairs = [(sa, cnt) for sa, cnt in pairs if sa < observed_at]
+                same_count = sum(cnt for sa, cnt in pairs if sa == observed_at)
+                right_pairs = [(sa, cnt) for sa, cnt in pairs if sa > observed_at]
+                self._conn.execute(
+                    """
+                    DELETE FROM thread_observation_sightings
+                    WHERE channel_id=? AND thread_ts=? AND source=? AND run_observed_at=?
+                    """,
+                    (channel_id, thread_ts, source, cov_oa),
+                )
+                self._conn.execute(
+                    """
+                    DELETE FROM thread_observations
+                    WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
+                    """,
+                    (channel_id, thread_ts, cov_oa, source),
+                )
+                if left_pairs:
+                    _insert_run(cov_sig, left_pairs, gen_id=cov_gen)
+                mid_sig = _merge_sigs(cov_sig, sig) if same_count > 0 else sig
+                mid_oa = _insert_run(
+                    mid_sig, [(observed_at, same_count + 1)], gen_id=generation_id
+                )
+                if right_pairs:
+                    _insert_run(cov_sig, right_pairs, gen_id=cov_gen)
+                remap = _merge_adjacent_runs()
+                surviving_cov = self._conn.execute(
+                    """
+                    SELECT 1 FROM thread_observations
+                    WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
+                    """,
+                    (channel_id, thread_ts, cov_oa, source),
+                ).fetchone()
+                final_mid = remap.get(mid_oa, mid_oa)
+                if surviving_cov is None and cov_oa not in remap:
+                    remap[cov_oa] = final_mid
+                _remap_thread_provenance(remap)
+                _stamp_generation(final_mid)
+                return final_mid
+
+        # Strictly between existing runs: coalesce only with an adjacent identical run in O(1).
+        pred: sqlite3.Row | None = None
+        succ: sqlite3.Row | None = None
+        for r in existing:
+            if str(r["last_seen"]) < observed_at:
+                pred = r
+            elif succ is None and str(r["first_seen"]) > observed_at:
+                succ = r
+
+        def _same_generation(r: sqlite3.Row) -> bool:
+            """Adjacent merge is safe only when generation identity agrees.
+
+            Distinct IDB generations that share a reply signature (genuine
+            cross-generation A after A→B→A) must insert, not fold into the tip.
+            When an incoming generation_id is present, NULL legacy rows are
+            *not* compatible — claiming them via adjacent merge would erase a
+            genuine transition (issue #29 Copilot R2 #2).
+            """
+            if not generation_id:
+                return True
+            other = str(r["generation_id"] or "") or None
+            return other == generation_id
+
+        if pred is not None and _row_sig(pred) == sig and _same_generation(pred):
             return _merge_into_existing_run(pred, extend_last=True)
-        if succ is not None and _row_sig(succ) == sig:
+        if succ is not None and _row_sig(succ) == sig and _same_generation(succ):
             return _merge_into_existing_run(succ, extend_last=False)
 
         # Non-adjacent same-signature runs stay distinct: a later return to an
         # earlier (rc, lr) is a real transition (issue #19 P3-2 / #25 R6),
         # including within one historical harvest (A→B→A). Covering + adjacent
         # merge above already absorb true re-sights / tip-aligned re-harvests
-        # without fabricating µs timestamps (issue #25 P1-3).
-        return _insert_run(sig, [(observed_at, 1)])
+        # without fabricating µs timestamps (issue #25 P1-3). Distinct IDB
+        # generations (issue #29) still insert even when signatures match.
+        return _insert_run(sig, [(observed_at, 1)], gen_id=generation_id)
 
     def _upsert_synthetic_thread_observation(
         self,
@@ -1558,6 +1704,7 @@ class MessagesMixin:
         source: str,
         hlc: str,
         subscribed: int | None = None,
+        generation_id: str | None = None,
     ) -> None:
         """Upsert threads meta + observation history; re-resolve reported from observations."""
         # Skip undated (epoch-sentinel) observations from sync without times —
@@ -1626,6 +1773,7 @@ class MessagesMixin:
                     observed_at=seen_at,
                     source=source,
                     max_merge_on_conflict=max_merge,
+                    generation_id=generation_id,
                 )
             self._reresolve_thread_reply_meta(channel_id, thread_ts)
         elif norm_rc is not None:
@@ -1965,6 +2113,7 @@ class MessagesMixin:
         record_thread_observations: bool = True,
         ingested_at: str | None = None,
         thread_seen_at: str | None = None,
+        generation_id: str | None = None,
     ) -> bool:
         """Upsert version (+ optional sighting). Returns True if a new message_versions row was inserted.
 
@@ -1972,6 +2121,8 @@ class MessagesMixin:
         ``thread_seen_at`` dates thread_observations when distinct from selection
         (peer ``reply_observed_at``); defaults to ``seen_at``.
         ``ingested_at`` is wall-clock write time (change tracking); defaults to now.
+        ``generation_id`` is a stable IDB record/generation fingerprint (issue #29)
+        used so historical re-harvests merge observation runs without new µs stamps.
         """
         from slack_cache_mcp.ingest.hashing import (
             content_sha256_without_files as _base_sha256,
@@ -2756,6 +2907,7 @@ class MessagesMixin:
                 subscribed=(
                     1 if bool(obs.raw.get("_subscribed") or obs.raw.get("subscribed")) else None
                 ),
+                generation_id=generation_id,
             )
         reproject_meta: dict[str, Any] | None = None
         if reproject:

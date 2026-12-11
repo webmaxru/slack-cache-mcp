@@ -1003,12 +1003,15 @@ class SqliteRepository(
             (state_sha256,),
         ).fetchone()
         return row is not None
-    def touch_state_generation(self, state_sha256: str, seen_at: str) -> None:
+    def touch_state_generation(
+        self, state_sha256: str, seen_at: str, *, commit: bool = True
+    ) -> None:
         self._conn.execute(
             "UPDATE state_generations SET last_seen=? WHERE state_sha256=?",
             (seen_at, state_sha256),
         )
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
     def insert_state_generation(
         self,
         state_sha256: str,
@@ -1019,6 +1022,7 @@ class SqliteRepository(
         seen_at: str,
         *,
         vault_path: str | None = None,
+        commit: bool = True,
     ) -> None:
         self._conn.execute(
             """
@@ -1038,7 +1042,8 @@ class SqliteRepository(
                 vault_path,
             ),
         )
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
     def set_state_vault_path(self, state_sha256: str, vault_path: str) -> None:
         self._conn.execute(
             "UPDATE state_generations SET vault_path=? WHERE state_sha256=?",
@@ -2637,9 +2642,13 @@ class SqliteRepository(
         )
         if commit:
             self._conn.commit()
-    def upsert_file(self, f: FileMeta, hlc: str, seen_at: str) -> None:
-        self._upsert_file_row(f, hlc, seen_at, commit=True)
-    def upsert_reaction(self, rx: ReactionSet, hlc: str) -> None:
+    def upsert_file(
+        self, f: FileMeta, hlc: str, seen_at: str, *, commit: bool = True
+    ) -> None:
+        self._upsert_file_row(f, hlc, seen_at, commit=commit)
+    def upsert_reaction(
+        self, rx: ReactionSet, hlc: str, *, commit: bool = True
+    ) -> None:
         self._conn.execute(
             """
             INSERT INTO reactions(channel_id, ts, emoji, count, users_json, observed_hlc)
@@ -2651,8 +2660,11 @@ class SqliteRepository(
             """,
             (rx.channel_id, rx.ts, rx.emoji, rx.count, json.dumps(rx.users), hlc),
         )
-        self._conn.commit()
-    def upsert_saved_item(self, item: SavedItem, seen_at: str) -> None:
+        if commit:
+            self._conn.commit()
+    def upsert_saved_item(
+        self, item: SavedItem, seen_at: str, *, commit: bool = True
+    ) -> None:
         self._conn.execute(
             """
             INSERT INTO saved_items(
@@ -2680,7 +2692,8 @@ class SqliteRepository(
                 seen_at,
             ),
         )
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
     def upsert_canvas(self, doc: CanvasDoc, seen_at: str) -> None:
         self._conn.execute(
             """

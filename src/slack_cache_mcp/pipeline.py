@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import shutil
@@ -197,6 +198,73 @@ def _idb_dir_fingerprint(idb_dir: Path) -> str | None:
     if not entries:
         return None
     return hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()
+
+
+def _idb_record_generation_id(
+    *,
+    database: str,
+    store: str,
+    key: str,
+    seq: int | None,
+    payload_fp: str = "",
+    source_id: str = "",
+    seqless_epoch: int = 0,
+) -> str:
+    """Stable identity for one IndexedDB value generation (issue #29).
+
+    LevelDB ``seq`` uniquely identifies a generation of a key. ``source_id``
+    scopes the id to a Slack profile/device so independent caches that happen
+    to share database/store/key/seq do not collide. When ``seq`` is missing
+    (SQLite IDB / sidecars), ``payload_fp`` plus ``seqless_epoch`` salt the id
+    so A→B→A across snapshots stays distinct while idle re-harvests of the
+    tip payload reuse the same epoch (callers must pass ``seq=None``, not ``0``).
+    """
+    seq_part = str(int(seq)) if seq is not None else "none"
+    base = f"{source_id}\0{database}\0{store}\0{key}\0{seq_part}"
+    if seq is None:
+        base = f"{base}\0{payload_fp}\0epoch:{int(seqless_epoch)}"
+    return hashlib.sha256(base.encode("utf-8")).hexdigest()[:32]
+
+
+def _record_identity_key(rec: Any) -> str:
+    """Generation identity key: typed ``identity_key`` when set, else ``key``.
+
+    An explicit empty ``identity_key`` means keyless/ambiguous (do not fall
+    back to the logical canvas key — Copilot R14).
+    """
+    if getattr(rec, "identity_key", None) is not None:
+        return str(rec.identity_key)
+    return str(getattr(rec, "key", "") or "")
+
+
+def _seqless_slot_key(
+    *,
+    kind: str,
+    database: str,
+    store: str,
+    key: str,
+    payload: dict[str, Any] | Any,
+    payload_fp: str,
+) -> str:
+    """Stable tip/epoch slot for a seq-less IDB record (issue #29).
+
+    Non-empty keys (including numeric) are first-class. Empty keys fall back to
+    message ``channel|ts``, else a payload-scoped slot so distinct keyless state
+    rows do not share one epoch counter (Copilot R6/R7).
+    """
+    db = str(database or "")
+    store_s = str(store or "")
+    raw = str(key or "").strip()
+    if raw:
+        return f"{db}\0{store_s}\0{raw}"
+    if kind == "message" and isinstance(payload, dict):
+        cid = payload.get("channel")
+        ts = payload.get("ts")
+        if cid and ts:
+            return f"{db}\0{store_s}\0msg:{cid}|{ts}"
+    if payload_fp:
+        return f"{db}\0{store_s}\0__empty__:{payload_fp}"
+    return f"{db}\0{store_s}\0__empty__"
 
 
 def _tag_edge_observations(messages: list[MessageObservation]) -> None:
@@ -659,141 +727,260 @@ def _ingest_profile(
                 rank_plan = _hist_dense_rank_plan(
                     [(seq, kind) for seq, kind, _rec, _payload in hist_ingest_recs]
                 )
-                force_rederive = repo.get_meta("issue23_needs_observation_rederive") == "1"
+                # Seq-less tip payload → epoch map (issue #29). Advance epoch only
+                # when the tip payload for a slot key changes so cross-snapshot
+                # A→B→A stays distinct when keyed; idle re-harvests reuse. Slot
+                # keys prefer the IDB key (incl. numeric), else message
+                # channel|ts, else payload fingerprint (keyless multi-row stores
+                # must not share one ``__empty__`` epoch — R6/R7).
+                seqless_epochs_dirty: dict[str, tuple[str, int]] = {}
+
+                def _persist_seqless_epoch(sk: str, tip_fp: str, epoch: int) -> None:
+                    """Write tip/epoch without committing (same txn as ingest)."""
+                    repo.set_meta(
+                        f"idb_seqless_tip:{source_id}:{sk}", tip_fp, commit=False
+                    )
+                    repo.set_meta(
+                        f"idb_seqless_epoch:{source_id}:{sk}",
+                        str(epoch),
+                        commit=False,
+                    )
 
                 for (idb_seq, kind, rec, payload), (_seq, _kind, dense_rank) in zip(
                     hist_ingest_recs, rank_plan, strict=True
                 ):
                     hist_seen = _ordered_seen_at(seen_at, dense_rank)
-                    if kind == "message":
-                        cid = payload.get("channel")
-                        if not cid:
-                            continue
-                        hist_obs = redux.observation_from_message(
-                            payload,
-                            channel_id=str(cid),
-                            workspace_key="unknown",
-                            source=hist_source,
+                    # Stable across re-harvests of the same LevelDB generation so
+                    # observation runs merge without new µs watermarks (issue #29).
+                    # Pass seq=None (not 0) when missing so payload_fp + epoch salt.
+                    payload_fp = (
+                        _state_sha(payload) if isinstance(payload, dict) else ""
+                    )
+                    rec_seq = int(rec.seq) if rec.seq is not None else None
+                    seqless_epoch = 0
+                    seqless_sk: str | None = None
+                    dirty_had_key = False
+                    dirty_prev: tuple[str, int] | None = None
+                    try:
+                        if rec_seq is None:
+                            seqless_sk = _seqless_slot_key(
+                                kind=kind,
+                                database=str(rec.database or ""),
+                                store=str(rec.store or ""),
+                                key=_record_identity_key(rec),
+                                payload=payload,
+                                payload_fp=payload_fp,
+                            )
+                            tip_meta = f"idb_seqless_tip:{source_id}:{seqless_sk}"
+                            epoch_meta = f"idb_seqless_epoch:{source_id}:{seqless_sk}"
+                            dirty_had_key = seqless_sk in seqless_epochs_dirty
+                            if dirty_had_key:
+                                dirty_prev = seqless_epochs_dirty[seqless_sk]
+                                tip_fp, seqless_epoch = dirty_prev
+                            else:
+                                tip_fp = repo.get_meta(tip_meta) or ""
+                                seqless_epoch = int(repo.get_meta(epoch_meta) or "0")
+                            if tip_fp and tip_fp != payload_fp:
+                                seqless_epoch += 1
+                            seqless_epochs_dirty[seqless_sk] = (
+                                payload_fp,
+                                seqless_epoch,
+                            )
+                        hist_gen_id = _idb_record_generation_id(
+                            database=str(rec.database or ""),
+                            store=str(rec.store or ""),
+                            key=_record_identity_key(rec),
+                            seq=rec_seq,
+                            payload_fp=payload_fp,
+                            source_id=source_id,
+                            seqless_epoch=seqless_epoch,
                         )
-                        if hist_obs is None:
+                        if kind == "message":
+                            cid = payload.get("channel")
+                            if not cid:
+                                continue
+                            hist_obs = redux.observation_from_message(
+                                payload,
+                                channel_id=str(cid),
+                                workspace_key="unknown",
+                                source=hist_source,
+                            )
+                            if hist_obs is None:
+                                continue
+                            # Persist epoch in the same commit as this observation
+                            # (standalone ingest commits by default) — R5/R6.
+                            if rec_seq is None and seqless_sk is not None:
+                                _persist_seqless_epoch(
+                                    seqless_sk, payload_fp, seqless_epoch
+                                )
+                            existed_msg = repo.has_message(
+                                hist_obs.channel_id, hist_obs.ts
+                            )
+                            is_new_ver = repo.ingest_observation(
+                                hist_obs,
+                                device_id=device_id,
+                                snapshot_id=snapshot_id,
+                                state_sha256="idb-historical",
+                                seen_at=hist_seen,
+                                hlc=hlc.now(),
+                                generation_id=hist_gen_id,
+                            )
+                            _bump(hist_source, messages=1)
+                            ext = yield_extras.setdefault(hist_source, {})
+                            if existed_msg:
+                                ext["messages_matched"] = (
+                                    int(ext.get("messages_matched", 0)) + 1
+                                )
+                            else:
+                                ext["messages_new"] = (
+                                    int(ext.get("messages_new", 0)) + 1
+                                )
+                            if is_new_ver:
+                                messages_ingested += 1
+                                ext["versions_new"] = (
+                                    int(ext.get("versions_new", 0)) + 1
+                                )
                             continue
-                        existed_msg = repo.has_message(hist_obs.channel_id, hist_obs.ts)
-                        is_new_ver = repo.ingest_observation(
-                            hist_obs,
-                            device_id=device_id,
-                            snapshot_id=snapshot_id,
-                            state_sha256="idb-historical",
-                            seen_at=hist_seen,
-                            hlc=hlc.now(),
-                        )
-                        _bump(hist_source, messages=1)
-                        ext = yield_extras.setdefault(hist_source, {})
-                        if existed_msg:
-                            ext["messages_matched"] = int(ext.get("messages_matched", 0)) + 1
-                        else:
-                            ext["messages_new"] = int(ext.get("messages_new", 0)) + 1
-                        if is_new_ver:
-                            messages_ingested += 1
-                            ext["versions_new"] = int(ext.get("versions_new", 0)) + 1
-                        continue
 
-                    clean = payload
-                    sha = _state_sha(clean)
-                    known = repo.has_state_generation(sha)
-                    if known:
-                        repo.touch_state_generation(sha, seen_at)
-                        skipped_known += 1
-                    ws, channels, users, files, messages, reactions, saved = redux.extract_all(
-                        clean
-                    )
-                    if ws.workspace_key in teams:
-                        t = teams[ws.workspace_key]
-                        ws.name = ws.name or t.get("name")
-                        ws.domain = ws.domain or t.get("domain")
-                    if ws.workspace_key in root_ws:
-                        t = root_ws[ws.workspace_key]
-                        ws.name = ws.name or t.get("name")
-                        ws.domain = ws.domain or t.get("domain")
-                    channels, messages = _filter_dms(
-                        channels, messages, capture_dms=settings.capture_dms
-                    )
-                    if not known:
-                        repo.insert_state_generation(
-                            sha,
-                            ws.workspace_key,
-                            ws.self_user_id,
-                            None,
-                            snapshot_id,
-                            seen_at,
-                            vault_path=None,
+                        clean = payload
+                        sha = _state_sha(clean)
+                        known = repo.has_state_generation(sha)
+                        if known:
+                            # Defer commit so seq-less epoch + observations share
+                            # one txn (issue #29 Copilot R6 #2).
+                            repo.touch_state_generation(sha, seen_at, commit=False)
+                            skipped_known += 1
+                        ws, channels, users, files, messages, reactions, saved = (
+                            redux.extract_all(clean)
                         )
-                        generations_new += 1
-                    is_live_idb = rec.state == "live"
-                    rev_rank = (1_000_000_000_000 if is_live_idb else 0) + idb_seq
-                    hist_dir_hlc = f"0-{rev_rank}-{device_id}"
-                    repo.upsert_workspace(
-                        ws,
-                        hist_dir_hlc,
-                        seen_at,
-                        device_id=device_id,
-                        fill_nulls_only=not is_live_idb,
-                        historical=True,
-                    )
-                    for ch in channels:
-                        repo.upsert_channel(
-                            ch,
+                        if ws.workspace_key in teams:
+                            t = teams[ws.workspace_key]
+                            ws.name = ws.name or t.get("name")
+                            ws.domain = ws.domain or t.get("domain")
+                        if ws.workspace_key in root_ws:
+                            t = root_ws[ws.workspace_key]
+                            ws.name = ws.name or t.get("name")
+                            ws.domain = ws.domain or t.get("domain")
+                        channels, messages = _filter_dms(
+                            channels, messages, capture_dms=settings.capture_dms
+                        )
+                        if not known:
+                            repo.insert_state_generation(
+                                sha,
+                                ws.workspace_key,
+                                ws.self_user_id,
+                                None,
+                                snapshot_id,
+                                seen_at,
+                                vault_path=None,
+                                commit=False,
+                            )
+                            generations_new += 1
+                        is_live_idb = rec.state == "live"
+                        rev_rank = (
+                            (1_000_000_000_000 if is_live_idb else 0) + idb_seq
+                        )
+                        hist_dir_hlc = f"0-{rev_rank}-{device_id}"
+                        repo.upsert_workspace(
+                            ws,
                             hist_dir_hlc,
                             seen_at,
                             device_id=device_id,
                             fill_nulls_only=not is_live_idb,
                             historical=True,
-                        )
-                    for u in users:
-                        repo.upsert_user(
-                            u,
-                            hist_dir_hlc,
-                            seen_at,
-                            device_id=device_id,
-                            fill_nulls_only=not is_live_idb,
-                            historical=True,
-                        )
-                    for f in files:
-                        repo.upsert_file(f, hlc.now(), seen_at)
-                    for rx in reactions:
-                        repo.upsert_reaction(rx, hlc.now())
-                    for item in saved:
-                        repo.upsert_saved_item(item, seen_at)
-                    hist_base = (
-                        "idb.leveldb.historical"
-                        if rec.state == "deleted"
-                        else (rec.source or "idb.leveldb")
-                    )
-                    for obs in messages:
-                        obs.source = hist_base
-                        if edge_mode:
-                            obs.source = redux.edge_source_label(obs.source)
-                        obs.source_rank = redux.SOURCE_RANK.get(obs.source, obs.source_rank)
-                        existed_msg = repo.has_message(obs.channel_id, obs.ts)
-                        is_new_ver = repo.ingest_observation(
-                            obs,
-                            device_id=device_id,
-                            snapshot_id=snapshot_id,
-                            state_sha256=sha,
-                            seen_at=hist_seen,
-                            hlc=hlc.now(),
                             commit=False,
-                            record_thread_observations=(not known) or force_rederive,
                         )
-                        _bump(obs.source, messages=1)
-                        ext = yield_extras.setdefault(obs.source, {})
-                        if existed_msg:
-                            ext["messages_matched"] = int(ext.get("messages_matched", 0)) + 1
-                        else:
-                            ext["messages_new"] = int(ext.get("messages_new", 0)) + 1
-                        if is_new_ver:
-                            messages_ingested += 1
-                            ext["versions_new"] = int(ext.get("versions_new", 0)) + 1
-                    repo._conn.commit()  # noqa: SLF001 — per-state transaction
+                        for ch in channels:
+                            repo.upsert_channel(
+                                ch,
+                                hist_dir_hlc,
+                                seen_at,
+                                device_id=device_id,
+                                fill_nulls_only=not is_live_idb,
+                                historical=True,
+                                commit=False,
+                            )
+                        for u in users:
+                            repo.upsert_user(
+                                u,
+                                hist_dir_hlc,
+                                seen_at,
+                                device_id=device_id,
+                                fill_nulls_only=not is_live_idb,
+                                historical=True,
+                                commit=False,
+                            )
+                        for f in files:
+                            repo.upsert_file(f, hlc.now(), seen_at, commit=False)
+                        for rx in reactions:
+                            repo.upsert_reaction(rx, hlc.now(), commit=False)
+                        for item in saved:
+                            repo.upsert_saved_item(item, seen_at, commit=False)
+                        # Stage seq-less tip/epoch into the same final commit as
+                        # state/directory rows + observations (R5/R6).
+                        if rec_seq is None and seqless_sk is not None:
+                            _persist_seqless_epoch(
+                                seqless_sk, payload_fp, seqless_epoch
+                            )
+                        hist_base = (
+                            "idb.leveldb.historical"
+                            if rec.state == "deleted"
+                            else (rec.source or "idb.leveldb")
+                        )
+                        for obs in messages:
+                            obs.source = hist_base
+                            if edge_mode:
+                                obs.source = redux.edge_source_label(obs.source)
+                            obs.source_rank = redux.SOURCE_RANK.get(
+                                obs.source, obs.source_rank
+                            )
+                            existed_msg = repo.has_message(obs.channel_id, obs.ts)
+                            # Always record thread observations when we have a
+                            # generation_id: known-SHA presence skip would drop
+                            # distinct IDB generations / seq-less epoch advances
+                            # (issue #29 Copilot R4 #1). Idle re-harvests merge via
+                            # generation_id without extending historical last_seen.
+                            is_new_ver = repo.ingest_observation(
+                                obs,
+                                device_id=device_id,
+                                snapshot_id=snapshot_id,
+                                state_sha256=sha,
+                                seen_at=hist_seen,
+                                hlc=hlc.now(),
+                                commit=False,
+                                record_thread_observations=True,
+                                generation_id=hist_gen_id,
+                            )
+                            _bump(obs.source, messages=1)
+                            ext = yield_extras.setdefault(obs.source, {})
+                            if existed_msg:
+                                ext["messages_matched"] = (
+                                    int(ext.get("messages_matched", 0)) + 1
+                                )
+                            else:
+                                ext["messages_new"] = (
+                                    int(ext.get("messages_new", 0)) + 1
+                                )
+                            if is_new_ver:
+                                messages_ingested += 1
+                                ext["versions_new"] = (
+                                    int(ext.get("versions_new", 0)) + 1
+                                )
+                        repo._conn.commit()  # noqa: SLF001 — epoch + state + obs
+                    except Exception as rec_exc:  # noqa: BLE001 — isolate one record
+                        with contextlib.suppress(Exception):
+                            repo._conn.rollback()  # noqa: SLF001
+                        if seqless_sk is not None:
+                            if dirty_had_key and dirty_prev is not None:
+                                seqless_epochs_dirty[seqless_sk] = dirty_prev
+                            else:
+                                seqless_epochs_dirty.pop(seqless_sk, None)
+                        hist_err += 1
+                        hist_hard_err += 1
+                        _bump_error_class(
+                            hist_source, f"{type(rec_exc).__name__}: {rec_exc}"
+                        )
+                        continue
 
                 # Group canvas records by database
                 by_db: dict[str, list[Any]] = {}
@@ -804,15 +991,23 @@ def _ingest_profile(
                         repo.upsert_canvas(doc, seen_at)
                         _bump("canvas", canvases=1)
 
+                # Seq-less tip/epoch staged per record into the ingest commit
+                # (R5/R6); dirty map is only an in-harvest cache.
+
                 # Keep messages and errors on the same canonical historical bucket
                 # so yield reports don't split 0-message error buckets from message rows.
                 # ``errors`` remains the total (incl. soft deleted/empty); hard_errors is separate.
                 _bump(hist_source, errors=hist_err)
                 if hist_hard_err:
                     yield_extras.setdefault(hist_source, {})["hard_errors"] = hist_hard_err
-                if fp_tag is not None:
+                # Only seal the harvest fingerprint when every record succeeded;
+                # otherwise an unchanged next snapshot would skip and never
+                # retry the rolled-back row (issue #29 Copilot R7/R8).
+                if fp_tag is not None and hist_hard_err == 0:
                     repo.set_meta(fp_key, fp_tag)
             except Exception as exc:  # noqa: BLE001 — never fail the cycle on optional harvest
+                with contextlib.suppress(Exception):
+                    repo._conn.rollback()  # noqa: SLF001 — drop partial hist txn
                 _bump(hist_source, errors=1)
                 _bump_error_class(hist_source, f"{type(exc).__name__}: {exc}")
 

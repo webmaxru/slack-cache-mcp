@@ -121,13 +121,14 @@ WHERE o.source NOT IN ('captured_floor','recovered_backup') AND o.source NOT LIK
 """
 
 
-def test_schema_version_is_11(tmp_path: Path) -> None:
-    """Fresh archive lands on schema v11; v10 migration markers still set."""
-    repo = SqliteRepository(tmp_path / "v11.db")
-    assert SCHEMA_VERSION == "11"
-    assert repo.get_meta("schema_version") == "11"
+def test_schema_version_is_12(tmp_path: Path) -> None:
+    """Fresh archive lands on schema v12; prior migration markers still set."""
+    repo = SqliteRepository(tmp_path / "v12.db")
+    assert SCHEMA_VERSION == "12"
+    assert repo.get_meta("schema_version") == "12"
     assert repo.get_meta("issue23_observation_integrity_v10") == "1"
     assert repo.get_meta("issue25_observation_integrity_v11") == "1"
+    assert repo.get_meta("issue29_generation_identity_v12") == "1"
     cols = {
         r[1] for r in repo._conn.execute("PRAGMA table_info(messages)").fetchall()  # noqa: SLF001
     }

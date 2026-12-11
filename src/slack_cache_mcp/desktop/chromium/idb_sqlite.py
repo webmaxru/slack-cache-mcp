@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import re
 import shutil
 import sqlite3
@@ -36,6 +38,35 @@ def _safe_column(name: str, allowed: set[str]) -> str | None:
         # Still quote non-plain names that PRAGMA reported.
         pass
     return _quote_ident(name)
+
+
+def _encode_sqlite_key_part(value: Any) -> dict[str, Any]:
+    """Typed JSON-friendly encoding of one SQLite key component (issue #29)."""
+    if value is None:
+        return {"t": "n", "v": None}
+    if isinstance(value, bool):
+        return {"t": "i", "v": int(value)}
+    if isinstance(value, int):
+        return {"t": "i", "v": value}
+    if isinstance(value, float):
+        return {"t": "f", "v": value}
+    if isinstance(value, str):
+        return {"t": "s", "v": value}
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return {
+            "t": "b",
+            "v": base64.b64encode(bytes(value)).decode("ascii"),
+        }
+    return {"t": "s", "v": str(value)}
+
+
+def _encode_idb_record_key(parts: list[Any]) -> str:
+    """Unambiguous record-key string from one or more SQLite key parts."""
+    return json.dumps(
+        [_encode_sqlite_key_part(p) for p in parts],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
 
 
 def _copy_sqlite_bundle(src_db: Path, dest_dir: Path) -> Path:
@@ -151,30 +182,61 @@ class SqliteIdbBackend:
                 continue
             try:
                 qtable = _quote_ident(table)
-                cols = [
-                    str(r[1])
-                    for r in conn.execute(f"PRAGMA table_info({qtable})").fetchall()
-                    if r[1] is not None
-                ]
+                pragma_rows = list(conn.execute(f"PRAGMA table_info({qtable})").fetchall())
+                cols = [str(r[1]) for r in pragma_rows if r[1] is not None]
             except (sqlite3.Error, ValueError):
                 continue
             allowed = set(cols)
             blob_cols = [c for c in cols if c.lower() in {"value", "value_data", "data", "blob"}]
-            key_cols = [c for c in cols if c.lower() in {"key", "key_data", "object_store_id"}]
+            # Prefer the full declared PRIMARY KEY when present (may include
+            # object_store_id + key — using key alone would collide across
+            # stores; Copilot R10). Else key/key_data. Never bare object_store_id
+            # alone, and never unstable implicit rowids (R8/R9). Otherwise empty
+            # key + blob-only scan (payload-scoped seq-less slots in pipeline).
+            cols_by_lower = {str(c).lower(): c for c in cols}
+            pk_ordered = sorted(
+                (
+                    (int(r[5]), str(r[1]))
+                    for r in pragma_rows
+                    if r[1] is not None and int(r[5] or 0) > 0
+                ),
+                key=lambda t: t[0],
+            )
+            key_cols: list[str] = [name for _ord, name in pk_ordered]
+            if not key_cols:
+                for pref in ("key", "key_data"):
+                    if pref in cols_by_lower:
+                        key_cols = [cols_by_lower[pref]]
+                        break
+            # Logical Slack/IDB key column (canvas syncer.*) — may sit outside
+            # the declared PRIMARY KEY (e.g. id INTEGER PK + key TEXT).
+            logical_col: str | None = None
+            for pref in ("key", "key_data"):
+                if pref in cols_by_lower:
+                    logical_col = cols_by_lower[pref]
+                    break
+            # Intentionally ignore lone object_store_id (not a record key).
             if not blob_cols:
                 continue
-            key_col = key_cols[0] if key_cols else None
             blob_col = blob_cols[0]
             q_blob = _safe_column(blob_col, allowed)
             if q_blob is None:
                 continue
-            select_cols = [q_blob]
-            key_idx: int | None = None
-            if key_col is not None:
-                q_key = _safe_column(key_col, allowed)
-                if q_key is not None:
-                    select_cols.insert(0, q_key)
-                    key_idx = 0
+            q_keys: list[str] = []
+            for kc in key_cols:
+                qk = _safe_column(kc, allowed)
+                if qk is None:
+                    q_keys = []
+                    break
+                q_keys.append(qk)
+            logical_idx: int | None = None
+            select_cols = list(q_keys)
+            if logical_col is not None and logical_col not in key_cols:
+                q_logical = _safe_column(logical_col, allowed)
+                if q_logical is not None:
+                    logical_idx = len(select_cols)
+                    select_cols.append(q_logical)
+            select_cols.append(q_blob)
             blob_idx = len(select_cols) - 1
             sql = (
                 f"SELECT {', '.join(select_cols)} FROM {qtable} LIMIT {_MAX_ROWS_PER_TABLE}"
@@ -182,10 +244,71 @@ class SqliteIdbBackend:
             try:
                 cur = conn.execute(sql)
             except sqlite3.Error:
-                continue
+                # WITHOUT ROWID / odd schemas: still harvest values with empty keys
+                # rather than silently dropping the table (Copilot R8/R9).
+                if q_keys or logical_idx is not None:
+                    try:
+                        cur = conn.execute(
+                            f"SELECT {q_blob} FROM {qtable} LIMIT {_MAX_ROWS_PER_TABLE}"
+                        )
+                    except sqlite3.Error:
+                        continue
+                    q_keys = []
+                    logical_idx = None
+                    blob_idx = 0
+                else:
+                    continue
             for row in cur:
                 raw_val = row[blob_idx]
-                key_s = str(row[key_idx]) if key_idx is not None else ""
+                identity_key: str | None = None
+                key_s = ""
+                logical_val: Any = None
+                if logical_idx is not None:
+                    logical_val = row[logical_idx]
+                elif q_keys and key_cols:
+                    for col_name, val in zip(
+                        key_cols, [row[i] for i in range(len(q_keys))], strict=True
+                    ):
+                        if str(col_name).lower() in {"key", "key_data"}:
+                            logical_val = val
+                            break
+                if isinstance(logical_val, str):
+                    key_s = logical_val
+                elif logical_val is not None and not q_keys:
+                    key_s = str(logical_val)
+
+                if q_keys:
+                    parts = [row[i] for i in range(len(q_keys))]
+                    # Any NULL in a PK makes SQLite allow duplicates — treat as
+                    # keyless for generation identity (Copilot R12–R14). Use ""
+                    # (not None) so pipeline does not fall back to logical key.
+                    if any(p is None for p in parts):
+                        identity_key = ""
+                        if not key_s and len(parts) == 1 and isinstance(parts[0], str):
+                            key_s = parts[0]
+                    else:
+                        try:
+                            identity_key = _encode_idb_record_key(parts)
+                        except (TypeError, ValueError) as exc:
+                            # Never abort the harvest on one bad key row (R10).
+                            yield IdbRecord(
+                                database=db_name,
+                                store=table,
+                                key=key_s,
+                                value=None,
+                                seq=None,
+                                state="live",
+                                source="idb.sqlite",
+                                error=f"key-encode:{type(exc).__name__}: {exc}",
+                            )
+                            continue
+                        if not key_s:
+                            if len(parts) == 1 and isinstance(parts[0], str):
+                                key_s = parts[0]
+                            elif len(parts) == 1:
+                                key_s = str(parts[0])
+                            else:
+                                key_s = identity_key
                 decoded: Any | None = None
                 err: str | None = None
                 if isinstance(raw_val, (bytes, memoryview)):
@@ -203,4 +326,5 @@ class SqliteIdbBackend:
                     state="live",
                     source="idb.sqlite",
                     error=err,
+                    identity_key=identity_key,
                 )
