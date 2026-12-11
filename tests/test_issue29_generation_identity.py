@@ -264,12 +264,15 @@ def test_legacy_ab_does_not_claim_compacted_a_as_new_a(tmp_path: Path) -> None:
 
 
 def test_split_preserves_covering_generation_id(tmp_path: Path) -> None:
-    """Delayed mid-window change keeps covering gen on fragments (Copilot R1 #4)."""
+    """Delayed mid-window change keeps covering gen on fragments (Copilot R1 #4).
+
+    Incoming has no generation_id (e.g. sync apply) so the covering split path
+    still runs; left/right fragments must retain the covering generation_id.
+    """
     repo = SqliteRepository(tmp_path / "split-gen.db")
     _setup(repo)
     tts = "250.000001"
     g_cover = "gen-cover-split-preserve00000001"
-    g_mid = "gen-mid-split-new000000000002"
     src = "redux.messages"
     # Multi-sighting covering run [T1, T3] with generation_id.
     repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
@@ -292,7 +295,7 @@ def test_split_preserves_covering_generation_id(tmp_path: Path) -> None:
         source=src,
         generation_id=g_cover,
     )
-    # Delayed different sig at T2 splits the covering run.
+    # Delayed different sig at T2 (no generation_id) splits the covering run.
     repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
         channel_id="C09J9G50PSQ",
         thread_ts=tts,
@@ -301,7 +304,6 @@ def test_split_preserves_covering_generation_id(tmp_path: Path) -> None:
         reply_users_json=None,
         observed_at="2026-12-01T02:00:00.000001Z",
         source=src,
-        generation_id=g_mid,
     )
     rows = repo._conn.execute(  # noqa: SLF001
         """
@@ -314,7 +316,7 @@ def test_split_preserves_covering_generation_id(tmp_path: Path) -> None:
     ).fetchall()
     assert len(rows) == 3
     assert int(rows[0]["reply_count"]) == 3 and rows[0]["generation_id"] == g_cover
-    assert int(rows[1]["reply_count"]) == 4 and rows[1]["generation_id"] == g_mid
+    assert int(rows[1]["reply_count"]) == 4
     assert int(rows[2]["reply_count"]) == 3 and rows[2]["generation_id"] == g_cover
     repo.close()
 
@@ -375,6 +377,86 @@ def test_genuine_cross_generation_aba_stays_distinct(tmp_path: Path) -> None:
         (3, "10.0"),
     ]
     assert runs[-1][2] == g4
+    repo.close()
+
+
+def test_pk_collision_bumps_observed_at_for_distinct_generations(
+    tmp_path: Path,
+) -> None:
+    """Two profile-scoped gens at the same wall stamp must not IntegrityError (R2 #1)."""
+    repo = SqliteRepository(tmp_path / "pk-bump.db")
+    _setup(repo)
+    tts = "260.000001"
+    stamp = "2026-12-01T01:00:00.000001Z"
+    repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        reply_count=3,
+        latest_reply="10.0",
+        reply_users_json=None,
+        observed_at=stamp,
+        source="idb.leveldb.historical",
+        generation_id="gen-profile-a-0000000000000001",
+    )
+    repo._coalesce_or_insert_thread_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        reply_count=4,
+        latest_reply="20.0",
+        reply_users_json=None,
+        observed_at=stamp,  # same dense-rank wall stamp, different gen
+        source="idb.leveldb.historical",
+        generation_id="gen-profile-b-0000000000000002",
+    )
+    rows = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT observed_at, generation_id, reply_count FROM thread_observations
+        WHERE channel_id=? AND thread_ts=? AND source='idb.leveldb.historical'
+        ORDER BY observed_at ASC
+        """,
+        ("C09J9G50PSQ", tts),
+    ).fetchall()
+    assert len(rows) == 2
+    assert rows[0]["observed_at"] != rows[1]["observed_at"]
+    assert {r["generation_id"] for r in rows} == {
+        "gen-profile-a-0000000000000001",
+        "gen-profile-b-0000000000000002",
+    }
+    repo.close()
+
+
+def test_adjacent_null_gen_not_claimed_by_incoming_generation(
+    tmp_path: Path,
+) -> None:
+    """Adjacent same-sig NULL-gen tip must not be stamped by a new gen (R2 #2)."""
+    repo = SqliteRepository(tmp_path / "adj-null.db")
+    _setup(repo)
+    tts = "270.000001"
+    repo._upsert_thread_reply_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        seen_at="2026-12-01T01:00:00.000001Z",
+        reply_count=3,
+        latest_reply="10.0",
+        reply_users=None,
+        source="idb.leveldb.historical",
+        hlc="1-0-dev1",
+    )
+    repo._upsert_thread_reply_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        seen_at="2026-12-01T02:00:00.000001Z",
+        reply_count=3,
+        latest_reply="10.0",
+        reply_users=None,
+        source="idb.leveldb.historical",
+        hlc="2-0-dev1",
+        generation_id="gen-new-adjacent-000000000001",
+    )
+    runs = _obs_runs(repo, tts)
+    assert len(runs) == 2
+    assert runs[0][2] is None
+    assert runs[1][2] == "gen-new-adjacent-000000000001"
     repo.close()
 
 

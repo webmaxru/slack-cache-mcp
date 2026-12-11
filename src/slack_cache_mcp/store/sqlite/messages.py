@@ -526,6 +526,17 @@ class MessagesMixin:
                 return _norm_sig(n_rc, n_lr, n_ru if n_ru is not None else o_ru)
             return _norm_sig(m_rc, m_lr, m_ru)
 
+        def _bump_obs_at(stamp: str, micros: int = 1) -> str:
+            """Advance a padded ISO stamp by ``micros`` microseconds."""
+            from datetime import datetime, timedelta
+
+            try:
+                dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            except ValueError:
+                return stamp
+            bumped = dt + timedelta(microseconds=max(1, int(micros)))
+            return _pad_bare_iso_z(bumped.strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z")
+
         def _insert_run(
             run_sig: tuple[int | None, str | None, str | None],
             pairs: list[tuple[str, int]],
@@ -536,6 +547,42 @@ class MessagesMixin:
             oa = ordered[0][0]
             last = ordered[-1][0]
             total_sg = sum(c for _, c in ordered)
+            # PK is (channel, thread, observed_at, source). Distinct profile-scoped
+            # generation ids can share a dense-rank wall-clock stamp in one cycle
+            # (issue #29 Copilot R2 #1) — bump until the PK is free or the
+            # colliding row is the same generation (then treat as merge).
+            if gen_id:
+                for _ in range(10_000):
+                    hit = self._conn.execute(
+                        """
+                        SELECT generation_id FROM thread_observations
+                        WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
+                        """,
+                        (channel_id, thread_ts, oa, source),
+                    ).fetchone()
+                    if hit is None:
+                        break
+                    if str(hit["generation_id"] or "") == gen_id:
+                        # Same generation already owns this stamp — merge.
+                        _record_sighting(oa, oa, total_sg)
+                        self._conn.execute(
+                            """
+                            UPDATE thread_observations
+                            SET sightings=COALESCE(sightings, 1) + ?,
+                                last_seen=MAX(COALESCE(NULLIF(last_seen, ''), observed_at), ?)
+                            WHERE channel_id=? AND thread_ts=? AND observed_at=? AND source=?
+                            """,
+                            (total_sg, last, channel_id, thread_ts, oa, source),
+                        )
+                        return oa
+                    oa = _bump_obs_at(oa, 1)
+                    if last < oa:
+                        last = oa
+                else:
+                    raise RuntimeError(
+                        "thread_observations PK exhausted while uniquifying "
+                        f"generation_id={gen_id}"
+                    )
             self._conn.execute(
                 """
                 INSERT INTO thread_observations(
@@ -559,7 +606,8 @@ class MessagesMixin:
                 ),
             )
             for sa, cnt in ordered:
-                _record_sighting(oa, sa, cnt)
+                seed = sa if sa >= oa else oa
+                _record_sighting(oa, seed, cnt)
             return oa
 
         def _stamp_generation(run_oa: str) -> None:
@@ -810,15 +858,12 @@ class MessagesMixin:
             cov_sig = _row_sig(covering)
             cov_oa = str(covering["observed_at"])
             cov_gen = str(covering["generation_id"] or "") or None
-            # Same signature + distinct non-null generations: skip covering absorb
-            # (issue #29). Different signatures still take the split path below.
-            same_sig_distinct_gen = bool(
-                cov_sig == sig
-                and generation_id
-                and cov_gen
-                and cov_gen != generation_id
+            # Distinct non-null generations must not absorb or split each other's
+            # time window — insert with PK uniquify instead (issue #29 R2 #1).
+            distinct_gen_cover = bool(
+                generation_id and cov_gen and cov_gen != generation_id
             )
-            if not same_sig_distinct_gen and cov_sig == sig:
+            if not distinct_gen_cover and cov_sig == sig:
                 _ensure_run_seeded(covering)
                 if _is_historical_replay(source):
                     # Historical re-sight: bump count only; clamp later µs replays.
@@ -856,7 +901,7 @@ class MessagesMixin:
                 _stamp_generation(cov_oa)
                 return cov_oa
 
-            if not same_sig_distinct_gen:
+            if not distinct_gen_cover:
                 # Rare delayed change inside/at covering run: split using child
                 # sighting table. Preserve covering generation on left/right
                 # fragments (issue #29 Copilot R1 #4); mid takes incoming id.
@@ -915,11 +960,14 @@ class MessagesMixin:
 
             Distinct IDB generations that share a reply signature (genuine
             cross-generation A after A→B→A) must insert, not fold into the tip.
+            When an incoming generation_id is present, NULL legacy rows are
+            *not* compatible — claiming them via adjacent merge would erase a
+            genuine transition (issue #29 Copilot R2 #2).
             """
             if not generation_id:
                 return True
             other = str(r["generation_id"] or "") or None
-            return other is None or other == generation_id
+            return other == generation_id
 
         if pred is not None and _row_sig(pred) == sig and _same_generation(pred):
             return _merge_into_existing_run(pred, extend_last=True)
