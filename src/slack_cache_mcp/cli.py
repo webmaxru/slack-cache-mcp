@@ -639,11 +639,7 @@ def sync_import_cmd(
     """Import and apply peer age-encrypted bundles (idempotent)."""
     _boot()
     from slack_cache_mcp.config import load_settings
-    from slack_cache_mcp.housekeeping import (
-        SYNC_PULL_IN_PROGRESS_NAME,
-        clear_activity_marker,
-        write_activity_marker,
-    )
+    from slack_cache_mcp.housekeeping import begin_sync_pull_marker, end_sync_pull_marker
     from slack_cache_mcp.store.sqlite.repo import SqliteRepository
     from slack_cache_mcp.sync.bundle import ensure_local_device, import_bundles
     from slack_cache_mcp.sync.onedrive import exchange_peer_key
@@ -658,8 +654,7 @@ def sync_import_cmd(
         raise typer.Exit(1)
     peer_key = exchange_peer_key(exchange, peer)
     settings = load_settings(data_dir=data_dir)
-    marker = settings.data_dir / SYNC_PULL_IN_PROGRESS_NAME
-    write_activity_marker(marker)
+    marker = begin_sync_pull_marker(settings.data_dir)
     result: dict[str, object]
     try:
         repo = SqliteRepository(
@@ -673,7 +668,7 @@ def sync_import_cmd(
         finally:
             repo.close()
     finally:
-        clear_activity_marker(marker)
+        end_sync_pull_marker(marker)
     typer.echo(json.dumps(result, indent=2, default=str))
     if not result.get("ok"):
         raise typer.Exit(1)

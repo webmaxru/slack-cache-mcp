@@ -24,6 +24,7 @@ from slack_cache_mcp.desktop.snapshot import _is_linkish, _resolved_under
 # Activity markers under data_dir / backups_dir — housekeeping skips when fresh.
 MIGRATE_IN_PROGRESS_NAME = ".migrate.in_progress"
 SYNC_PULL_IN_PROGRESS_NAME = ".sync-pull.in_progress"
+SYNC_PULL_IN_PROGRESS_PREFIX = ".sync-pull.in_progress."
 HOUSEKEEP_STATE_NAME = ".housekeeping_last_run"
 
 # Top-level names that must never be deleted or swept into.
@@ -44,7 +45,8 @@ _PROTECTED_TOP = frozenset(
 )
 
 _LEGACY_BACKUP_DIR_RE = re.compile(r"^backup-pre-issue", re.IGNORECASE)
-_BACKUP_STAMP_RE = re.compile(r"(?:^|-)(\d{8}-\d{6}(?:-\d{3})?)$")
+# Matches archive-{label?}-{YYYYMMDD-HHMMSS[-mmm][-uuid8]}.db stamps from backup.py.
+_BACKUP_STAMP_RE = re.compile(r"(?:^|-)(\d{8}-\d{6}(?:-\d{3})?(?:-[0-9a-fA-F]{8})?)$")
 _VERIFY_DIR_RE = re.compile(r"^(?:verify|tmp|temp)[-_]", re.IGNORECASE)
 # Already-rotated size archives: stem-YYYYMMDD-HHMMSS.log — do not re-rotate.
 _ROTATED_LOG_RE = re.compile(r"^(.+)-\d{8}-\d{6}\.log$", re.IGNORECASE)
@@ -147,6 +149,23 @@ def _marker_active(path: Path, *, max_age_s: float) -> bool:
         return False
 
 
+def sync_pull_in_progress_markers(data_dir: Path) -> list[Path]:
+    """Legacy + per-invocation sync-pull markers under ``data_dir``."""
+    out: list[Path] = []
+    if not data_dir.is_dir():
+        return out
+    try:
+        entries = list(data_dir.iterdir())
+    except OSError:
+        return out
+    for entry in entries:
+        name = entry.name
+        if name == SYNC_PULL_IN_PROGRESS_NAME or name.startswith(SYNC_PULL_IN_PROGRESS_PREFIX):
+            if entry.is_file() and not entry.is_symlink():
+                out.append(entry)
+    return out
+
+
 def activity_blocks_housekeeping(settings: Settings) -> str | None:
     """Return a reason string when migrate/backup/sync-pull appears active."""
     data_dir = settings.data_dir
@@ -156,13 +175,12 @@ def activity_blocks_housekeeping(settings: Settings) -> str | None:
     for marker in backup_in_progress_markers(backups_dir):
         if marker_lock_held(marker) or _marker_active(marker, max_age_s=max_age):
             return "backup_in_progress"
-    checks = (
-        (data_dir / MIGRATE_IN_PROGRESS_NAME, "migrate_in_progress"),
-        (data_dir / SYNC_PULL_IN_PROGRESS_NAME, "sync_pull_in_progress"),
-    )
-    for marker, reason in checks:
-        if _marker_active(marker, max_age_s=max_age):
-            return reason
+    migrate = data_dir / MIGRATE_IN_PROGRESS_NAME
+    if marker_lock_held(migrate) or _marker_active(migrate, max_age_s=max_age):
+        return "migrate_in_progress"
+    for marker in sync_pull_in_progress_markers(data_dir):
+        if marker_lock_held(marker) or _marker_active(marker, max_age_s=max_age):
+            return "sync_pull_in_progress"
     return None
 
 
@@ -174,6 +192,53 @@ def write_activity_marker(path: Path) -> None:
 def clear_activity_marker(path: Path) -> None:
     with contextlib.suppress(OSError):
         path.unlink(missing_ok=True)
+
+
+@dataclass
+class _SyncPullMarker:
+    path: Path
+    _fh: Any | None = None
+
+    def close(self) -> None:
+        from slack_cache_mcp.backup import _unlock
+
+        if self._fh is not None:
+            _unlock(self._fh)
+            with contextlib.suppress(OSError):
+                self._fh.close()
+            self._fh = None
+        clear_activity_marker(self.path)
+
+
+def begin_sync_pull_marker(data_dir: Path) -> _SyncPullMarker:
+    """Write a unique locked sync-pull marker; caller must ``.close()`` it."""
+    import os
+    import uuid
+
+    from slack_cache_mcp.backup import _try_lock
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    stamp = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    path = data_dir / f"{SYNC_PULL_IN_PROGRESS_PREFIX}{stamp}"
+    write_activity_marker(path)
+    fh: Any | None = None
+    try:
+        candidate = path.open("a+b")
+        if _try_lock(candidate):
+            fh = candidate
+        else:
+            with contextlib.suppress(OSError):
+                candidate.close()
+    except OSError:
+        fh = None
+    return _SyncPullMarker(path=path, _fh=fh)
+
+
+def end_sync_pull_marker(marker: _SyncPullMarker | Path) -> None:
+    if isinstance(marker, _SyncPullMarker):
+        marker.close()
+        return
+    clear_activity_marker(marker)
 
 
 def integrity_status(db_path: Path) -> str:
@@ -498,50 +563,21 @@ def _collect_retention_candidates(
                 continue
             status = integrity_status(path)
             if resolved in migrate_in_grace:
-                # Grace protects from prune, but only *verified* files fill keep_n
-                # (corrupt grace must not displace a valid older rollback).
-                if status == "ok" or status == "unverifiable":
-                    if len(keepers) < keep_n:
-                        keepers.append(path)
-                        kept.append(
-                            {
-                                "path": str(path),
-                                "label": label,
-                                "reason": "migrate_grace_protected",
-                            }
-                        )
-                    else:
-                        grace_hold.add(resolved)
-                        kept.append(
-                            {
-                                "path": str(path),
-                                "label": label,
-                                "reason": "migrate_grace_protected",
-                            }
-                        )
-                else:
-                    # Corrupt but still in grace: hold (no prune yet), do not fill keep_n.
-                    grace_hold.add(resolved)
-                    kept.append(
-                        {
-                            "path": str(path),
-                            "label": label,
-                            "reason": "migrate_grace_corrupt_hold",
-                        }
-                    )
-                continue
-            if len(keepers) >= keep_n:
-                continue
-            if status == "ok" or status == "unverifiable":
-                keepers.append(path)
+                # Grace never fills keep_n (so expiry cannot leave zero rollbacks).
+                grace_hold.add(resolved)
                 kept.append(
                     {
                         "path": str(path),
                         "label": label,
-                        "reason": ("newest_per_schema" if status == "ok" else "unverifiable_kept"),
+                        "reason": (
+                            "migrate_grace_corrupt_hold"
+                            if status == "corrupt"
+                            else "migrate_grace_protected"
+                        ),
                     }
                 )
-            elif status == "corrupt":
+                continue
+            if status == "corrupt":
                 candidates.append(
                     CleanupCandidate(
                         path=path,
@@ -551,6 +587,17 @@ def _collect_retention_candidates(
                     )
                 )
                 queued.add(resolved)
+                continue
+            if len(keepers) >= keep_n:
+                continue
+            keepers.append(path)
+            kept.append(
+                {
+                    "path": str(path),
+                    "label": label,
+                    "reason": ("newest_per_schema" if status == "ok" else "unverifiable_kept"),
+                }
+            )
         keeper_set = {p.resolve() for p in keepers}
         for mtime, path in items:
             resolved = path.resolve()
@@ -903,13 +950,24 @@ def rotate_oversized_logs(settings: Settings) -> dict[str, Any]:
         family = path.stem  # e.g. evening-push
         stamp = _utcnow().strftime("%Y%m%d-%H%M%S")
         dest = path.with_name(f"{family}-{stamp}.log")
+        # Refuse existing dest (esp. symlink escape); create exclusively then copy.
+        if dest.exists() or _is_linkish(dest):
+            continue
+        if not _safe_under_data_dir(dest, settings.data_dir):
+            continue
         try:
-            shutil.copy2(path, dest)
+            import os
+
+            fd = os.open(str(dest), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            with os.fdopen(fd, "wb") as out_fh, path.open("rb") as in_fh:
+                shutil.copyfileobj(in_fh, out_fh)
             # Truncate in place so any open writer keeps the same inode/path.
             with path.open("wb"):
                 pass
             rotated.append(str(dest))
         except OSError:
+            with contextlib.suppress(OSError):
+                dest.unlink(missing_ok=True)
             continue
         # Prune excess archives for this family only (family-YYYYMMDD-HHMMSS.log).
         siblings: list[Path] = []

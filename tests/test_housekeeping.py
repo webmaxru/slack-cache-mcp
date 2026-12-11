@@ -447,6 +447,40 @@ def test_corrupt_grace_does_not_displace_valid(tmp_path: Path) -> None:
     assert report.deleted == []
 
 
+def test_parse_backup_label_with_uuid_stamp() -> None:
+    from slack_cache_mcp.housekeeping import _parse_backup_label
+
+    assert _parse_backup_label("archive-v11-20261211-221500-123-a1b2c3d4.db") == "v11"
+    assert (
+        _parse_backup_label("archive-pre-issue29-20261211-221500-123-deadbeef.db") == "pre-issue29"
+    )
+    assert _parse_backup_label("archive-20261211-221500-123-aabbccdd.db") is None
+
+
+def test_log_rotate_refuses_existing_dest(tmp_path: Path) -> None:
+    """O_EXCL create refuses an existing dest (covers symlink-escape case too)."""
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.log_max_bytes = 1
+    logs = settings.data_dir / "logs"
+    logs.mkdir(parents=True)
+    active = logs / "evening-push.log"
+    active.write_bytes(b"x" * 10)
+    planted = logs / "evening-push-20261211-220000.log"
+    planted.write_text("do-not-clobber", encoding="utf-8")
+    from slack_cache_mcp import housekeeping as hk
+
+    real_utcnow = hk._utcnow
+    hk._utcnow = lambda: datetime(2026, 12, 11, 22, 0, 0, tzinfo=UTC)  # type: ignore[assignment]
+    try:
+        result = rotate_oversized_logs(settings)
+    finally:
+        hk._utcnow = real_utcnow  # type: ignore[assignment]
+    assert result["rotated"] == []
+    assert planted.read_text(encoding="utf-8") == "do-not-clobber"
+    assert active.stat().st_size > 1  # not truncated when dest blocked
+
+
 def test_legacy_without_archive_not_wiped(tmp_path: Path) -> None:
     data = tmp_path / "data"
     settings = load_settings(data_dir=data)
