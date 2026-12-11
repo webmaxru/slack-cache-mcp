@@ -116,6 +116,11 @@ def backup_archive(
             "label": safe_label,
         }
     except Exception as exc:
+        # Close before unlink — Windows cannot remove an open SQLite file.
+        if dst is not None:
+            with contextlib.suppress(Exception):
+                dst.close()
+            dst = None
         _unlink_tmp_tree(tmp)
         return {
             "ok": False,

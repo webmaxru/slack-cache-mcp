@@ -666,11 +666,7 @@ def _ingest_profile(
         )
         idb_fp = _idb_dir_fingerprint(mirror / "IndexedDB")
         fp_key = f"idb_harvest_fp:{source_id}"
-        fp_tag = (
-            f"v3:dms={1 if settings.capture_dms else 0}:{idb_fp}"
-            if idb_fp
-            else None
-        )
+        fp_tag = f"v3:dms={1 if settings.capture_dms else 0}:{idb_fp}" if idb_fp else None
         if fp_tag is not None and repo.get_meta(fp_key) == fp_tag:
             _bump(hist_source, errors=0)
             yield_extras.setdefault(hist_source, {})["skipped_unchanged"] = True
@@ -715,9 +711,7 @@ def _ingest_profile(
                     ):
                         clean = sanitize(val_obj)
                         assert isinstance(clean, dict)
-                        hist_ingest_recs.append(
-                            (max(0, int(rec.seq or 0)), "state", rec, clean)
-                        )
+                        hist_ingest_recs.append((max(0, int(rec.seq or 0)), "state", rec, clean))
                     elif isinstance(val_obj, dict) and redux.is_message(val_obj):
                         hist_ingest_recs.append(
                             (max(0, int(rec.seq or 0)), "message", rec, val_obj)
@@ -737,9 +731,7 @@ def _ingest_profile(
 
                 def _persist_seqless_epoch(sk: str, tip_fp: str, epoch: int) -> None:
                     """Write tip/epoch without committing (same txn as ingest)."""
-                    repo.set_meta(
-                        f"idb_seqless_tip:{source_id}:{sk}", tip_fp, commit=False
-                    )
+                    repo.set_meta(f"idb_seqless_tip:{source_id}:{sk}", tip_fp, commit=False)
                     repo.set_meta(
                         f"idb_seqless_epoch:{source_id}:{sk}",
                         str(epoch),
@@ -753,9 +745,7 @@ def _ingest_profile(
                     # Stable across re-harvests of the same LevelDB generation so
                     # observation runs merge without new µs watermarks (issue #29).
                     # Pass seq=None (not 0) when missing so payload_fp + epoch salt.
-                    payload_fp = (
-                        _state_sha(payload) if isinstance(payload, dict) else ""
-                    )
+                    payload_fp = _state_sha(payload) if isinstance(payload, dict) else ""
                     rec_seq = int(rec.seq) if rec.seq is not None else None
                     seqless_epoch = 0
                     seqless_sk: str | None = None
@@ -810,12 +800,8 @@ def _ingest_profile(
                             # Persist epoch in the same commit as this observation
                             # (standalone ingest commits by default) — R5/R6.
                             if rec_seq is None and seqless_sk is not None:
-                                _persist_seqless_epoch(
-                                    seqless_sk, payload_fp, seqless_epoch
-                                )
-                            existed_msg = repo.has_message(
-                                hist_obs.channel_id, hist_obs.ts
-                            )
+                                _persist_seqless_epoch(seqless_sk, payload_fp, seqless_epoch)
+                            existed_msg = repo.has_message(hist_obs.channel_id, hist_obs.ts)
                             is_new_ver = repo.ingest_observation(
                                 hist_obs,
                                 device_id=device_id,
@@ -828,18 +814,12 @@ def _ingest_profile(
                             _bump(hist_source, messages=1)
                             ext = yield_extras.setdefault(hist_source, {})
                             if existed_msg:
-                                ext["messages_matched"] = (
-                                    int(ext.get("messages_matched", 0)) + 1
-                                )
+                                ext["messages_matched"] = int(ext.get("messages_matched", 0)) + 1
                             else:
-                                ext["messages_new"] = (
-                                    int(ext.get("messages_new", 0)) + 1
-                                )
+                                ext["messages_new"] = int(ext.get("messages_new", 0)) + 1
                             if is_new_ver:
                                 messages_ingested += 1
-                                ext["versions_new"] = (
-                                    int(ext.get("versions_new", 0)) + 1
-                                )
+                                ext["versions_new"] = int(ext.get("versions_new", 0)) + 1
                             continue
 
                         clean = payload
@@ -850,8 +830,8 @@ def _ingest_profile(
                             # one txn (issue #29 Copilot R6 #2).
                             repo.touch_state_generation(sha, seen_at, commit=False)
                             skipped_known += 1
-                        ws, channels, users, files, messages, reactions, saved = (
-                            redux.extract_all(clean)
+                        ws, channels, users, files, messages, reactions, saved = redux.extract_all(
+                            clean
                         )
                         if ws.workspace_key in teams:
                             t = teams[ws.workspace_key]
@@ -877,9 +857,7 @@ def _ingest_profile(
                             )
                             generations_new += 1
                         is_live_idb = rec.state == "live"
-                        rev_rank = (
-                            (1_000_000_000_000 if is_live_idb else 0) + idb_seq
-                        )
+                        rev_rank = (1_000_000_000_000 if is_live_idb else 0) + idb_seq
                         hist_dir_hlc = f"0-{rev_rank}-{device_id}"
                         repo.upsert_workspace(
                             ws,
@@ -919,9 +897,7 @@ def _ingest_profile(
                         # Stage seq-less tip/epoch into the same final commit as
                         # state/directory rows + observations (R5/R6).
                         if rec_seq is None and seqless_sk is not None:
-                            _persist_seqless_epoch(
-                                seqless_sk, payload_fp, seqless_epoch
-                            )
+                            _persist_seqless_epoch(seqless_sk, payload_fp, seqless_epoch)
                         hist_base = (
                             "idb.leveldb.historical"
                             if rec.state == "deleted"
@@ -931,9 +907,7 @@ def _ingest_profile(
                             obs.source = hist_base
                             if edge_mode:
                                 obs.source = redux.edge_source_label(obs.source)
-                            obs.source_rank = redux.SOURCE_RANK.get(
-                                obs.source, obs.source_rank
-                            )
+                            obs.source_rank = redux.SOURCE_RANK.get(obs.source, obs.source_rank)
                             existed_msg = repo.has_message(obs.channel_id, obs.ts)
                             # Always record thread observations when we have a
                             # generation_id: known-SHA presence skip would drop
@@ -954,18 +928,12 @@ def _ingest_profile(
                             _bump(obs.source, messages=1)
                             ext = yield_extras.setdefault(obs.source, {})
                             if existed_msg:
-                                ext["messages_matched"] = (
-                                    int(ext.get("messages_matched", 0)) + 1
-                                )
+                                ext["messages_matched"] = int(ext.get("messages_matched", 0)) + 1
                             else:
-                                ext["messages_new"] = (
-                                    int(ext.get("messages_new", 0)) + 1
-                                )
+                                ext["messages_new"] = int(ext.get("messages_new", 0)) + 1
                             if is_new_ver:
                                 messages_ingested += 1
-                                ext["versions_new"] = (
-                                    int(ext.get("versions_new", 0)) + 1
-                                )
+                                ext["versions_new"] = int(ext.get("versions_new", 0)) + 1
                         repo._conn.commit()  # noqa: SLF001 — epoch + state + obs
                     except Exception as rec_exc:  # noqa: BLE001 — isolate one record
                         with contextlib.suppress(Exception):
@@ -977,9 +945,7 @@ def _ingest_profile(
                                 seqless_epochs_dirty.pop(seqless_sk, None)
                         hist_err += 1
                         hist_hard_err += 1
-                        _bump_error_class(
-                            hist_source, f"{type(rec_exc).__name__}: {rec_exc}"
-                        )
+                        _bump_error_class(hist_source, f"{type(rec_exc).__name__}: {rec_exc}")
                         continue
 
                 # Group canvas records by database
@@ -1177,7 +1143,10 @@ def run_snapshot_cycle(settings: Settings, *, trigger: str = "manual") -> dict[s
     secure_data_dir(settings.data_dir)
     from slack_cache_mcp.sync.bundle import ensure_local_device, restore_hlc
 
-    repo = SqliteRepository(settings.archive_db)
+    repo = SqliteRepository(
+        settings.archive_db,
+        backup_migrate_grace_hours=settings.backup_migrate_grace_hours,
+    )
     identity = ensure_local_device(repo, settings.data_dir)
     device_id = identity.device_id
     vault = VaultStore(

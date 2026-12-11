@@ -133,6 +133,8 @@ def run_daemon(
                     deleted=len(cleanup.get("deleted") or []),
                     deleted_bytes=cleanup.get("deleted_bytes"),
                     candidate_bytes=cleanup.get("candidate_bytes"),
+                    errors=len(cleanup.get("errors") or []),
+                    ok=cleanup.get("ok"),
                     over_budget=(result.get("sizes") or {}).get("over_budget"),
                     log_rotated=len((result.get("log_rotation") or {}).get("rotated") or []),
                 )
@@ -141,6 +143,13 @@ def run_daemon(
                     logger,
                     "housekeeping_skip",
                     reason=result.get("skipped_reason"),
+                )
+            elif not result.get("ok", True):
+                log_event(
+                    logger,
+                    "housekeeping_error",
+                    error=result.get("error") or "unknown",
+                    detail=result.get("detail"),
                 )
         except Exception as exc:  # noqa: BLE001
             log_event(logger, "housekeeping_error", error=type(exc).__name__)
@@ -188,7 +197,11 @@ def run_daemon(
                         # Also check the *persisted* archive model so a daemon
                         # restart with a temporary ONNX load failure cannot wipe
                         # the production index.
-                        repo = SqliteRepository(settings.archive_db, read_only=False)
+                        repo = SqliteRepository(
+                            settings.archive_db,
+                            read_only=False,
+                            backup_migrate_grace_hours=settings.backup_migrate_grace_hours,
+                        )
                         persisted_model = None
                         with contextlib.suppress(Exception):
                             prow = repo._conn.execute(  # noqa: SLF001

@@ -237,8 +237,8 @@ def test_legacy_backup_dir_retention(tmp_path: Path) -> None:
     drop = data / "backup-pre-issue23-20261208"
     keep.mkdir()
     drop.mkdir()
-    (keep / "archive.db").write_bytes(b"keep")
-    (drop / "archive.db").write_bytes(b"drop")
+    _tiny_db(keep / "archive.db")
+    _tiny_db(drop / "archive.db")
     _touch_old(keep, hours_ago=2)
     _touch_old(drop, hours_ago=24 * 20)
 
@@ -246,8 +246,7 @@ def test_legacy_backup_dir_retention(tmp_path: Path) -> None:
     assert keep.is_dir()
     assert not drop.is_dir()
     assert any(
-        d["category"] == "legacy_backup_dir" or "older_than_" in d["reason"]
-        for d in report.deleted
+        d["category"] == "legacy_backup_dir" or "older_than_" in d["reason"] for d in report.deleted
     )
 
 
@@ -372,6 +371,44 @@ def test_activity_marker_blocks(tmp_path: Path) -> None:
 
 def test_integrity_ok_missing_false(tmp_path: Path) -> None:
     assert integrity_ok(tmp_path / "nope.db") is False
+
+
+def test_orphan_tmp_wal_without_parent(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.orphan_tmp_min_age_hours = 0.0
+    backups = settings.backups_dir
+    backups.mkdir(parents=True)
+    orphan = backups / "archive-20260101-000000-000.db.tmp-wal"
+    orphan.write_bytes(b"orphan-tmp-wal")
+    _touch_old(orphan, hours_ago=2)
+    report = run_cleanup(settings, dry_run=False)
+    assert not orphan.is_file()
+    assert any(d["reason"] == "orphan_wal_shm_without_db" for d in report.deleted)
+
+
+def test_stale_marker_allows_tmp_reclaim(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.orphan_tmp_min_age_hours = 1.0
+    backups = settings.backups_dir
+    backups.mkdir(parents=True)
+    tmp = backups / "archive-20260101-000000-000.db.tmp"
+    tmp.write_bytes(b"abandoned")
+    marker = backups / f"{BACKUP_IN_PROGRESS_PREFIX}dead-old"
+    marker.write_text(f"{tmp.name}\n", encoding="utf-8")
+    _touch_old(tmp, hours_ago=3)
+    _touch_old(marker, hours_ago=3)
+    report = run_cleanup(settings, dry_run=False)
+    assert not tmp.is_file()
+    assert any(d["reason"] == "orphan_db_tmp" for d in report.deleted)
+
+
+def test_cleanup_report_ok_false_on_errors(tmp_path: Path) -> None:
+    report = plan_cleanup(load_settings(data_dir=tmp_path / "data"))
+    report.errors.append({"path": "x", "error": "PermissionError"})
+    report.deleted.append({"path": "y", "bytes": 1})
+    assert report.as_dict()["ok"] is False
 
 
 def test_cleanup_cli_default_dry_run(tmp_path: Path) -> None:

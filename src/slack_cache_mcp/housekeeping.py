@@ -46,6 +46,8 @@ _PROTECTED_TOP = frozenset(
 _LEGACY_BACKUP_DIR_RE = re.compile(r"^backup-pre-issue", re.IGNORECASE)
 _BACKUP_STAMP_RE = re.compile(r"(?:^|-)(\d{8}-\d{6}(?:-\d{3})?)$")
 _VERIFY_DIR_RE = re.compile(r"^(?:verify|tmp|temp)[-_]", re.IGNORECASE)
+# Already-rotated size archives: stem-YYYYMMDD-HHMMSS.log — do not re-rotate.
+_ROTATED_LOG_RE = re.compile(r"^(.+)-\d{8}-\d{6}\.log$", re.IGNORECASE)
 
 _META_BACKUP_KEYS = (
     "issue23_v10_backup_path",
@@ -80,7 +82,8 @@ class CleanupReport:
 
     def as_dict(self) -> dict[str, Any]:
         return {
-            "ok": not self.errors or bool(self.deleted) or self.dry_run,
+            # Any deletion error means not-ok (partial success is still failure).
+            "ok": not self.errors,
             "dry_run": self.dry_run,
             "skipped_reason": self.skipped_reason,
             "candidates": [c.as_dict() for c in self.candidates],
@@ -304,9 +307,13 @@ def _collect_orphan_tmp(
                     continue
                 if age < min_age_s:
                     continue
-                # Skip when any live backup marker names this tmp.
+                # Skip only when a *fresh* marker still names this tmp (stale
+                # crash markers eventually expire so abandoned .tmp is reclaimed).
                 skip_tmp = False
+                marker_max = max(min_age_s, 3600.0)
                 for marker in backup_in_progress_markers(settings.backups_dir):
+                    if not _marker_active(marker, max_age_s=marker_max):
+                        continue
                     with contextlib.suppress(OSError):
                         if name in marker.read_text(encoding="utf-8"):
                             skip_tmp = True
@@ -334,17 +341,24 @@ def _collect_orphan_tmp(
                         )
                 continue
 
-            # Raw -wal/-shm without matching .db (never live archive sidecars).
+            # Raw -wal/-shm without matching .db, including orphaned .db.tmp-wal/shm
+            # left after the parent .db.tmp disappeared (never live archive sidecars).
             lower = name.lower()
-            if entry.is_file() and (lower.endswith(".db-wal") or lower.endswith(".db-shm")):
+            is_wal_shm = (
+                lower.endswith(".db-wal")
+                or lower.endswith(".db-shm")
+                or lower.endswith(".db.tmp-wal")
+                or lower.endswith(".db.tmp-shm")
+                or lower.endswith(".tmp-wal")
+                or lower.endswith(".tmp-shm")
+            )
+            if entry.is_file() and is_wal_shm:
                 if _is_live_archive_sidecar(entry, data_dir):
                     continue
                 base = name[: -len("-wal")] if lower.endswith("-wal") else name[: -len("-shm")]
                 sibling = entry.with_name(base)
-                # Also accept archive-*.db.tmp as the "matching" parent for .tmp-wal.
-                if sibling.is_file() or Path(str(sibling) + ".tmp").is_file():
-                    # Matching DB exists — not an orphan (unless under legacy backup
-                    # folders handled as whole-dir retention).
+                # e.g. archive-x.db.tmp-wal → parent archive-x.db.tmp
+                if sibling.is_file():
                     continue
                 try:
                     age = now - entry.stat().st_mtime
@@ -550,18 +564,38 @@ def _collect_retention_candidates(
                 continue
             legacy.append((_backup_mtime(entry), entry))
         legacy.sort(key=lambda t: t[0], reverse=True)
-        # Keep newest N always; age-prune only the rest once past max_age.
-        for idx, (mtime, entry) in enumerate(legacy):
-            age = now_dt - datetime.fromtimestamp(mtime, tz=UTC)
-            if idx < keep_n:
-                kept.append(
-                    {
-                        "path": str(entry),
-                        "label": "legacy_pre_issue",
-                        "reason": "newest_legacy_keep_n",
-                    }
+        # Walk newest→oldest until keep_n *verified* folders (integrity on archive*.db).
+        legacy_keepers: list[Path] = []
+        legacy_queued: set[Path] = set()
+        for _mtime, entry in legacy:
+            if len(legacy_keepers) >= keep_n:
+                break
+            archive = _legacy_archive_db(entry)
+            if archive is None or not integrity_ok(archive):
+                candidates.append(
+                    CleanupCandidate(
+                        path=entry,
+                        size_bytes=_path_size(entry),
+                        reason="legacy_backup_integrity_failed",
+                        category="legacy_backup_dir",
+                    )
                 )
+                legacy_queued.add(entry.resolve())
                 continue
+            legacy_keepers.append(entry)
+            kept.append(
+                {
+                    "path": str(entry),
+                    "label": "legacy_pre_issue",
+                    "reason": "newest_legacy_keep_n",
+                }
+            )
+        legacy_keeper_set = {p.resolve() for p in legacy_keepers}
+        for mtime, entry in legacy:
+            resolved = entry.resolve()
+            if resolved in legacy_keeper_set or resolved in legacy_queued:
+                continue
+            age = now_dt - datetime.fromtimestamp(mtime, tz=UTC)
             if age > max_age:
                 candidates.append(
                     CleanupCandidate(
@@ -581,6 +615,23 @@ def _collect_retention_candidates(
                 )
 
     return candidates, kept
+
+
+def _legacy_archive_db(folder: Path) -> Path | None:
+    """Prefer archive.db, else newest archive-*.db under a legacy backup folder."""
+    direct = folder / "archive.db"
+    if direct.is_file() and not direct.is_symlink():
+        return direct
+    matches = sorted(
+        (
+            p
+            for p in folder.glob("archive-*.db")
+            if p.is_file() and not p.is_symlink() and not p.name.lower().endswith(".db.tmp")
+        ),
+        key=_backup_mtime,
+        reverse=True,
+    )
+    return matches[0] if matches else None
 
 
 def plan_cleanup(settings: Settings) -> CleanupReport:
@@ -779,6 +830,10 @@ def rotate_oversized_logs(settings: Settings) -> dict[str, Any]:
         # Active daemon log: midnight rotation only (see logutil.setup_daemon_logging).
         if path.name == "daemon.log":
             continue
+        # Never re-rotate already-timestamped archives.
+        rotated_match = _ROTATED_LOG_RE.match(path.name)
+        if rotated_match:
+            continue
         if not _safe_under_data_dir(path, settings.data_dir):
             continue
         try:
@@ -787,8 +842,9 @@ def rotate_oversized_logs(settings: Settings) -> dict[str, Any]:
             continue
         if size <= max_bytes:
             continue
+        family = path.stem  # e.g. evening-push
         stamp = _utcnow().strftime("%Y%m%d-%H%M%S")
-        dest = path.with_name(f"{path.stem}-{stamp}.log")
+        dest = path.with_name(f"{family}-{stamp}.log")
         try:
             shutil.copy2(path, dest)
             # Truncate in place so any open writer keeps the same inode/path.
@@ -797,11 +853,15 @@ def rotate_oversized_logs(settings: Settings) -> dict[str, Any]:
             rotated.append(str(dest))
         except OSError:
             continue
-        siblings = sorted(
-            (p for p in logs_dir.glob(f"{path.stem}-*.log") if p.is_file() and not p.is_symlink()),
-            key=lambda p: p.stat().st_mtime if p.exists() else 0,
-            reverse=True,
-        )
+        # Prune excess archives for this family only (family-YYYYMMDD-HHMMSS.log).
+        siblings: list[Path] = []
+        for p in logs_dir.iterdir():
+            if not p.is_file() or p.is_symlink():
+                continue
+            m = _ROTATED_LOG_RE.match(p.name)
+            if m is not None and m.group(1) == family:
+                siblings.append(p)
+        siblings.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
         for old in siblings[keep:]:
             with contextlib.suppress(OSError):
                 if _safe_under_data_dir(old, settings.data_dir):
