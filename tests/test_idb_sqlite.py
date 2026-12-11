@@ -197,6 +197,57 @@ def test_scan_full_composite_pk_includes_object_store_id(tmp_path: Path) -> None
         _encode_idb_record_key([1, "same"]),
         _encode_idb_record_key([2, "same"]),
     ]
+    # Logical key stays the key column (canvas syncer.*) even in composite PK.
+    assert [r.key for r in rows] == ["same", "same"]
+
+
+def test_scan_composite_pk_preserves_syncer_logical_key(tmp_path: Path) -> None:
+    """Composite PK must not hide syncer.* in the logical key (#29 R12)."""
+    mirror = tmp_path / "mirror"
+    idb = mirror / "IndexedDB"
+    idb.mkdir(parents=True)
+    db_path = idb / "synth.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE docs("
+        "object_store_id INTEGER, key TEXT, value BLOB, "
+        "PRIMARY KEY(object_store_id, key))"
+    )
+    conn.execute(
+        "INSERT INTO docs(object_store_id, key, value) VALUES (?, ?, ?)",
+        (1, "syncer.Document/D123", b"garbage"),
+    )
+    conn.commit()
+    conn.close()
+
+    backend = SqliteIdbBackend(mirror)
+    rows = [r for r in backend.iter_records() if r.store == "docs"]
+    assert len(rows) == 1
+    assert rows[0].key == "syncer.Document/D123"
+    assert rows[0].key.startswith("syncer.")
+    assert rows[0].identity_key == _encode_idb_record_key(
+        [1, "syncer.Document/D123"]
+    )
+
+
+def test_scan_null_key_treated_as_keyless(tmp_path: Path) -> None:
+    """NULL-only keys are ambiguous — empty key, no identity_key (#29 R12)."""
+    mirror = tmp_path / "mirror"
+    idb = mirror / "IndexedDB"
+    idb.mkdir(parents=True)
+    db_path = idb / "synth.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE soft(key TEXT, value BLOB)")
+    conn.execute("INSERT INTO soft(key, value) VALUES (?, ?)", (None, b"garbage-a"))
+    conn.execute("INSERT INTO soft(key, value) VALUES (?, ?)", (None, b"garbage-b"))
+    conn.commit()
+    conn.close()
+
+    backend = SqliteIdbBackend(mirror)
+    rows = [r for r in backend.iter_records() if r.store == "soft"]
+    assert len(rows) == 2
+    assert all(r.key == "" for r in rows)
+    assert all(r.identity_key is None for r in rows)
 
 
 def test_scan_without_rowid_falls_back_to_values(tmp_path: Path) -> None:

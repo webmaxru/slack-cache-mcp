@@ -248,32 +248,43 @@ class SqliteIdbBackend:
                 identity_key: str | None = None
                 if q_keys:
                     parts = [row[i] for i in range(len(q_keys))]
-                    try:
-                        identity_key = _encode_idb_record_key(parts)
-                    except (TypeError, ValueError) as exc:
-                        # Never abort the harvest on one bad key row (R10).
-                        yield IdbRecord(
-                            database=db_name,
-                            store=table,
-                            key="",
-                            value=None,
-                            seq=None,
-                            state="live",
-                            source="idb.sqlite",
-                            error=f"key-encode:{type(exc).__name__}: {exc}",
-                        )
-                        continue
-                    # Logical key for canvas/syncer and other consumers: keep a
-                    # single string column as-is; otherwise fall back to the
-                    # typed identity encoding.
-                    if len(parts) == 1 and isinstance(parts[0], str):
-                        key_s = parts[0]
-                    elif len(parts) == 1 and parts[0] is None:
+                    # NULL-only keys are ambiguous / non-unique — treat as
+                    # keyless so payload-scoped slots apply (Copilot R12).
+                    if all(p is None for p in parts):
                         key_s = ""
-                    elif len(parts) == 1:
-                        key_s = str(parts[0])
                     else:
-                        key_s = identity_key
+                        try:
+                            identity_key = _encode_idb_record_key(parts)
+                        except (TypeError, ValueError) as exc:
+                            # Never abort the harvest on one bad key row (R10).
+                            yield IdbRecord(
+                                database=db_name,
+                                store=table,
+                                key="",
+                                value=None,
+                                seq=None,
+                                state="live",
+                                source="idb.sqlite",
+                                error=f"key-encode:{type(exc).__name__}: {exc}",
+                            )
+                            continue
+                        # Logical key for canvas/syncer: prefer a string
+                        # key/key_data column even inside a composite PK.
+                        logical: str | None = None
+                        for col_name, val in zip(key_cols, parts, strict=True):
+                            if str(col_name).lower() in {"key", "key_data"} and isinstance(
+                                val, str
+                            ):
+                                logical = val
+                                break
+                        if logical is not None:
+                            key_s = logical
+                        elif len(parts) == 1 and isinstance(parts[0], str):
+                            key_s = parts[0]
+                        elif len(parts) == 1:
+                            key_s = str(parts[0])
+                        else:
+                            key_s = identity_key
                 else:
                     key_s = ""
                 decoded: Any | None = None
