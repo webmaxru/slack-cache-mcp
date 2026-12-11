@@ -556,12 +556,12 @@ def _collect_retention_candidates(
         # not cause every older (still valid) rollback to be deleted.
         keepers: list[Path] = []
         grace_hold: set[Path] = set()
+        unverify_hold: set[Path] = set()
         for _mtime, path in items:
             resolved = path.resolve()
             if resolved in migrate_past_grace:
                 # Past grace: not a keeper; pruned below even if newest.
                 continue
-            status = integrity_status(path)
             if resolved in migrate_in_grace:
                 # Grace never fills keep_n (so expiry cannot leave zero rollbacks).
                 grace_hold.add(resolved)
@@ -569,14 +569,15 @@ def _collect_retention_candidates(
                     {
                         "path": str(path),
                         "label": label,
-                        "reason": (
-                            "migrate_grace_corrupt_hold"
-                            if status == "corrupt"
-                            else "migrate_grace_protected"
-                        ),
+                        "reason": "migrate_grace_protected",
                     }
                 )
                 continue
+            # Once we have keep_n *verified* keepers, skip further integrity scans
+            # (second pass age-gates the rest and only verifies when pruning).
+            if len(keepers) >= keep_n:
+                continue
+            status = integrity_status(path)
             if status == "corrupt":
                 candidates.append(
                     CleanupCandidate(
@@ -588,20 +589,35 @@ def _collect_retention_candidates(
                 )
                 queued.add(resolved)
                 continue
-            if len(keepers) >= keep_n:
+            if status == "unverifiable":
+                # Hold without filling keep_n so a locked newest cannot displace
+                # a verified older rollback.
+                unverify_hold.add(resolved)
+                kept.append(
+                    {
+                        "path": str(path),
+                        "label": label,
+                        "reason": "unverifiable_kept",
+                    }
+                )
                 continue
             keepers.append(path)
             kept.append(
                 {
                     "path": str(path),
                     "label": label,
-                    "reason": ("newest_per_schema" if status == "ok" else "unverifiable_kept"),
+                    "reason": "newest_per_schema",
                 }
             )
         keeper_set = {p.resolve() for p in keepers}
         for mtime, path in items:
             resolved = path.resolve()
-            if resolved in keeper_set or resolved in queued or resolved in grace_hold:
+            if (
+                resolved in keeper_set
+                or resolved in queued
+                or resolved in grace_hold
+                or resolved in unverify_hold
+            ):
                 continue
             if resolved in migrate_in_grace:
                 kept.append(
@@ -664,15 +680,24 @@ def _collect_retention_candidates(
                 continue
             legacy.append((_backup_mtime(entry), entry))
         legacy.sort(key=lambda t: t[0], reverse=True)
-        # Walk newest→oldest until keep_n *verified* folders (integrity on archive*.db).
+        # Walk newest→oldest until keep_n *integrity-ok* folders.
         legacy_keepers: list[Path] = []
         legacy_queued: set[Path] = set()
+        legacy_hold: set[Path] = set()
         for _mtime, entry in legacy:
-            if len(legacy_keepers) >= keep_n:
-                break
             archive = _legacy_archive_db(entry)
             if archive is None:
-                # No recognized DB — do not wipe unknown content; age-gate only.
+                # No recognized DB — never wipe; age-gate only (hold).
+                legacy_hold.add(entry.resolve())
+                kept.append(
+                    {
+                        "path": str(entry),
+                        "label": "legacy_pre_issue",
+                        "reason": "legacy_no_archive_hold",
+                    }
+                )
+                continue
+            if len(legacy_keepers) >= keep_n:
                 continue
             status = integrity_status(archive)
             if status == "corrupt":
@@ -686,7 +711,16 @@ def _collect_retention_candidates(
                 )
                 legacy_queued.add(entry.resolve())
                 continue
-            # ok or unverifiable: keep as keeper (never delete on lock).
+            if status == "unverifiable":
+                legacy_hold.add(entry.resolve())
+                kept.append(
+                    {
+                        "path": str(entry),
+                        "label": "legacy_pre_issue",
+                        "reason": "unverifiable_kept",
+                    }
+                )
+                continue
             legacy_keepers.append(entry)
             kept.append(
                 {
@@ -698,19 +732,14 @@ def _collect_retention_candidates(
         legacy_keeper_set = {p.resolve() for p in legacy_keepers}
         for mtime, entry in legacy:
             resolved = entry.resolve()
-            if resolved in legacy_keeper_set or resolved in legacy_queued:
+            if (
+                resolved in legacy_keeper_set
+                or resolved in legacy_queued
+                or resolved in legacy_hold
+            ):
                 continue
             age = now_dt - datetime.fromtimestamp(mtime, tz=UTC)
-            if age > max_age:
-                candidates.append(
-                    CleanupCandidate(
-                        path=entry,
-                        size_bytes=_path_size(entry),
-                        reason=f"older_than_{settings.backup_max_age_days}d",
-                        category="legacy_backup_dir",
-                    )
-                )
-            else:
+            if age <= max_age:
                 kept.append(
                     {
                         "path": str(entry),
@@ -718,6 +747,39 @@ def _collect_retention_candidates(
                         "reason": "within_age_legacy",
                     }
                 )
+                continue
+            archive = _legacy_archive_db(entry)
+            if archive is None:
+                kept.append(
+                    {
+                        "path": str(entry),
+                        "label": "legacy_pre_issue",
+                        "reason": "legacy_no_archive_hold",
+                    }
+                )
+                continue
+            status = integrity_status(archive)
+            if status == "unverifiable":
+                kept.append(
+                    {
+                        "path": str(entry),
+                        "label": "legacy_pre_issue",
+                        "reason": "unverifiable_kept",
+                    }
+                )
+                continue
+            candidates.append(
+                CleanupCandidate(
+                    path=entry,
+                    size_bytes=_path_size(entry),
+                    reason=(
+                        "legacy_backup_integrity_failed"
+                        if status == "corrupt"
+                        else f"older_than_{settings.backup_max_age_days}d"
+                    ),
+                    category="legacy_backup_dir",
+                )
+            )
 
     return candidates, kept
 
@@ -932,10 +994,10 @@ def rotate_oversized_logs(settings: Settings) -> dict[str, Any]:
             continue
         if not path.name.endswith(".log"):
             continue
-        # Active daemon log: midnight rotation only (see logutil.setup_daemon_logging).
-        if path.name == "daemon.log":
+        # Active daemon log + its midnight archives: TimedRotatingFileHandler owns them.
+        if path.name == "daemon.log" or re.match(r"^daemon-\d{8}\.log$", path.name, re.IGNORECASE):
             continue
-        # Never re-rotate already-timestamped archives.
+        # Never re-rotate already-timestamped size archives.
         rotated_match = _ROTATED_LOG_RE.match(path.name)
         if rotated_match:
             continue
@@ -958,9 +1020,15 @@ def rotate_oversized_logs(settings: Settings) -> dict[str, Any]:
         try:
             import os
 
-            fd = os.open(str(dest), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            try:
+                src_mode = path.stat().st_mode & 0o777
+            except OSError:
+                src_mode = 0o600
+            fd = os.open(str(dest), os.O_CREAT | os.O_EXCL | os.O_WRONLY, src_mode or 0o600)
             with os.fdopen(fd, "wb") as out_fh, path.open("rb") as in_fh:
                 shutil.copyfileobj(in_fh, out_fh)
+            with contextlib.suppress(OSError):
+                os.chmod(dest, src_mode or 0o600)
             # Truncate in place so any open writer keeps the same inode/path.
             with path.open("wb"):
                 pass

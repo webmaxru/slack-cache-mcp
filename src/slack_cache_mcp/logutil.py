@@ -80,8 +80,28 @@ def setup_daemon_logging(
     handler.namer = _daemon_namer
     # TimedRotatingFileHandler renames to daemon.log.<suffix>; PLAN wants daemon-YYYYMMDD.log
     handler.suffix = "%Y%m%d"
-    # Match custom suffix so backupCount actually prunes daily rotated files.
-    handler.extMatch = re.compile(r"^\d{8}(\.\w+)?$", re.ASCII)
+    # Custom namer produces daemon-YYYYMMDD.log (not daemon.log.YYYYMMDD), so the
+    # default getFilesToDelete prefix match never finds them — override prune.
+    _daemon_dated = re.compile(r"^daemon-(\d{8})\.log$", re.ASCII)
+
+    def _daemon_files_to_delete() -> list[str]:
+        import os
+
+        dir_name = str(path.parent)
+        try:
+            names = os.listdir(dir_name)
+        except OSError:
+            return []
+        dated: list[tuple[str, str]] = []
+        for name in names:
+            m = _daemon_dated.match(name)
+            if m is not None:
+                dated.append((m.group(1), os.path.join(dir_name, name)))
+        dated.sort(key=lambda t: t[0], reverse=True)
+        keep = max(int(backup_count), 1)
+        return [p for _date, p in dated[keep:]]
+
+    handler.getFilesToDelete = _daemon_files_to_delete  # type: ignore[method-assign]
     handler.setFormatter(JsonLineFormatter())
     logger.addHandler(handler)
     # Also mirror to stderr for interactive runs

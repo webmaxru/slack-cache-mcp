@@ -447,6 +447,36 @@ def test_corrupt_grace_does_not_displace_valid(tmp_path: Path) -> None:
     assert report.deleted == []
 
 
+def test_unverifiable_does_not_fill_keep_n(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Locked/unverifiable newest must not displace a verified older rollback."""
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.backup_keep_per_schema = 1
+    settings.backup_max_age_days = 14
+    backups = settings.backups_dir
+    backups.mkdir(parents=True)
+    good = backups / "archive-v11-20260101-000000-000.db"
+    locked = backups / "archive-v11-20260110-000000-000.db"
+    _tiny_db(good)
+    _tiny_db(locked)
+    _touch_old(good, hours_ago=24 * 20)
+    _touch_old(locked, hours_ago=1)
+
+    def _status(path: Path) -> str:
+        if path.resolve() == locked.resolve():
+            return "unverifiable"
+        return "ok"
+
+    monkeypatch.setattr(
+        "slack_cache_mcp.housekeeping.integrity_status",
+        _status,
+    )
+    report = run_cleanup(settings, dry_run=False)
+    assert good.is_file()
+    assert locked.is_file()
+    assert report.deleted == []
+
+
 def test_parse_backup_label_with_uuid_stamp() -> None:
     from slack_cache_mcp.housekeeping import _parse_backup_label
 
