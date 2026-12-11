@@ -3967,6 +3967,8 @@ class SqliteRepository:
 
     def _rewrite_change_log_content_hashes(self) -> None:
         """Rewrite queued message_version/sighting change_log rows to canonical hashes."""
+        import hashlib
+
         from slack_cache_mcp.ingest.hashing import content_sha256 as _content_sha256
         from slack_cache_mcp.sync.outbox import payload_sha256 as _payload_sha256
 
@@ -4015,7 +4017,8 @@ class SqliteRepository:
                 source = str(payload.get("source") or "sync")
                 new_key = f"{channel_id}|{ts}|{new_sha}|{device}|{source}"
             new_payload_sha = _payload_sha256(new_payload)
-            # Avoid UNIQUE collisions with an already-canonical duplicate row.
+            # A→B→A returns collide on canonical identity after rehash — salt
+            # with HLC like v11 rather than dropping the later transition (R22 #3).
             clash = self._conn.execute(
                 """
                 SELECT 1 FROM change_log
@@ -4025,8 +4028,24 @@ class SqliteRepository:
                 (r["device_id"], entity, new_key, new_payload_sha, r["seq"]),
             ).fetchone()
             if clash:
-                self._conn.execute("DELETE FROM change_log WHERE seq=?", (r["seq"],))
-                continue
+                hlc_val = str(r["hlc"] or r["seq"])
+                salted = hashlib.sha256(
+                    f"{new_payload_sha}|{hlc_val}".encode()
+                ).hexdigest()
+                still = self._conn.execute(
+                    """
+                    SELECT 1 FROM change_log
+                    WHERE device_id=? AND entity=? AND entity_key=?
+                      AND payload_sha256=? AND seq!=?
+                    """,
+                    (r["device_id"], entity, new_key, salted, r["seq"]),
+                ).fetchone()
+                if still:
+                    self._conn.execute(
+                        "DELETE FROM change_log WHERE seq=?", (r["seq"],)
+                    )
+                    continue
+                new_payload_sha = salted
             self._conn.execute(
                 """
                 UPDATE change_log
@@ -5431,7 +5450,6 @@ class SqliteRepository:
                     seen_other = False
                     already_returned = False
                     prior_same = False
-                    prior_same_last_seen: list[str] = []
                     # Historical A→B→A→B must not treat the leading A as an
                     # intervening other for B (R15 #1). Live/directory keep the
                     # broader seen_other so ABA harvest replays stay suppressed.
@@ -5446,42 +5464,17 @@ class SqliteRepository:
                             prior_same = True
                             if seen_other:
                                 already_returned = True
-                            try:
-                                prior_payload = json.loads(
-                                    row["payload_json"] or "{}"
-                                )
-                            except (TypeError, json.JSONDecodeError):
-                                prior_payload = {}
-                            if isinstance(prior_payload, dict):
-                                pls = str(prior_payload.get("last_seen") or "")
-                                if pls:
-                                    prior_same_last_seen.append(pls)
                         elif prior_same or not hist_mv_aba:
                             seen_other = True
                     # Historical replays invent fresh harvest stamps — suppress
                     # already-returned transitions by source identity, not by
                     # harvest-time last_seen (issue #25 Copilot R5).
-                    # Directory / message_version: allow another salted return
-                    # when last_seen advances; idle same-watermark restamps
-                    # stay suppressed (R11 #1 / R12 #4).
-                    if already_returned:
-                        if entity == "message_version" and is_historical:
-                            # Idle replay of a completed return: tip already
-                            # holds this identity. Genuine A→B→A→B→A must still
-                            # export when the tip is a different identity (R18 #2).
-                            if latest_id == clean_id:
-                                return False
-                        else:
-                            incoming_ls = str(clean.get("last_seen") or "")
-                            max_prior = (
-                                max(prior_same_last_seen)
-                                if prior_same_last_seen
-                                else ""
-                            )
-                            if not incoming_ls or (
-                                max_prior and incoming_ls <= max_prior
-                            ):
-                                return False
+                    # Live same-second A→B→A→B must still salt when tip differs;
+                    # wall-time last_seen is second-resolution and shared across
+                    # a cycle (R18 #2 / R22 #1). Idle tip-matching restamps are
+                    # handled above (identical-tip branches).
+                    if already_returned and latest_id == clean_id:
+                        return False
                     if prior_same:
                         sha = hashlib.sha256(f"{sha}|{hlc}".encode()).hexdigest()
         return self.insert_change_log_row(
@@ -7287,17 +7280,9 @@ class SqliteRepository:
         inventory_le_lr = int(all_le_lr["c"] or 0) if all_le_lr else 0
         rc_i = int(reply_count)
         is_historical = "historical" in str(source or "")
-        # Current complete coverage does not prove every historical reply was
-        # archived — preserve ambiguous historical pairs (R7 #4).
-        if (
-            not is_historical
-            and captured_le_lr == 0
-            and inventory_le_lr == 0
-            and rc_i > 0
-            and active_captured >= rc_i
-            and coverage_state == "complete"
-        ):
-            return True
+        # Current complete coverage does not prove every older tip was archived —
+        # zero inventory under ``latest_reply`` is ambiguous (deleted-before-archive
+        # or delayed peer import) and must not reject the observation (R7 #4 / R22 #2).
         if captured_le_lr > 0 and rc_i < captured_le_lr:
             return True
         if (

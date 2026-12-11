@@ -1169,10 +1169,18 @@ def test_copilot_r2_source_rank_in_identity_and_aba_outbox(tmp_path: Path) -> No
     ).fetchall()
     assert len(rows) == 3
     assert rows[0]["payload_sha256"] != rows[2]["payload_sha256"]
-    # Replaying the same A→B→A harvest must not mint more salted rows.
+    # Same-second A→B→A→B is a genuine transition (R22 #1); tip-matching idle
+    # restamps stay suppressed.
+    assert repo.append_entity_change(
+        hlc="4000-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=key,
+        payload=payload_b,
+    )
     assert (
         repo.append_entity_change(
-            hlc="4000-0-dev1",
+            hlc="4001-0-dev1",
             device_id="dev1",
             entity="message_version",
             entity_key=key,
@@ -1181,20 +1189,10 @@ def test_copilot_r2_source_rank_in_identity_and_aba_outbox(tmp_path: Path) -> No
         is False
     )
     assert (
-        repo.append_entity_change(
-            hlc="5000-0-dev1",
-            device_id="dev1",
-            entity="message_version",
-            entity_key=key,
-            payload=payload_a,
-        )
-        is False
-    )
-    assert (
         repo._conn.execute(  # noqa: SLF001
             "SELECT COUNT(*) AS c FROM change_log WHERE entity_key=?", (key,)
         ).fetchone()["c"]
-        == 3
+        == 4
     )
     repo.close()
 
@@ -6863,4 +6861,183 @@ def test_copilot_r21_coverage_requires_reply_users_match(
     payload_a = dict(payload_b)
     payload_a["reply_users"] = ["U_A"]
     assert _needs_dated_thread_observation(repo, payload_a) is False
+    repo.close()
+
+
+def test_copilot_r22_same_second_aba_salts_final_b(tmp_path: Path) -> None:
+    """Live A→B→A→B in one second must still emit the final B (R22 #1)."""
+    repo = SqliteRepository(tmp_path / "r22-same-sec.db")
+    _setup(repo)
+    key = "C09J9G50PSQ|1.0|sha"
+    t = "2026-12-01T01:00:00.000000Z"
+    base = {
+        "channel_id": "C09J9G50PSQ",
+        "ts": "1.0",
+        "content_sha256": "sha",
+        "text": "x",
+        "raw": {"text": "x"},
+        "source_rank": 80,
+        "source": "redux.messages",
+        "first_seen": t,
+        "last_seen": t,
+    }
+    a = {**base, "reply_count": 3, "latest_reply": "10.0"}
+    b = {**base, "reply_count": 4, "latest_reply": "20.0"}
+    assert repo.append_entity_change(
+        hlc="1-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=key,
+        payload=a,
+        commit=True,
+    )
+    assert repo.append_entity_change(
+        hlc="2-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=key,
+        payload=b,
+        commit=True,
+    )
+    assert repo.append_entity_change(
+        hlc="3-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=key,
+        payload=a,
+        commit=True,
+    )
+    assert repo.append_entity_change(
+        hlc="4-0-dev1",
+        device_id="dev1",
+        entity="message_version",
+        entity_key=key,
+        payload=b,
+        commit=True,
+    )
+    n = repo._conn.execute(  # noqa: SLF001
+        "SELECT COUNT(*) AS c FROM change_log WHERE entity_key=?", (key,)
+    ).fetchone()["c"]
+    assert int(n) == 4
+    tip = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT payload_json FROM change_log
+        WHERE entity_key=? ORDER BY seq DESC LIMIT 1
+        """,
+        (key,),
+    ).fetchone()
+    import json
+
+    assert json.loads(tip["payload_json"]).get("reply_count") == 4
+    repo.close()
+
+
+def test_copilot_r22_pre_deletion_obs_not_skipped(tmp_path: Path) -> None:
+    """Older tip with zero inventory must not reject when thread is complete (R22 #2)."""
+    repo = SqliteRepository(tmp_path / "r22-pre-del.db")
+    _setup(repo)
+    tts = "100.000001"
+    # Current complete coverage uses newer replies 200/300; old tip 150 is gone.
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT INTO threads(
+          channel_id, thread_ts, reply_count_reported, replies_captured,
+          last_reply_ts, updated_hlc, coverage_state
+        ) VALUES (?, ?, 2, 2, '300.000001', '1-0-dev1', 'complete')
+        """,
+        ("C09J9G50PSQ", tts),
+    )
+    for rts in ("200.000001", "300.000001"):
+        repo._conn.execute(  # noqa: SLF001
+            """
+            INSERT INTO messages(
+              channel_id, ts, ts_num, workspace_key, user_id, bot_id, username,
+              thread_ts, is_reply, subtype, text, search_text, current_sha256,
+              version_count, edited_ts, deleted_state, reply_count, latest_reply,
+              reply_users_json, has_files, has_links, content_kind, file_ids_json,
+              is_edit_artifact, first_seen, last_seen, ingested_at
+            ) VALUES (
+              'C09J9G50PSQ', ?, ?, 'T09J9G50P00', 'U1', NULL, NULL, ?, 1, NULL,
+              'r', 'r', 'sha', 1, NULL, 'none', NULL, NULL, NULL, 0, 0, NULL, NULL,
+              0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+            )
+            """,
+            (rts, float(rts), tts),
+        )
+    repo._conn.commit()  # noqa: SLF001
+    assert (
+        repo._should_skip_raw_reply_observation(  # noqa: SLF001
+            channel_id="C09J9G50PSQ",
+            thread_ts=tts,
+            reply_count=2,
+            latest_reply="150.000001",
+            source="redux.messages",
+        )
+        is False
+    )
+    repo.close()
+
+
+def test_copilot_r22_content_hash_rewrite_salts_aba(tmp_path: Path) -> None:
+    """Legacy content-hash rewrite must salt A→B→A instead of deleting (R22 #3)."""
+    import json
+
+    repo = SqliteRepository(tmp_path / "r22-rewrite.db")
+    _setup(repo)
+    ts = "1.0"
+    # Two payloads that rehash to the same content sha but differ in reply meta.
+    raw_a = {"text": "x", "user": "U1", "ts": ts}
+    sha_legacy_a = "legacy-a"
+    sha_legacy_b = "legacy-b"
+    canon = content_sha256(raw_a)
+    key_a = f"C09J9G50PSQ|{ts}|{sha_legacy_a}"
+    key_b = f"C09J9G50PSQ|{ts}|{sha_legacy_b}"
+    for seq, key, legacy, rc, lr, hlc in (
+        (1, key_a, sha_legacy_a, 1, "10.0", "1-0-dev1"),
+        (2, key_b, sha_legacy_b, 2, "20.0", "2-0-dev1"),
+        (3, key_a, sha_legacy_a, 1, "10.0", "3-0-dev1"),
+    ):
+        payload = {
+            "channel_id": "C09J9G50PSQ",
+            "ts": ts,
+            "content_sha256": legacy,
+            "text": "x",
+            "raw": raw_a,
+            "source": "redux.messages",
+            "source_rank": 80,
+            "reply_count": rc,
+            "latest_reply": lr,
+            "first_seen": "2026-12-01T01:00:00.000000Z",
+            "last_seen": "2026-12-01T01:00:00.000000Z",
+            "reply_observed_at": "2026-12-01T01:00:00.000000Z",
+        }
+        repo._conn.execute(  # noqa: SLF001
+            """
+            INSERT INTO change_log(
+              hlc, device_id, entity, entity_key, op, payload_json, payload_sha256
+            ) VALUES (?, 'dev1', 'message_version', ?, 'upsert', ?, ?)
+            """,
+            (
+                hlc,
+                key,
+                json.dumps(payload),
+                f"pre-{seq}",
+            ),
+        )
+    repo._conn.commit()  # noqa: SLF001
+    repo._rewrite_change_log_content_hashes()  # noqa: SLF001
+    rows = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT entity_key, payload_sha256, hlc FROM change_log
+        WHERE entity='message_version'
+        ORDER BY seq ASC
+        """
+    ).fetchall()
+    assert len(rows) == 3
+    new_key = f"C09J9G50PSQ|{ts}|{canon}"
+    assert all(str(r["entity_key"]) == new_key for r in rows)
+    shas = [str(r["payload_sha256"]) for r in rows]
+    # First and third share reply identity; third must be HLC-salted, not deleted.
+    assert shas[0] != shas[2]
+    assert shas[0] != shas[1]
     repo.close()
