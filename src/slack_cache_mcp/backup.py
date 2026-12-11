@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-# Sidecar written while backup_archive runs so housekeeping never sweeps in-flight .tmp.
+# Per-process marker so concurrent backups cannot clear each other's in-progress signal.
+# Legacy single-file name still recognized by housekeeping.
 BACKUP_IN_PROGRESS_NAME = ".backup.in_progress"
+BACKUP_IN_PROGRESS_PREFIX = ".backup.in_progress."
 
 
 def _utc_stamp() -> str:
@@ -30,6 +33,23 @@ def _unlink_tmp_tree(tmp: Path) -> None:
     for path in (tmp, Path(str(tmp) + "-wal"), Path(str(tmp) + "-shm")):
         with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
+
+
+def backup_in_progress_markers(backups_dir: Path) -> list[Path]:
+    """Return active-looking backup marker paths under ``backups_dir``."""
+    out: list[Path] = []
+    if not backups_dir.is_dir():
+        return out
+    try:
+        entries = list(backups_dir.iterdir())
+    except OSError:
+        return out
+    for entry in entries:
+        name = entry.name
+        if name == BACKUP_IN_PROGRESS_NAME or name.startswith(BACKUP_IN_PROGRESS_PREFIX):
+            if entry.is_file() and not entry.is_symlink():
+                out.append(entry)
+    return out
 
 
 def backup_archive(
@@ -62,9 +82,9 @@ def backup_archive(
     name = f"archive-{safe_label}-{stamp}.db" if safe_label else f"archive-{stamp}.db"
     dest = backups_dir / name
     tmp = dest.with_suffix(".db.tmp")
-    marker = backups_dir / BACKUP_IN_PROGRESS_NAME
+    # Unique marker per attempt — concurrent backups must not unlink each other.
+    marker = backups_dir / f"{BACKUP_IN_PROGRESS_PREFIX}{os.getpid()}-{stamp}"
 
-    # Advertise in-flight backup so daemon housekeeping skips this window.
     with contextlib.suppress(OSError):
         marker.write_text(f"{tmp.name}\n{datetime.now(UTC).isoformat()}\n", encoding="utf-8")
 

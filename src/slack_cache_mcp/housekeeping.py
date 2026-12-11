@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from slack_cache_mcp.backup import BACKUP_IN_PROGRESS_NAME
+from slack_cache_mcp.backup import backup_in_progress_markers
 from slack_cache_mcp.config import Settings
 from slack_cache_mcp.desktop.snapshot import _is_linkish, _resolved_under
 
@@ -150,8 +150,10 @@ def activity_blocks_housekeeping(settings: Settings) -> str | None:
     backups_dir = settings.backups_dir
     # Backup marker: allow up to orphan_tmp_min_age so long backups are protected.
     max_age = max(float(settings.orphan_tmp_min_age_hours) * 3600.0, 3600.0)
+    for marker in backup_in_progress_markers(backups_dir):
+        if _marker_active(marker, max_age_s=max_age):
+            return "backup_in_progress"
     checks = (
-        (backups_dir / BACKUP_IN_PROGRESS_NAME, "backup_in_progress"),
         (data_dir / MIGRATE_IN_PROGRESS_NAME, "migrate_in_progress"),
         (data_dir / SYNC_PULL_IN_PROGRESS_NAME, "sync_pull_in_progress"),
     )
@@ -302,12 +304,15 @@ def _collect_orphan_tmp(
                     continue
                 if age < min_age_s:
                     continue
-                # Skip when a live backup marker names this tmp.
-                marker = settings.backups_dir / BACKUP_IN_PROGRESS_NAME
-                if marker.is_file():
+                # Skip when any live backup marker names this tmp.
+                skip_tmp = False
+                for marker in backup_in_progress_markers(settings.backups_dir):
                     with contextlib.suppress(OSError):
                         if name in marker.read_text(encoding="utf-8"):
-                            continue
+                            skip_tmp = True
+                            break
+                if skip_tmp:
+                    continue
                 size = _path_size(entry)
                 out.append(
                     CleanupCandidate(
@@ -414,8 +419,9 @@ def _collect_retention_candidates(
             by_label.setdefault(label, []).append((_backup_mtime(entry), entry))
 
     meta = _read_meta_backup_paths(settings.archive_db)
-    # Migration backups eligible for grace prune once prune_after has passed.
-    migrate_paths: dict[Path, str] = {}
+    # Migration backups: protected until prune_after; eligible after it passes.
+    migrate_past_grace: dict[Path, str] = {}
+    migrate_in_grace: set[Path] = set()
     for meta_key, prune_key, migrate_reason in (
         (
             "issue23_v10_backup_path",
@@ -438,27 +444,36 @@ def _collect_retention_candidates(
         if not _safe_under_data_dir(path, data_dir):
             continue
         prune_after = _parse_iso(meta.get(prune_key))
-        if prune_after is not None and now_dt >= prune_after:
-            migrate_paths[path.resolve()] = migrate_reason
+        if prune_after is None:
+            continue
+        resolved = path.resolve()
+        if now_dt >= prune_after:
+            migrate_past_grace[resolved] = migrate_reason
+        else:
+            migrate_in_grace.add(resolved)
 
     queued: set[Path] = set()
     for label, items in by_label.items():
         items.sort(key=lambda t: t[0], reverse=True)
-        # Verify newest keepers before pruning older ones. Migrate backups past
-        # their grace window are eligible even when they are the newest of a label.
+        # Walk newest→oldest until keep_n *verified* keepers. Corrupt newest must
+        # not cause every older (still valid) rollback to be deleted.
         keepers: list[Path] = []
-        for _mtime, path in items[:keep_n]:
+        for _mtime, path in items:
+            if len(keepers) >= keep_n:
+                break
             resolved = path.resolve()
-            if resolved in migrate_paths:
-                candidates.append(
-                    CleanupCandidate(
-                        path=path,
-                        size_bytes=_path_size(path),
-                        reason=migrate_paths[resolved],
-                        category="retention",
-                    )
+            if resolved in migrate_past_grace:
+                # Past grace: not a keeper; pruned below even if newest.
+                continue
+            if resolved in migrate_in_grace:
+                keepers.append(path)
+                kept.append(
+                    {
+                        "path": str(path),
+                        "label": label,
+                        "reason": "migrate_grace_protected",
+                    }
                 )
-                queued.add(resolved)
                 continue
             if integrity_ok(path):
                 keepers.append(path)
@@ -470,7 +485,6 @@ def _collect_retention_candidates(
                     }
                 )
             else:
-                # Corrupt keeper is itself a prune candidate.
                 candidates.append(
                     CleanupCandidate(
                         path=path,
@@ -485,15 +499,22 @@ def _collect_retention_candidates(
             resolved = path.resolve()
             if resolved in keeper_set or resolved in queued:
                 continue
+            if resolved in migrate_in_grace:
+                kept.append(
+                    {
+                        "path": str(path),
+                        "label": label,
+                        "reason": "migrate_grace_protected",
+                    }
+                )
+                continue
             age = now_dt - datetime.fromtimestamp(mtime, tz=UTC)
             prune_reason: str | None = None
-            if resolved in migrate_paths:
-                prune_reason = migrate_paths[resolved]
+            if resolved in migrate_past_grace:
+                prune_reason = migrate_past_grace[resolved]
             elif age > max_age:
+                # Beyond keep-N *and* past age window (young extras stay).
                 prune_reason = f"older_than_{settings.backup_max_age_days}d"
-            elif keep_n >= 0 and path not in keepers:
-                # Beyond keep-N even if young (schema gens keep only newest N).
-                prune_reason = f"beyond_keep_{keep_n}_per_schema"
             if prune_reason is None:
                 kept.append(
                     {
@@ -529,22 +550,10 @@ def _collect_retention_candidates(
                 continue
             legacy.append((_backup_mtime(entry), entry))
         legacy.sort(key=lambda t: t[0], reverse=True)
-        # Keep newest N legacy folders (same keep_n); age-prune the rest.
+        # Keep newest N always; age-prune only the rest once past max_age.
         for idx, (mtime, entry) in enumerate(legacy):
             age = now_dt - datetime.fromtimestamp(mtime, tz=UTC)
-            if idx < keep_n and age <= max_age:
-                kept.append(
-                    {
-                        "path": str(entry),
-                        "label": "legacy_pre_issue",
-                        "reason": "newest_legacy_within_age",
-                    }
-                )
-                continue
-            if idx < keep_n and age > max_age:
-                # Still keep newest if within keep_n regardless of age? Spec says
-                # newest N per schema generation + age for others. Treat legacy as
-                # one generation: keep newest N always; age-prune older.
+            if idx < keep_n:
                 kept.append(
                     {
                         "path": str(entry),
@@ -553,19 +562,23 @@ def _collect_retention_candidates(
                     }
                 )
                 continue
-            reason = (
-                f"beyond_keep_{keep_n}_legacy"
-                if idx >= keep_n
-                else f"older_than_{settings.backup_max_age_days}d"
-            )
-            candidates.append(
-                CleanupCandidate(
-                    path=entry,
-                    size_bytes=_path_size(entry),
-                    reason=reason,
-                    category="legacy_backup_dir",
+            if age > max_age:
+                candidates.append(
+                    CleanupCandidate(
+                        path=entry,
+                        size_bytes=_path_size(entry),
+                        reason=f"older_than_{settings.backup_max_age_days}d",
+                        category="legacy_backup_dir",
+                    )
                 )
-            )
+            else:
+                kept.append(
+                    {
+                        "path": str(entry),
+                        "label": "legacy_pre_issue",
+                        "reason": "within_age_legacy",
+                    }
+                )
 
     return candidates, kept
 
@@ -742,7 +755,12 @@ def _budget_bytes(settings: Settings, *, live_archive_bytes: int) -> int:
 
 
 def rotate_oversized_logs(settings: Settings) -> dict[str, Any]:
-    """Cap log file growth: rotate any log exceeding log_max_bytes."""
+    """Cap log file growth for non-daemon logs exceeding log_max_bytes.
+
+    ``daemon.log`` is owned by ``TimedRotatingFileHandler`` — never rename it
+    here (Unix would detach the open FD; Windows can fail the rename while open).
+    Other logs use copy-then-truncate so writers keep the same path.
+    """
     logs_dir = settings.logs_dir
     max_bytes = int(settings.log_max_bytes)
     keep = max(int(settings.log_backup_count), 1)
@@ -758,6 +776,9 @@ def rotate_oversized_logs(settings: Settings) -> dict[str, Any]:
             continue
         if not path.name.endswith(".log"):
             continue
+        # Active daemon log: midnight rotation only (see logutil.setup_daemon_logging).
+        if path.name == "daemon.log":
+            continue
         if not _safe_under_data_dir(path, settings.data_dir):
             continue
         try:
@@ -768,11 +789,14 @@ def rotate_oversized_logs(settings: Settings) -> dict[str, Any]:
             continue
         stamp = _utcnow().strftime("%Y%m%d-%H%M%S")
         dest = path.with_name(f"{path.stem}-{stamp}.log")
-        with contextlib.suppress(OSError):
-            path.replace(dest)
-            path.touch()
+        try:
+            shutil.copy2(path, dest)
+            # Truncate in place so any open writer keeps the same inode/path.
+            with path.open("wb"):
+                pass
             rotated.append(str(dest))
-        # Prune excess rotated copies for this stem.
+        except OSError:
+            continue
         siblings = sorted(
             (p for p in logs_dir.glob(f"{path.stem}-*.log") if p.is_file() and not p.is_symlink()),
             key=lambda p: p.stat().st_mtime if p.exists() else 0,

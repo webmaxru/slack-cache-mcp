@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from slack_cache_mcp.backup import BACKUP_IN_PROGRESS_NAME, backup_archive
+from slack_cache_mcp.backup import BACKUP_IN_PROGRESS_PREFIX, backup_archive
 from slack_cache_mcp.config import load_settings
 from slack_cache_mcp.housekeeping import (
     activity_blocks_housekeeping,
@@ -65,7 +65,7 @@ def test_backup_archive_cleans_tmp_on_failure(
     result = backup_archive(src, backups, label="failtest")
     assert result["ok"] is False
     assert list(backups.glob("*.db.tmp")) == []
-    assert not (backups / BACKUP_IN_PROGRESS_NAME).exists()
+    assert list(backups.glob(f"{BACKUP_IN_PROGRESS_PREFIX}*")) == []
 
 
 def test_backup_archive_label_and_cli_path(tmp_path: Path) -> None:
@@ -117,8 +117,8 @@ def test_never_deletes_in_flight_tmp(tmp_path: Path) -> None:
     backups.mkdir(parents=True)
     tmp = backups / "archive-20260101-000000-000.db.tmp"
     tmp.write_bytes(b"in-flight" * 100)
-    # Fresh mtime — under threshold.
-    marker = backups / BACKUP_IN_PROGRESS_NAME
+    # Fresh mtime — under threshold; unique per-process marker.
+    marker = backups / f"{BACKUP_IN_PROGRESS_PREFIX}12345-test"
     marker.write_text(f"{tmp.name}\n", encoding="utf-8")
 
     report = plan_cleanup(settings)
@@ -245,7 +245,10 @@ def test_legacy_backup_dir_retention(tmp_path: Path) -> None:
     report = run_cleanup(settings, dry_run=False)
     assert keep.is_dir()
     assert not drop.is_dir()
-    assert any("legacy" in d["reason"] or "beyond_keep" in d["reason"] for d in report.deleted)
+    assert any(
+        d["category"] == "legacy_backup_dir" or "older_than_" in d["reason"]
+        for d in report.deleted
+    )
 
 
 def test_doctor_size_budget_fields(tmp_path: Path) -> None:
@@ -267,11 +270,95 @@ def test_log_rotation_size_cap(tmp_path: Path) -> None:
     settings.log_backup_count = 2
     logs = settings.logs_dir
     logs.mkdir(parents=True)
-    big = logs / "daemon.log"
-    big.write_bytes(b"x" * 500)
+    # daemon.log is owned by TimedRotatingFileHandler — must not be renamed here.
+    daemon = logs / "daemon.log"
+    daemon.write_bytes(b"x" * 500)
+    other = logs / "evening-push.log"
+    other.write_bytes(b"y" * 500)
     result = rotate_oversized_logs(settings)
+    assert daemon.stat().st_size == 500
+    assert other.stat().st_size == 0
     assert result["rotated"]
-    assert big.stat().st_size == 0 or big.exists()
+    assert any("evening-push-" in p for p in result["rotated"])
+
+
+def test_corrupt_newest_keeps_valid_older_rollback(tmp_path: Path) -> None:
+    """If the newest backup fails integrity, a valid older rollback must survive."""
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.backup_keep_per_schema = 1
+    settings.backup_max_age_days = 14
+    backups = settings.backups_dir
+    backups.mkdir(parents=True)
+    good = backups / "archive-v11-20260101-000000-000.db"
+    bad = backups / "archive-v11-20260110-000000-000.db"
+    _tiny_db(good)
+    bad.write_bytes(b"not-a-sqlite-db")
+    _touch_old(good, hours_ago=24 * 2)
+    _touch_old(bad, hours_ago=1)
+
+    report = run_cleanup(settings, dry_run=False)
+    assert good.is_file()
+    assert not bad.is_file()
+    assert any(d["reason"] == "backup_integrity_failed" for d in report.deleted)
+
+
+def test_migrate_grace_protects_from_keep_n(tmp_path: Path) -> None:
+    """A migrate backup still inside grace must not be age/keep pruned."""
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.backup_keep_per_schema = 1
+    settings.backup_max_age_days = 14
+    _tiny_db(settings.archive_db)
+    backups = settings.backups_dir
+    backups.mkdir(parents=True)
+    migrate_bak = backups / "archive-v11-20260101-000000-000.db"
+    newer = backups / "archive-v11-20260110-000000-000.db"
+    _tiny_db(migrate_bak)
+    _tiny_db(newer)
+    _touch_old(migrate_bak, hours_ago=24 * 20)
+    _touch_old(newer, hours_ago=1)
+    conn = sqlite3.connect(str(settings.archive_db))
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            ("issue25_v11_backup_path", str(migrate_bak)),
+        )
+        future = (datetime.now(UTC) + timedelta(hours=12)).isoformat().replace("+00:00", "Z")
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            ("issue25_v11_backup_prune_after", future),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    report = run_cleanup(settings, dry_run=False)
+    assert migrate_bak.is_file()
+    assert newer.is_file()
+    assert report.deleted == []
+
+
+def test_young_beyond_keep_n_not_pruned(tmp_path: Path) -> None:
+    """Extras younger than max_age stay until they age out (not immediate keep-N cull)."""
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.backup_keep_per_schema = 1
+    settings.backup_max_age_days = 14
+    backups = settings.backups_dir
+    backups.mkdir(parents=True)
+    older = backups / "archive-v11-20260101-000000-000.db"
+    newer = backups / "archive-v11-20260110-000000-000.db"
+    _tiny_db(older)
+    _tiny_db(newer)
+    _touch_old(older, hours_ago=24 * 2)  # 2 days < 14
+    _touch_old(newer, hours_ago=1)
+
+    report = run_cleanup(settings, dry_run=False)
+    assert older.is_file()
+    assert newer.is_file()
+    assert report.deleted == []
 
 
 def test_activity_marker_blocks(tmp_path: Path) -> None:
