@@ -576,3 +576,45 @@ def test_cleanup_cli_default_dry_run(tmp_path: Path) -> None:
     payload = json.loads(result.stdout)
     assert payload["dry_run"] is True
     assert stale.is_file()
+
+
+def test_legacy_corrupt_newest_sibling_keeps_folder(tmp_path: Path) -> None:
+    """Corrupt newest archive-*.db must not wipe a healthy older sibling in-folder."""
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.backup_keep_per_schema = 1
+    settings.backup_max_age_days = 14
+    data.mkdir(parents=True)
+    folder = data / "backup-pre-issue29-20261201"
+    folder.mkdir()
+    good = folder / "archive-20260101-000000-000.db"
+    bad = folder / "archive-20260110-000000-000.db"
+    _tiny_db(good)
+    bad.write_bytes(b"not-a-sqlite-db")
+    _touch_old(good, hours_ago=24 * 20)
+    _touch_old(bad, hours_ago=1)
+    _touch_old(folder, hours_ago=24 * 20)
+
+    report = run_cleanup(settings, dry_run=False)
+    assert folder.is_dir()
+    assert good.is_file()
+    assert not any(
+        Path(d["path"]).resolve() == folder.resolve() for d in report.deleted
+    )
+
+
+def test_migrate_marker_lock_survives_stale_mtime(tmp_path: Path) -> None:
+    """Locked migrate marker must block housekeeping past the age window."""
+    from slack_cache_mcp.housekeeping import begin_migrate_marker, end_migrate_marker
+
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.orphan_tmp_min_age_hours = 0.0
+    data.mkdir(parents=True)
+    marker = begin_migrate_marker(data)
+    try:
+        os.utime(marker.path, (1.0, 1.0))
+        assert activity_blocks_housekeeping(settings) == "migrate_in_progress"
+    finally:
+        end_migrate_marker(marker)
+    assert activity_blocks_housekeeping(settings) is None

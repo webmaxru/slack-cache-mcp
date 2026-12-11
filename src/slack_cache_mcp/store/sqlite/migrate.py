@@ -646,151 +646,163 @@ class MigrateMixin:
     def _migrate_issue23_schema_main(self) -> None:
         """One-shot v10 repair/backfill (idempotent via meta flag)."""
         # Best-effort local backup before destructive observation repair.
+        # Hold a locked migrate marker for the full repair so housekeeping
+        # cannot race past the default one-hour activity window.
         backup_path = ""
-        marker_path: Path | None = None
+        migrate_marker: Any | None = None
         with contextlib.suppress(Exception):
             from slack_cache_mcp.backup import backup_archive
-            from slack_cache_mcp.housekeeping import (
-                MIGRATE_IN_PROGRESS_NAME,
-                clear_activity_marker,
-                write_activity_marker,
-            )
+            from slack_cache_mcp.housekeeping import begin_migrate_marker
 
             db_path = Path(self._conn.execute("PRAGMA database_list").fetchone()[2] or "")
             if db_path.is_file():
-                marker_path = db_path.parent / MIGRATE_IN_PROGRESS_NAME
-                write_activity_marker(marker_path)
+                migrate_marker = begin_migrate_marker(db_path.parent)
                 backups_dir = db_path.parent / "backups"
                 result = backup_archive(db_path, backups_dir)
                 if result.get("ok"):
                     backup_path = str(result.get("path") or "")
 
-        # Additive columns
-        msg_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(messages)").fetchall()}
-        if msg_cols and "ingested_at" not in msg_cols:
-            self._conn.execute(
-                "ALTER TABLE messages ADD COLUMN ingested_at TEXT NOT NULL DEFAULT ''"
-            )
-        ver_cols = {
-            row[1] for row in self._conn.execute("PRAGMA table_info(message_versions)").fetchall()
-        }
-        if ver_cols and "ingested_at" not in ver_cols:
-            self._conn.execute(
-                "ALTER TABLE message_versions ADD COLUMN ingested_at TEXT NOT NULL DEFAULT ''"
-            )
-        sight_cols = {
-            row[1] for row in self._conn.execute("PRAGMA table_info(message_sightings)").fetchall()
-        }
-        if sight_cols and "ingested_at" not in sight_cols:
-            self._conn.execute(
-                "ALTER TABLE message_sightings ADD COLUMN ingested_at TEXT NOT NULL DEFAULT ''"
-            )
-        snap_cols = {
-            row[1] for row in self._conn.execute("PRAGMA table_info(snapshots)").fetchall()
-        }
-        if snap_cols and "status" not in snap_cols:
-            self._conn.execute("ALTER TABLE snapshots ADD COLUMN status TEXT NOT NULL DEFAULT 'ok'")
-
-        # Backfill ingested_at from change_log seq order / nearest monotonic neighbour HLC.
-        ingested_backfilled = self._backfill_ingested_at_v10()
-
-        # Abort unfinished snapshots from prior crashes.
-        aborted = self._conn.execute(
-            """
-            UPDATE snapshots
-            SET finished_at=COALESCE(finished_at, started_at),
-                status='aborted',
-                stats_json=CASE
-                  WHEN json_valid(stats_json)
-                  THEN json_set(stats_json, '$.abort_reason', 'unfinished_at_v10_migration')
-                  ELSE json_object('abort_reason', 'unfinished_at_v10_migration')
-                END
-            WHERE finished_at IS NULL AND COALESCE(status, 'ok') != 'aborted'
-            """
-        ).rowcount
-
-        # Ensure orphan snapshot ids referenced by sightings exist.
-        orphan_inserted = 0
-        for col in ("first_snapshot_id", "last_snapshot_id"):
-            if col not in sight_cols and col not in {
+        try:
+            # Additive columns
+            msg_cols = {
+                row[1] for row in self._conn.execute("PRAGMA table_info(messages)").fetchall()
+            }
+            if msg_cols and "ingested_at" not in msg_cols:
+                self._conn.execute(
+                    "ALTER TABLE messages ADD COLUMN ingested_at TEXT NOT NULL DEFAULT ''"
+                )
+            ver_cols = {
+                row[1]
+                for row in self._conn.execute("PRAGMA table_info(message_versions)").fetchall()
+            }
+            if ver_cols and "ingested_at" not in ver_cols:
+                self._conn.execute(
+                    "ALTER TABLE message_versions ADD COLUMN ingested_at TEXT NOT NULL DEFAULT ''"
+                )
+            sight_cols = {
                 row[1]
                 for row in self._conn.execute("PRAGMA table_info(message_sightings)").fetchall()
-            }:
-                continue
-            orphans = self._conn.execute(
-                f"""
-                SELECT DISTINCT ms.{col} AS sid
-                FROM message_sightings ms
-                WHERE ms.{col} IS NOT NULL AND ms.{col} != ''
-                  AND NOT EXISTS (
-                    SELECT 1 FROM snapshots s WHERE s.snapshot_id = ms.{col}
-                  )
+            }
+            if sight_cols and "ingested_at" not in sight_cols:
+                self._conn.execute(
+                    "ALTER TABLE message_sightings ADD COLUMN ingested_at TEXT NOT NULL DEFAULT ''"
+                )
+            snap_cols = {
+                row[1] for row in self._conn.execute("PRAGMA table_info(snapshots)").fetchall()
+            }
+            if snap_cols and "status" not in snap_cols:
+                self._conn.execute(
+                    "ALTER TABLE snapshots ADD COLUMN status TEXT NOT NULL DEFAULT 'ok'"
+                )
+
+            # Backfill ingested_at from change_log seq order / nearest monotonic neighbour HLC.
+            ingested_backfilled = self._backfill_ingested_at_v10()
+
+            # Abort unfinished snapshots from prior crashes.
+            aborted = self._conn.execute(
                 """
-            ).fetchall()
-            for o in orphans:
-                sid = str(o["sid"])
-                # Prefer a real source_id; fall back to any device source.
-                src = self._conn.execute(
-                    "SELECT source_id FROM sources ORDER BY first_seen ASC LIMIT 1"
-                ).fetchone()
-                if src is None:
+                UPDATE snapshots
+                SET finished_at=COALESCE(finished_at, started_at),
+                    status='aborted',
+                    stats_json=CASE
+                      WHEN json_valid(stats_json)
+                      THEN json_set(stats_json, '$.abort_reason', 'unfinished_at_v10_migration')
+                      ELSE json_object('abort_reason', 'unfinished_at_v10_migration')
+                    END
+                WHERE finished_at IS NULL AND COALESCE(status, 'ok') != 'aborted'
+                """
+            ).rowcount
+
+            # Ensure orphan snapshot ids referenced by sightings exist.
+            orphan_inserted = 0
+            for col in ("first_snapshot_id", "last_snapshot_id"):
+                if col not in sight_cols and col not in {
+                    row[1]
+                    for row in self._conn.execute(
+                        "PRAGMA table_info(message_sightings)"
+                    ).fetchall()
+                }:
                     continue
+                orphans = self._conn.execute(
+                    f"""
+                    SELECT DISTINCT ms.{col} AS sid
+                    FROM message_sightings ms
+                    WHERE ms.{col} IS NOT NULL AND ms.{col} != ''
+                      AND NOT EXISTS (
+                        SELECT 1 FROM snapshots s WHERE s.snapshot_id = ms.{col}
+                      )
+                    """
+                ).fetchall()
+                for o in orphans:
+                    sid = str(o["sid"])
+                    # Prefer a real source_id; fall back to any device source.
+                    src = self._conn.execute(
+                        "SELECT source_id FROM sources ORDER BY first_seen ASC LIMIT 1"
+                    ).fetchone()
+                    if src is None:
+                        continue
+                    self._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO snapshots(
+                          snapshot_id, source_id, started_at, finished_at, trigger,
+                          stats_json, status
+                        ) VALUES (?, ?, ?, ?, 'recovered_orphan', ?, 'aborted')
+                        """,
+                        (
+                            sid,
+                            src["source_id"],
+                            _utc_now(),
+                            _utc_now(),
+                            json.dumps(
+                                {
+                                    "abort_reason": "orphan_sighting_ref",
+                                    "recovered_at_v10": True,
+                                },
+                                separators=(",", ":"),
+                            ),
+                        ),
+                    )
+                    orphan_inserted += 1
+
+            # Delete chimera raw-source observation rows (both v5 + strengthened invariants).
+            deleted = self._delete_chimera_thread_observations_v10()
+
+            for k, v in (
+                ("issue23_observation_integrity_v10", "1"),
+                ("issue23_v10_backup_path", backup_path),
+                ("issue23_v10_chimeras_deleted", str(deleted)),
+                ("issue23_v10_ingested_at_backfilled", str(ingested_backfilled)),
+                ("issue23_v10_snapshots_aborted", str(aborted)),
+                ("issue23_v10_orphan_snapshots_inserted", str(orphan_inserted)),
+                ("issue23_needs_observation_rederive", "1"),
+            ):
                 self._conn.execute(
                     """
-                    INSERT OR IGNORE INTO snapshots(
-                      snapshot_id, source_id, started_at, finished_at, trigger,
-                      stats_json, status
-                    ) VALUES (?, ?, ?, ?, 'recovered_orphan', ?, 'aborted')
+                    INSERT INTO meta(key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
                     """,
-                    (
-                        sid,
-                        src["source_id"],
-                        _utc_now(),
-                        _utc_now(),
-                        json.dumps(
-                            {"abort_reason": "orphan_sighting_ref", "recovered_at_v10": True},
-                            separators=(",", ":"),
-                        ),
-                    ),
+                    (k, v),
                 )
-                orphan_inserted += 1
-
-        # Delete chimera raw-source observation rows (both v5 + strengthened invariants).
-        deleted = self._delete_chimera_thread_observations_v10()
-
-        for k, v in (
-            ("issue23_observation_integrity_v10", "1"),
-            ("issue23_v10_backup_path", backup_path),
-            ("issue23_v10_chimeras_deleted", str(deleted)),
-            ("issue23_v10_ingested_at_backfilled", str(ingested_backfilled)),
-            ("issue23_v10_snapshots_aborted", str(aborted)),
-            ("issue23_v10_orphan_snapshots_inserted", str(orphan_inserted)),
-            ("issue23_needs_observation_rederive", "1"),
-        ):
-            self._conn.execute(
-                """
-                INSERT INTO meta(key, value) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value=excluded.value
-                """,
-                (k, v),
-            )
-        # Schedule grace-period prune of the migrate backup (missing path is fine).
-        with contextlib.suppress(Exception):
-            from slack_cache_mcp.config import Settings
-            from slack_cache_mcp.housekeeping import set_migrate_backup_prune_after
-
-            _grace = getattr(self, "_backup_migrate_grace_hours", None)
-            if _grace is None:
-                _grace = Settings().backup_migrate_grace_hours
-            set_migrate_backup_prune_after(
-                self._conn,
-                meta_key="issue23_v10_backup_path",
-                grace_hours=float(_grace),
-            )
-        self._conn.commit()
-        if marker_path is not None:
+            # Schedule grace-period prune of the migrate backup (missing path is fine).
             with contextlib.suppress(Exception):
-                clear_activity_marker(marker_path)
+                from slack_cache_mcp.config import Settings
+                from slack_cache_mcp.housekeeping import set_migrate_backup_prune_after
+
+                _grace = getattr(self, "_backup_migrate_grace_hours", None)
+                if _grace is None:
+                    _grace = Settings().backup_migrate_grace_hours
+                set_migrate_backup_prune_after(
+                    self._conn,
+                    meta_key="issue23_v10_backup_path",
+                    grace_hours=float(_grace),
+                )
+            self._conn.commit()
+        finally:
+            if migrate_marker is not None:
+                with contextlib.suppress(Exception):
+                    from slack_cache_mcp.housekeeping import end_migrate_marker
+
+                    end_migrate_marker(migrate_marker)
 
     def _normalize_thread_observation_iso_pks(self) -> int:
         """Pad ``observed_at`` PK values, merging collisions into the padded row."""
@@ -1153,20 +1165,16 @@ class MigrateMixin:
             return
         # Best-effort local backup before destructive observation/change-log repair.
         # v10 archives skip the v10 backup path, so v11 must take its own snapshot.
+        # Hold a locked migrate marker for the full repair window.
         backup_path = ""
-        marker_path: Path | None = None
+        migrate_marker: Any | None = None
         with contextlib.suppress(Exception):
             from slack_cache_mcp.backup import backup_archive
-            from slack_cache_mcp.housekeeping import (
-                MIGRATE_IN_PROGRESS_NAME,
-                clear_activity_marker,
-                write_activity_marker,
-            )
+            from slack_cache_mcp.housekeeping import begin_migrate_marker
 
             db_path = Path(self._conn.execute("PRAGMA database_list").fetchone()[2] or "")
             if db_path.is_file():
-                marker_path = db_path.parent / MIGRATE_IN_PROGRESS_NAME
-                write_activity_marker(marker_path)
+                migrate_marker = begin_migrate_marker(db_path.parent)
                 backups_dir = db_path.parent / "backups"
                 # Distinct v11 label so a same-second v10 backup is not overwritten.
                 result = backup_archive(db_path, backups_dir, label="v11")
@@ -1214,9 +1222,11 @@ class MigrateMixin:
                 )
             self._conn.commit()
         finally:
-            if marker_path is not None:
+            if migrate_marker is not None:
                 with contextlib.suppress(Exception):
-                    clear_activity_marker(marker_path)
+                    from slack_cache_mcp.housekeeping import end_migrate_marker
+
+                    end_migrate_marker(migrate_marker)
 
     def _migrate_issue29_schema(self) -> None:
         """Schema v12: IDB record/generation identity on thread observations (issue #29).

@@ -223,16 +223,10 @@ class _SyncPullMarker:
         clear_activity_marker(self.path)
 
 
-def begin_sync_pull_marker(data_dir: Path) -> _SyncPullMarker:
-    """Write a unique locked sync-pull marker; caller must ``.close()`` it."""
-    import os
-    import uuid
-
+def _begin_locked_marker(path: Path) -> _SyncPullMarker:
+    """Write ``path`` and hold an exclusive lock until ``.close()``."""
     from slack_cache_mcp.backup import _try_lock
 
-    data_dir.mkdir(parents=True, exist_ok=True)
-    stamp = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
-    path = data_dir / f"{SYNC_PULL_IN_PROGRESS_PREFIX}{stamp}"
     write_activity_marker(path)
     fh: Any | None = None
     try:
@@ -247,11 +241,31 @@ def begin_sync_pull_marker(data_dir: Path) -> _SyncPullMarker:
     return _SyncPullMarker(path=path, _fh=fh)
 
 
+def begin_sync_pull_marker(data_dir: Path) -> _SyncPullMarker:
+    """Write a unique locked sync-pull marker; caller must ``.close()`` it."""
+    import os
+    import uuid
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    stamp = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    path = data_dir / f"{SYNC_PULL_IN_PROGRESS_PREFIX}{stamp}"
+    return _begin_locked_marker(path)
+
+
+def begin_migrate_marker(data_dir: Path) -> _SyncPullMarker:
+    """Locked ``.migrate.in_progress`` for the full migration repair window."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    return _begin_locked_marker(data_dir / MIGRATE_IN_PROGRESS_NAME)
+
+
 def end_sync_pull_marker(marker: _SyncPullMarker | Path) -> None:
     if isinstance(marker, _SyncPullMarker):
         marker.close()
         return
     clear_activity_marker(marker)
+
+
+end_migrate_marker = end_sync_pull_marker
 
 
 def integrity_status(db_path: Path) -> str:
@@ -701,13 +715,14 @@ def _collect_retention_candidates(
             legacy.append((_backup_mtime(entry), entry))
         legacy.sort(key=lambda t: t[0], reverse=True)
         # Walk newest→oldest until keep_n *integrity-ok* folders.
+        # Folder status considers *all* archives so a corrupt newest sibling
+        # does not wipe a healthy older archive in the same folder.
         legacy_keepers: list[Path] = []
         legacy_queued: set[Path] = set()
         legacy_hold: set[Path] = set()
         for _mtime, entry in legacy:
-            archive = _legacy_archive_db(entry)
-            if archive is None:
-                # No recognized DB — never wipe; age-gate only (hold).
+            status = _legacy_folder_status(entry)
+            if status == "no_archive":
                 legacy_hold.add(entry.resolve())
                 kept.append(
                     {
@@ -719,7 +734,6 @@ def _collect_retention_candidates(
                 continue
             if len(legacy_keepers) >= keep_n:
                 continue
-            status = integrity_status(archive)
             if status == "corrupt":
                 candidates.append(
                     CleanupCandidate(
@@ -768,8 +782,8 @@ def _collect_retention_candidates(
                     }
                 )
                 continue
-            archive = _legacy_archive_db(entry)
-            if archive is None:
+            status = _legacy_folder_status(entry)
+            if status == "no_archive":
                 kept.append(
                     {
                         "path": str(entry),
@@ -778,7 +792,6 @@ def _collect_retention_candidates(
                     }
                 )
                 continue
-            status = integrity_status(archive)
             if status == "unverifiable":
                 kept.append(
                     {
@@ -804,21 +817,54 @@ def _collect_retention_candidates(
     return candidates, kept
 
 
-def _legacy_archive_db(folder: Path) -> Path | None:
-    """Prefer archive.db, else newest archive-*.db under a legacy backup folder."""
+def _legacy_archive_dbs(folder: Path) -> list[Path]:
+    """All recognized archives under a legacy folder (newest first)."""
+    out: list[Path] = []
+    seen: set[str] = set()
     direct = folder / "archive.db"
-    if direct.is_file() and not direct.is_symlink():
-        return direct
+    if direct.is_file() and not direct.is_symlink() and not _is_linkish(direct):
+        out.append(direct)
+        seen.add(direct.name.lower())
     matches = sorted(
         (
             p
             for p in folder.glob("archive-*.db")
-            if p.is_file() and not p.is_symlink() and not p.name.lower().endswith(".db.tmp")
+            if p.is_file()
+            and not p.is_symlink()
+            and not _is_linkish(p)
+            and not p.name.lower().endswith(".db.tmp")
         ),
         key=_backup_mtime,
         reverse=True,
     )
-    return matches[0] if matches else None
+    for p in matches:
+        key = p.name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
+    return out
+
+
+def _legacy_archive_db(folder: Path) -> Path | None:
+    """Prefer archive.db, else newest archive-*.db under a legacy backup folder."""
+    dbs = _legacy_archive_dbs(folder)
+    return dbs[0] if dbs else None
+
+
+def _legacy_folder_status(folder: Path) -> str:
+    """``ok`` if any archive verifies; ``unverifiable`` / ``corrupt`` / ``no_archive``."""
+    dbs = _legacy_archive_dbs(folder)
+    if not dbs:
+        return "no_archive"
+    saw_unverifiable = False
+    for archive in dbs:
+        status = integrity_status(archive)
+        if status == "ok":
+            return "ok"
+        if status == "unverifiable":
+            saw_unverifiable = True
+    return "unverifiable" if saw_unverifiable else "corrupt"
 
 
 def plan_cleanup(settings: Settings) -> CleanupReport:
