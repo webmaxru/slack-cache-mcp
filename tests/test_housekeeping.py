@@ -643,6 +643,66 @@ def test_overlapping_migrate_markers_do_not_clear_peer(tmp_path: Path) -> None:
     assert activity_blocks_housekeeping(settings) is None
 
 
+def test_live_archive_alias_target_not_pruned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A backups/ file that is the live archive alias target must not be age-pruned."""
+    from slack_cache_mcp import housekeeping as hk
+
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.backup_keep_per_schema = 1
+    settings.backup_max_age_days = 14
+    data.mkdir(parents=True)
+    backups = settings.backups_dir
+    backups.mkdir(parents=True)
+    target = backups / "archive-v11-20260101-000000-000.db"
+    newer = backups / "archive-v11-20260110-000000-000.db"
+    _tiny_db(target)
+    _tiny_db(newer)
+    _touch_old(target, hours_ago=24 * 20)
+    _touch_old(newer, hours_ago=1)
+    # Simulate archive.db → backups/target without requiring OS symlink privilege.
+    monkeypatch.setattr(
+        hk,
+        "_live_archive_protected_resolved",
+        lambda *_a, **_k: frozenset({target.resolve()}),
+    )
+
+    report = run_cleanup(settings, dry_run=False)
+    assert target.is_file()
+    assert not any(Path(d["path"]).resolve() == target.resolve() for d in report.deleted)
+    assert any(k.get("reason") == "live_archive_protected" for k in report.kept)
+
+
+def test_live_archive_symlink_target_not_pruned(tmp_path: Path) -> None:
+    """If archive.db aliases a backups/ file, that target must not be age-pruned."""
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.backup_keep_per_schema = 1
+    settings.backup_max_age_days = 14
+    data.mkdir(parents=True)
+    backups = settings.backups_dir
+    backups.mkdir(parents=True)
+    target = backups / "archive-v11-20260101-000000-000.db"
+    newer = backups / "archive-v11-20260110-000000-000.db"
+    _tiny_db(target)
+    _tiny_db(newer)
+    _touch_old(target, hours_ago=24 * 20)
+    _touch_old(newer, hours_ago=1)
+    live = data / "archive.db"
+    try:
+        live.symlink_to(target)
+    except OSError:
+        pytest.skip("symlinks unavailable on this Windows session")
+
+    report = run_cleanup(settings, dry_run=False)
+    assert target.is_file()
+    assert live.resolve() == target.resolve()
+    assert not any(Path(d["path"]).resolve() == target.resolve() for d in report.deleted)
+    assert any(k.get("reason") == "live_archive_protected" for k in report.kept)
+
+
 def test_legacy_unverifiable_sibling_preserves_folder(tmp_path: Path) -> None:
     """A locked/unverifiable sibling must prevent wiping a folder with one ok archive."""
     from slack_cache_mcp import housekeeping as hk

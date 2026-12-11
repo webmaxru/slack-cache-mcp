@@ -140,6 +140,51 @@ def _is_live_archive_sidecar(path: Path, data_dir: Path) -> bool:
         return False
 
 
+def _live_archive_protected_resolved(
+    data_dir: Path, *, archive_db: Path | None = None
+) -> frozenset[Path]:
+    """Resolved paths of the live archive / sidecars, including symlink targets.
+
+    If ``data_dir/archive.db`` aliases a file under ``backups/``, that target
+    must not be pruned as an ordinary backup.
+    """
+    out: set[Path] = set()
+    roots: list[Path] = [
+        data_dir / "archive.db",
+        data_dir / "archive.db-wal",
+        data_dir / "archive.db-shm",
+    ]
+    if archive_db is not None:
+        roots.append(archive_db)
+        roots.append(Path(str(archive_db) + "-wal"))
+        roots.append(Path(str(archive_db) + "-shm"))
+    for p in roots:
+        with contextlib.suppress(OSError):
+            out.add(p)
+            # Follow aliases so a backups/ target of a live symlink is protected.
+            if p.exists() or p.is_symlink():
+                out.add(p.resolve())
+    return frozenset(out)
+
+
+def _touches_live_archive(path: Path, protected: frozenset[Path]) -> bool:
+    """True when deleting ``path`` would remove or contain a live archive target."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return True
+    if resolved in protected:
+        return True
+    for prot in protected:
+        try:
+            prot_res = prot if prot.is_absolute() else prot.resolve()
+            prot_res.relative_to(resolved)
+            return True
+        except (ValueError, OSError):
+            continue
+    return False
+
+
 def _marker_active(path: Path, *, max_age_s: float) -> bool:
     try:
         if not path.is_file():
@@ -915,9 +960,21 @@ def plan_cleanup(settings: Settings) -> CleanupReport:
     now_dt = _utcnow()
     orphans = _collect_orphan_tmp(settings, now=now)
     retention, kept = _collect_retention_candidates(settings, now_dt=now_dt)
-    # Deduplicate by resolved path.
+    protected = _live_archive_protected_resolved(
+        settings.data_dir, archive_db=settings.archive_db
+    )
+    # Deduplicate by resolved path; never queue live archive alias targets.
     seen: set[str] = set()
     for c in [*orphans, *retention]:
+        if _touches_live_archive(c.path, protected):
+            kept.append(
+                {
+                    "path": str(c.path),
+                    "label": "_live_archive",
+                    "reason": "live_archive_protected",
+                }
+            )
+            continue
         key = str(c.path.resolve()) if c.path.exists() else str(c.path)
         if key in seen:
             continue
@@ -927,10 +984,13 @@ def plan_cleanup(settings: Settings) -> CleanupReport:
     return report
 
 
-def _delete_candidate(path: Path, data_dir: Path) -> None:
+def _delete_candidate(path: Path, data_dir: Path, *, archive_db: Path | None = None) -> None:
     if not _safe_under_data_dir(path, data_dir):
         raise PermissionError("path_escape")
     if _is_live_archive_sidecar(path, data_dir):
+        raise PermissionError("live_archive_protected")
+    protected = _live_archive_protected_resolved(data_dir, archive_db=archive_db)
+    if _touches_live_archive(path, protected):
         raise PermissionError("live_archive_protected")
     # Refuse protected top-level names.
     try:
@@ -966,7 +1026,7 @@ def run_cleanup(
     data_dir = settings.data_dir
     for cand in report.candidates:
         try:
-            _delete_candidate(cand.path, data_dir)
+            _delete_candidate(cand.path, data_dir, archive_db=settings.archive_db)
             report.deleted.append(cand.as_dict())
         except Exception as exc:
             report.errors.append(
