@@ -151,26 +151,34 @@ class SqliteIdbBackend:
                 continue
             try:
                 qtable = _quote_ident(table)
-                cols = [
-                    str(r[1])
-                    for r in conn.execute(f"PRAGMA table_info({qtable})").fetchall()
-                    if r[1] is not None
-                ]
+                pragma_rows = list(conn.execute(f"PRAGMA table_info({qtable})").fetchall())
+                cols = [str(r[1]) for r in pragma_rows if r[1] is not None]
             except (sqlite3.Error, ValueError):
                 continue
             allowed = set(cols)
             blob_cols = [c for c in cols if c.lower() in {"value", "value_data", "data", "blob"}]
             # Prefer real record-key columns over object_store_id (store-scoped id
             # shared by every row — must not be used as a per-record key for
-            # issue #29 generation identity / seq-less epochs). When no key
-            # column exists, use SQLite rowid so distinct rows stay distinct
-            # across A→B→A (Copilot R7/R8).
+            # issue #29 generation identity / seq-less epochs). Next: declared
+            # PRIMARY KEY columns (INTEGER PK aliases are durable across VACUUM;
+            # bare implicit rowids are not — Copilot R8/R9). Otherwise empty key
+            # + blob-only scan (payload-scoped seq-less slots in pipeline).
             cols_by_lower = {str(c).lower(): c for c in cols}
-            key_col = None
+            key_cols: list[str] = []
             for pref in ("key", "key_data"):
                 if pref in cols_by_lower:
-                    key_col = cols_by_lower[pref]
+                    key_cols = [cols_by_lower[pref]]
                     break
+            if not key_cols:
+                pk_ordered = sorted(
+                    (
+                        (int(r[5]), str(r[1]))
+                        for r in pragma_rows
+                        if r[1] is not None and int(r[5] or 0) > 0
+                    ),
+                    key=lambda t: t[0],
+                )
+                key_cols = [name for _ord, name in pk_ordered]
             # Intentionally ignore object_store_id.
             if not blob_cols:
                 continue
@@ -178,22 +186,14 @@ class SqliteIdbBackend:
             q_blob = _safe_column(blob_col, allowed)
             if q_blob is None:
                 continue
-            use_rowid = False
-            select_cols: list[str]
-            key_idx: int | None
-            if key_col is not None:
-                q_key = _safe_column(key_col, allowed)
-                if q_key is not None:
-                    select_cols = [q_key, q_blob]
-                    key_idx = 0
-                else:
-                    select_cols = ["rowid", q_blob]
-                    key_idx = 0
-                    use_rowid = True
-            else:
-                select_cols = ["rowid", q_blob]
-                key_idx = 0
-                use_rowid = True
+            q_keys: list[str] = []
+            for kc in key_cols:
+                qk = _safe_column(kc, allowed)
+                if qk is None:
+                    q_keys = []
+                    break
+                q_keys.append(qk)
+            select_cols = [*q_keys, q_blob]
             blob_idx = len(select_cols) - 1
             sql = (
                 f"SELECT {', '.join(select_cols)} FROM {qtable} LIMIT {_MAX_ROWS_PER_TABLE}"
@@ -201,13 +201,26 @@ class SqliteIdbBackend:
             try:
                 cur = conn.execute(sql)
             except sqlite3.Error:
-                continue
+                # WITHOUT ROWID / odd schemas: still harvest values with empty keys
+                # rather than silently dropping the table (Copilot R8/R9).
+                if q_keys:
+                    try:
+                        cur = conn.execute(
+                            f"SELECT {q_blob} FROM {qtable} LIMIT {_MAX_ROWS_PER_TABLE}"
+                        )
+                    except sqlite3.Error:
+                        continue
+                    q_keys = []
+                    blob_idx = 0
+                else:
+                    continue
             for row in cur:
                 raw_val = row[blob_idx]
-                if use_rowid:
-                    key_s = f"rowid:{row[key_idx]}"
+                if q_keys:
+                    parts = [str(row[i]) for i in range(len(q_keys))]
+                    key_s = parts[0] if len(parts) == 1 else "|".join(parts)
                 else:
-                    key_s = str(row[key_idx]) if key_idx is not None else ""
+                    key_s = ""
                 decoded: Any | None = None
                 err: str | None = None
                 if isinstance(raw_val, (bytes, memoryview)):

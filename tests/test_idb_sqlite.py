@@ -63,8 +63,8 @@ def test_scan_prefers_key_over_object_store_id(tmp_path: Path) -> None:
     assert keys == ["rec-a", "rec-b"]
 
 
-def test_scan_uses_rowid_when_only_object_store_id(tmp_path: Path) -> None:
-    """No key/key_data → rowid-based key so A→B→A stays per-row (#29 R8)."""
+def test_scan_empty_key_when_only_object_store_id(tmp_path: Path) -> None:
+    """No durable key → empty key (payload-scoped slots); still harvests (#29 R9)."""
     mirror = tmp_path / "mirror"
     idb = mirror / "IndexedDB"
     idb.mkdir(parents=True)
@@ -83,11 +83,52 @@ def test_scan_uses_rowid_when_only_object_store_id(tmp_path: Path) -> None:
     conn.close()
 
     backend = SqliteIdbBackend(mirror)
-    rows = sorted(
-        (r for r in backend.iter_records() if r.store == "blobs"),
-        key=lambda r: r.key,
-    )
+    rows = [r for r in backend.iter_records() if r.store == "blobs"]
     assert len(rows) == 2
-    assert rows[0].key.startswith("rowid:")
-    assert rows[1].key.startswith("rowid:")
-    assert rows[0].key != rows[1].key
+    assert all(r.key == "" for r in rows)
+
+
+def test_scan_uses_integer_primary_key_not_object_store_id(tmp_path: Path) -> None:
+    """Declared INTEGER PRIMARY KEY is durable; object_store_id is ignored (#29 R9)."""
+    mirror = tmp_path / "mirror"
+    idb = mirror / "IndexedDB"
+    idb.mkdir(parents=True)
+    db_path = idb / "synth.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE msgs(id INTEGER PRIMARY KEY, object_store_id INTEGER, value BLOB)"
+    )
+    conn.execute(
+        "INSERT INTO msgs(id, object_store_id, value) VALUES (?, ?, ?)",
+        (10, 1, b"garbage-a"),
+    )
+    conn.execute(
+        "INSERT INTO msgs(id, object_store_id, value) VALUES (?, ?, ?)",
+        (11, 1, b"garbage-b"),
+    )
+    conn.commit()
+    conn.close()
+
+    backend = SqliteIdbBackend(mirror)
+    keys = sorted(r.key for r in backend.iter_records() if r.store == "msgs")
+    assert keys == ["10", "11"]
+
+
+def test_scan_without_rowid_falls_back_to_values(tmp_path: Path) -> None:
+    """WITHOUT ROWID tables still yield values (no silent drop) (#29 R9)."""
+    mirror = tmp_path / "mirror"
+    idb = mirror / "IndexedDB"
+    idb.mkdir(parents=True)
+    db_path = idb / "synth.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE wr(k TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID"
+    )
+    conn.execute("INSERT INTO wr(k, value) VALUES (?, ?)", ("a", b"garbage"))
+    conn.commit()
+    conn.close()
+
+    backend = SqliteIdbBackend(mirror)
+    rows = [r for r in backend.iter_records() if r.store == "wr"]
+    assert len(rows) == 1
+    assert rows[0].key == "a"

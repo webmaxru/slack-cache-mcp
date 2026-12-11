@@ -519,21 +519,21 @@ def test_keyless_state_slots_are_payload_scoped() -> None:
     assert slot_b.endswith("__empty__:fpB")
 
 
-def test_rowid_key_slot_supports_aba_and_idle_merge() -> None:
-    """SQLite rowid keys give per-row epochs: ABA distinct, idle merge (#29 R8)."""
+def test_durable_pk_key_slot_supports_aba_and_idle_merge() -> None:
+    """Declared PK keys give per-row epochs: ABA distinct, idle merge (#29 R9)."""
     slot = _seqless_slot_key(
         kind="state",
         database="redux",
         store="state",
-        key="rowid:3",
+        key="10",
         payload={"v": "A"},
         payload_fp="fpA",
     )
-    assert slot.endswith("rowid:3")
+    assert slot.endswith("\x0010") or slot.endswith("10")
     a0 = _idb_record_generation_id(
         database="redux",
         store="state",
-        key="rowid:3",
+        key="10",
         seq=None,
         payload_fp="fpA",
         source_id="src",
@@ -542,7 +542,7 @@ def test_rowid_key_slot_supports_aba_and_idle_merge() -> None:
     b1 = _idb_record_generation_id(
         database="redux",
         store="state",
-        key="rowid:3",
+        key="10",
         seq=None,
         payload_fp="fpB",
         source_id="src",
@@ -551,7 +551,7 @@ def test_rowid_key_slot_supports_aba_and_idle_merge() -> None:
     a2 = _idb_record_generation_id(
         database="redux",
         store="state",
-        key="rowid:3",
+        key="10",
         seq=None,
         payload_fp="fpA",
         source_id="src",
@@ -561,7 +561,7 @@ def test_rowid_key_slot_supports_aba_and_idle_merge() -> None:
     assert a2 == _idb_record_generation_id(
         database="redux",
         store="state",
-        key="rowid:3",
+        key="10",
         seq=None,
         payload_fp="fpA",
         source_id="src",
