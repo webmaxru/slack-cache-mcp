@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from slack_cache_mcp.domain.models import Channel, Workspace
-from slack_cache_mcp.pipeline import _idb_record_generation_id
+from slack_cache_mcp.pipeline import _idb_record_generation_id, _seqless_slot_key
 from slack_cache_mcp.store.sqlite.repo import SCHEMA_VERSION, SqliteRepository
 
 
@@ -494,6 +494,58 @@ def test_covering_null_gen_not_claimed_by_incoming_generation(
     assert runs[0][2] is None
     assert runs[1][2] == "gen-cover-claim-0000000000001"
     repo.close()
+
+
+def test_keyless_state_slots_are_payload_scoped() -> None:
+    """Distinct empty-key state rows must not share one ``__empty__`` epoch (#29 R7)."""
+    slot_a = _seqless_slot_key(
+        kind="state",
+        database="redux",
+        store="state",
+        key="",
+        payload={"v": "A"},
+        payload_fp="fpA",
+    )
+    slot_b = _seqless_slot_key(
+        kind="state",
+        database="redux",
+        store="state",
+        key="",
+        payload={"v": "B"},
+        payload_fp="fpB",
+    )
+    assert slot_a != slot_b
+    assert slot_a.endswith("__empty__:fpA")
+    assert slot_b.endswith("__empty__:fpB")
+    # Idle re-harvest: each payload keeps epoch 0 → stable gen ids.
+    gen_a0 = _idb_record_generation_id(
+        database="redux",
+        store="state",
+        key="",
+        seq=None,
+        payload_fp="fpA",
+        source_id="src",
+        seqless_epoch=0,
+    )
+    gen_b0 = _idb_record_generation_id(
+        database="redux",
+        store="state",
+        key="",
+        seq=None,
+        payload_fp="fpB",
+        source_id="src",
+        seqless_epoch=0,
+    )
+    assert gen_a0 != gen_b0
+    assert gen_a0 == _idb_record_generation_id(
+        database="redux",
+        store="state",
+        key="",
+        seq=None,
+        payload_fp="fpA",
+        source_id="src",
+        seqless_epoch=0,
+    )
 
 
 def test_seqless_epoch_distinguishes_cross_snapshot_aba() -> None:
