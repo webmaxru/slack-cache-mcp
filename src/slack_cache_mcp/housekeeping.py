@@ -185,11 +185,24 @@ def activity_blocks_housekeeping(settings: Settings) -> str | None:
 
 
 def write_activity_marker(path: Path) -> None:
+    """Write a marker file; refuse symlink/junction paths (no follow-truncate)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"{_utcnow().isoformat()}\n", encoding="utf-8")
+    if _is_linkish(path):
+        raise OSError(f"refusing linkish activity marker: {path}")
+    # O_EXCL-style: open without following links when possible.
+    import os
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(path), flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(f"{_utcnow().isoformat()}\n")
 
 
 def clear_activity_marker(path: Path) -> None:
+    if _is_linkish(path):
+        return
     with contextlib.suppress(OSError):
         path.unlink(missing_ok=True)
 
@@ -243,7 +256,14 @@ def end_sync_pull_marker(marker: _SyncPullMarker | Path) -> None:
 
 def integrity_status(db_path: Path) -> str:
     """Return ``ok``, ``corrupt``, or ``unverifiable`` (busy/lock/IO — never delete)."""
-    if not db_path.is_file():
+    if not db_path.is_file() or _is_linkish(db_path):
+        return "corrupt"
+    try:
+        size = db_path.stat().st_size
+    except OSError:
+        return "unverifiable"
+    # Empty files report integrity_check=ok in SQLite — never treat as a keeper.
+    if size <= 0:
         return "corrupt"
     try:
         uri = db_path.resolve().as_uri()
@@ -1033,9 +1053,14 @@ def rotate_oversized_logs(settings: Settings) -> dict[str, Any]:
             with path.open("wb"):
                 pass
             rotated.append(str(dest))
+        except FileExistsError:
+            # Another rotator won the same-second name; do not unlink their archive.
+            continue
         except OSError:
+            # Only remove a dest we created in this attempt (not a peer's file).
             with contextlib.suppress(OSError):
-                dest.unlink(missing_ok=True)
+                if dest.exists() and not _is_linkish(dest) and dest.stat().st_size == 0:
+                    dest.unlink(missing_ok=True)
             continue
         # Prune excess archives for this family only (family-YYYYMMDD-HHMMSS.log).
         siblings: list[Path] = []
@@ -1059,11 +1084,14 @@ def should_run_housekeeping(settings: Settings, *, now: float | None = None) -> 
     state = settings.data_dir / HOUSEKEEP_STATE_NAME
     ts = now if now is not None else time.time()
     try:
-        if not state.is_file():
+        if not state.is_file() or _is_linkish(state):
             return True
-        last = float(state.read_text(encoding="utf-8").strip().splitlines()[0])
+        lines = state.read_text(encoding="utf-8").strip().splitlines()
+        if not lines:
+            return True
+        last = float(lines[0])
         return (ts - last) >= float(settings.housekeeping_interval_s)
-    except (OSError, ValueError):
+    except (OSError, ValueError, IndexError):
         return True
 
 
@@ -1071,8 +1099,17 @@ def mark_housekeeping_ran(settings: Settings, *, now: float | None = None) -> No
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     ts = now if now is not None else time.time()
     state = settings.data_dir / HOUSEKEEP_STATE_NAME
+    if _is_linkish(state):
+        return
     with contextlib.suppress(OSError):
-        state.write_text(f"{ts}\n{_utcnow().isoformat()}\n", encoding="utf-8")
+        import os
+
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(state), flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(f"{ts}\n{_utcnow().isoformat()}\n")
 
 
 def run_daemon_housekeeping(

@@ -790,8 +790,6 @@ class MigrateMixin:
         self._conn.commit()
         if marker_path is not None:
             with contextlib.suppress(Exception):
-                from slack_cache_mcp.housekeeping import clear_activity_marker
-
                 clear_activity_marker(marker_path)
 
     def _normalize_thread_observation_iso_pks(self) -> int:
@@ -1161,6 +1159,7 @@ class MigrateMixin:
             from slack_cache_mcp.backup import backup_archive
             from slack_cache_mcp.housekeeping import (
                 MIGRATE_IN_PROGRESS_NAME,
+                clear_activity_marker,
                 write_activity_marker,
             )
 
@@ -1217,8 +1216,6 @@ class MigrateMixin:
         finally:
             if marker_path is not None:
                 with contextlib.suppress(Exception):
-                    from slack_cache_mcp.housekeeping import clear_activity_marker
-
                     clear_activity_marker(marker_path)
 
     def _migrate_issue29_schema(self) -> None:

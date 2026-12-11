@@ -447,6 +447,37 @@ def test_corrupt_grace_does_not_displace_valid(tmp_path: Path) -> None:
     assert report.deleted == []
 
 
+def test_empty_backup_not_keeper(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.backup_keep_per_schema = 1
+    settings.backup_max_age_days = 14
+    backups = settings.backups_dir
+    backups.mkdir(parents=True)
+    good = backups / "archive-v11-20260101-000000-000.db"
+    empty = backups / "archive-v11-20260110-000000-000.db"
+    _tiny_db(good)
+    empty.write_bytes(b"")
+    _touch_old(good, hours_ago=24 * 2)
+    _touch_old(empty, hours_ago=1)
+    report = run_cleanup(settings, dry_run=False)
+    assert good.is_file()
+    assert not empty.is_file()
+    assert any(d.get("reason") == "backup_integrity_failed" for d in report.deleted)
+
+
+def test_empty_housekeep_state_is_due(tmp_path: Path) -> None:
+    from slack_cache_mcp.housekeeping import should_run_housekeeping
+
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.housekeeping_enabled = True
+    data.mkdir(parents=True)
+    state = data / ".housekeeping_last_run"
+    state.write_text("\n", encoding="utf-8")
+    assert should_run_housekeeping(settings) is True
+
+
 def test_unverifiable_does_not_fill_keep_n(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Locked/unverifiable newest must not displace a verified older rollback."""
     data = tmp_path / "data"
