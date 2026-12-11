@@ -235,6 +235,7 @@ class MigrateMixin:
         self._pin_unknown_directory_field_hlcs()
         self._migrate_issue12_schema()
         self._migrate_issue25_schema()
+        self._migrate_issue29_schema()
         self._ensure_content_sha_aliases_table()
         self._ensure_change_log_sha_aliases_table()
 
@@ -1169,6 +1170,51 @@ class MigrateMixin:
                 (k, v),
             )
         self._conn.commit()
+
+    def _migrate_issue29_schema(self) -> None:
+        """Schema v12: IDB record/generation identity on thread observations (issue #29).
+
+        Cheap additive migration: ``thread_observations`` is small (~9k rows on
+        real archives). No change_log rewrite — unlike v11 rehash.
+        """
+        if self.get_meta("issue29_generation_identity_v12") == "1":
+            return
+        print(
+            "slackcache: schema v12 — adding thread_observations.generation_id "
+            "(issue #29)...",
+            file=sys.stderr,
+            flush=True,
+        )
+        t0 = time.perf_counter()
+        cols = {
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(thread_observations)").fetchall()
+        }
+        if cols and "generation_id" not in cols:
+            self._conn.execute(
+                "ALTER TABLE thread_observations ADD COLUMN generation_id TEXT"
+            )
+        self._conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS thread_observations_generation
+              ON thread_observations(channel_id, thread_ts, source, generation_id)
+              WHERE generation_id IS NOT NULL
+            """
+        )
+        self._conn.execute(
+            """
+            INSERT INTO meta(key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """,
+            ("issue29_generation_identity_v12", "1"),
+        )
+        self._conn.commit()
+        elapsed = time.perf_counter() - t0
+        print(
+            f"slackcache: schema v12 generation_id ready in {elapsed:.1f}s",
+            file=sys.stderr,
+            flush=True,
+        )
 
     def _reproject_multi_version_messages_v11(self) -> int:
         """Rebuild projections for messages with rival versions (issue #25 R23 #1)."""

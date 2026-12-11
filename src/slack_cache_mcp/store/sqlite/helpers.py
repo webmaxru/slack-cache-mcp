@@ -56,7 +56,7 @@ __all__ = [
     "_filter_clause",
 ]
 
-SCHEMA_VERSION = "11"
+SCHEMA_VERSION = "12"
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 _EXPLICIT_COUNT_SOURCES = frozenset(

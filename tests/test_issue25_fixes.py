@@ -126,11 +126,12 @@ WHERE t.coverage_state='complete'
 """
 
 
-def test_schema_version_is_11(tmp_path: Path) -> None:
-    repo = SqliteRepository(tmp_path / "v11.db")
-    assert SCHEMA_VERSION == "11"
-    assert repo.get_meta("schema_version") == "11"
+def test_schema_version_is_12(tmp_path: Path) -> None:
+    repo = SqliteRepository(tmp_path / "v12.db")
+    assert SCHEMA_VERSION == "12"
+    assert repo.get_meta("schema_version") == "12"
     assert repo.get_meta("issue25_observation_integrity_v11") == "1"
+    assert repo.get_meta("issue29_generation_identity_v12") == "1"
     repo.close()
 
 

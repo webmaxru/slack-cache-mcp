@@ -223,8 +223,12 @@ CREATE TABLE IF NOT EXISTS thread_observations (
   first_seen TEXT NOT NULL DEFAULT '',
   last_seen TEXT NOT NULL DEFAULT '',
   sightings INTEGER NOT NULL DEFAULT 1,
+  generation_id TEXT,
   PRIMARY KEY (channel_id, thread_ts, observed_at, source)
 ) STRICT;
+
+-- Index thread_observations_generation is created in migrate (issue #29) so
+-- upgrades that still lack generation_id are ALTERed before the index builds.
 
 CREATE TABLE IF NOT EXISTS thread_observation_sightings (
   channel_id TEXT NOT NULL,

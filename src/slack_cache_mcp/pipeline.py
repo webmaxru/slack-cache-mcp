@@ -199,6 +199,27 @@ def _idb_dir_fingerprint(idb_dir: Path) -> str | None:
     return hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()
 
 
+def _idb_record_generation_id(
+    *,
+    database: str,
+    store: str,
+    key: str,
+    seq: int | None,
+    payload_fp: str = "",
+) -> str:
+    """Stable identity for one IndexedDB value generation (issue #29).
+
+    LevelDB ``seq`` uniquely identifies a generation of a key. Database / store /
+    key disambiguate seq-less backends; ``payload_fp`` is a last-resort salt when
+    seq is missing so distinct values still diverge.
+    """
+    seq_part = str(int(seq)) if seq is not None else "none"
+    base = f"{database}\0{store}\0{key}\0{seq_part}"
+    if seq is None and payload_fp:
+        base = f"{base}\0{payload_fp}"
+    return hashlib.sha256(base.encode("utf-8")).hexdigest()[:32]
+
+
 def _tag_edge_observations(messages: list[MessageObservation]) -> None:
     """Mark Edge-browser sightings with edge.* source labels (same ranks as desktop)."""
     for obs in messages:
@@ -665,6 +686,17 @@ def _ingest_profile(
                     hist_ingest_recs, rank_plan, strict=True
                 ):
                     hist_seen = _ordered_seen_at(seen_at, dense_rank)
+                    # Stable across re-harvests of the same LevelDB generation so
+                    # observation runs merge without new µs watermarks (issue #29).
+                    hist_gen_id = _idb_record_generation_id(
+                        database=str(rec.database or ""),
+                        store=str(rec.store or ""),
+                        key=str(rec.key or ""),
+                        seq=int(rec.seq) if rec.seq is not None else idb_seq,
+                        payload_fp=(
+                            _state_sha(payload) if isinstance(payload, dict) else ""
+                        ),
+                    )
                     if kind == "message":
                         cid = payload.get("channel")
                         if not cid:
@@ -685,6 +717,7 @@ def _ingest_profile(
                             state_sha256="idb-historical",
                             seen_at=hist_seen,
                             hlc=hlc.now(),
+                            generation_id=hist_gen_id,
                         )
                         _bump(hist_source, messages=1)
                         ext = yield_extras.setdefault(hist_source, {})
@@ -783,6 +816,7 @@ def _ingest_profile(
                             hlc=hlc.now(),
                             commit=False,
                             record_thread_observations=(not known) or force_rederive,
+                            generation_id=hist_gen_id,
                         )
                         _bump(obs.source, messages=1)
                         ext = yield_extras.setdefault(obs.source, {})
