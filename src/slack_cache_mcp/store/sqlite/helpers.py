@@ -210,7 +210,7 @@ def _decode_ts_cursor(cursor: str) -> str:
     return ts
 
 def _raw_has_blocks_or_files(raw: str | dict[str, Any] | None) -> bool:
-    obj = raw if isinstance(raw, dict) else _loads_dict(raw)
+    obj = raw if isinstance(raw, dict) else (_loads_dict(raw) or {})
     files = obj.get("files")
     if isinstance(files, list) and any(isinstance(f, dict) and f.get("id") for f in files):
         return True
@@ -298,9 +298,20 @@ def _hlc_dominates(incoming: str, existing: str | None) -> bool:
     except ValueError:
         return incoming >= existing
 
-def _loads_dict(raw: str | None, *, default: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Parse JSON object text; return ``default`` or ``{}`` on failure / non-object."""
-    fallback = default if default is not None else {}
+_LOADS_DICT_UNSET: Any = object()
+
+
+def _loads_dict(
+    raw: str | None,
+    *,
+    default: dict[str, Any] | None | object = _LOADS_DICT_UNSET,
+) -> dict[str, Any] | None:
+    """Parse JSON object text.
+
+    Returns ``default`` (``{}`` when omitted) on missing / failure / non-object.
+    Pass ``default=None`` to distinguish parse failure from a valid empty ``{}``.
+    """
+    fallback: dict[str, Any] | None = {} if default is _LOADS_DICT_UNSET else default  # type: ignore[assignment]
     if not raw:
         return fallback
     try:
@@ -310,7 +321,7 @@ def _loads_dict(raw: str | None, *, default: dict[str, Any] | None = None) -> di
     return data if isinstance(data, dict) else fallback
 
 def _load_field_hlcs(raw: str | None) -> dict[str, str]:
-    data = _loads_dict(raw)
+    data = _loads_dict(raw) or {}
     return {
         key: value
         for key, value in data.items()

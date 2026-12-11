@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from slack_cache_mcp.store.sqlite.repo import (
     _REPAIR_HLC_KEY,
     _UNKNOWN_FIELD_HLC,
@@ -106,3 +109,169 @@ def test_loads_dict_tolerant() -> None:
     assert _loads_dict("not-json") == {}
     assert _loads_dict("[1]") == {}
     assert _loads_dict('{"a":1}') == {"a": 1}
+    # Empty object is valid — distinguish from parse failure via default=None.
+    assert _loads_dict("{}") == {}
+    assert _loads_dict("{}", default=None) == {}
+    assert _loads_dict(None, default=None) is None
+    assert _loads_dict("not-json", default=None) is None
+    assert _loads_dict("[1]", default=None) is None
+
+
+def test_delete_incomplete_outbox_preserves_malformed_and_non_objects(
+    tmp_path: Path,
+) -> None:
+    """SQL scrub must not abort on bad JSON or delete arrays/scalars (R1 #1)."""
+    from slack_cache_mcp.store.sqlite.repo import SqliteRepository
+
+    repo = SqliteRepository(tmp_path / "incomplete.db")
+    # Stub missing fields → deleted; malformed / non-object → kept.
+    for key, payload in (
+        ("C1|1.0|stub", '{"channel_id":"C1"}'),
+        ("C1|1.0|bad", "{not-json"),
+        ("C1|1.0|arr", "[1,2]"),
+        (
+            "C1|1.0|full",
+            json.dumps(
+                {
+                    "channel_id": "C1",
+                    "ts": "1.0",
+                    "text": "",
+                    "raw": {},
+                    "workspace_key": "W1",
+                    "content_sha256": "full",
+                }
+            ),
+        ),
+    ):
+        repo._conn.execute(  # noqa: SLF001
+            """
+            INSERT INTO change_log(
+              hlc, device_id, entity, entity_key, op, payload_json, payload_sha256
+            ) VALUES (?,?,?,?,?,?,?)
+            """,
+            ("1-0-dev1", "dev1", "message_version", key, "upsert", payload, key),
+        )
+    repo._conn.commit()  # noqa: SLF001
+    deleted = repo.delete_incomplete_local_message_outbox("dev1")
+    assert deleted == 1
+    keys = {
+        r["entity_key"]
+        for r in repo._conn.execute(  # noqa: SLF001
+            "SELECT entity_key FROM change_log WHERE entity='message_version'"
+        )
+    }
+    assert keys == {"C1|1.0|bad", "C1|1.0|arr", "C1|1.0|full"}
+    repo.close()
+
+
+def test_empty_raw_file_enrichment_folds(tmp_path: Path) -> None:
+    """Valid ``{}`` must fold into a filed enrichment (R1 #3)."""
+    from slack_cache_mcp.domain.models import Channel, MessageObservation, Workspace
+    from slack_cache_mcp.ingest.hashing import content_sha256
+    from slack_cache_mcp.store.sqlite.repo import SqliteRepository
+
+    repo = SqliteRepository(tmp_path / "empty_fold.db")
+    repo.upsert_device("dev1", "test")
+    repo.upsert_source("src1", "dev1", "desktop", "/tmp/x", None)
+    repo.begin_snapshot("snap1", "src1", "test")
+    repo.upsert_workspace(
+        Workspace(
+            workspace_key="W1",
+            team_id="T1",
+            enterprise_id=None,
+            name="n",
+            domain=None,
+            self_user_id=None,
+            self_is_guest=False,
+            raw={},
+        ),
+        "1-0-dev1",
+        "2026-01-01T00:00:00Z",
+        device_id="dev1",
+    )
+    repo.upsert_channel(
+        Channel(
+            channel_id="C1",
+            workspace_key="W1",
+            context_team_id=None,
+            name="c",
+            kind="public",
+            is_ext_shared=False,
+            is_archived=False,
+            is_member=True,
+            topic=None,
+            purpose=None,
+            im_user_id=None,
+            raw={},
+        ),
+        "1-0-dev1",
+        "2026-01-01T00:00:00Z",
+        device_id="dev1",
+    )
+    repo.finish_snapshot(
+        "snap1",
+        files_copied=0,
+        bytes_copied=0,
+        states_decoded=1,
+        decode_errors=0,
+        stats_json="{}",
+    )
+    empty_raw: dict = {}
+    filed_raw = {"files": [{"id": "F1"}]}
+    empty = MessageObservation(
+        channel_id="C1",
+        ts="1794000000.000100",
+        workspace_key="W1",
+        user_id=None,
+        thread_ts=None,
+        subtype=None,
+        text="",
+        search_text="",
+        content_sha256=content_sha256(empty_raw),
+        edited_ts=None,
+        is_deletion=False,
+        is_partial=False,
+        source="redux.messages",
+        source_rank=50,
+        raw=empty_raw,
+    )
+    filed = MessageObservation(
+        channel_id="C1",
+        ts="1794000000.000100",
+        workspace_key="W1",
+        user_id=None,
+        thread_ts=None,
+        subtype=None,
+        text="",
+        search_text="",
+        content_sha256=content_sha256(filed_raw),
+        edited_ts=None,
+        is_deletion=False,
+        is_partial=False,
+        source="redux.messages",
+        source_rank=50,
+        raw=filed_raw,
+    )
+    repo.ingest_observation(
+        empty,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at="2026-01-01T00:00:00.000000Z",
+        hlc="1-0-dev1",
+    )
+    repo.ingest_observation(
+        filed,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at="2026-01-01T01:00:00.000000Z",
+        hlc="1-1-dev1",
+    )
+    rows = repo._conn.execute(  # noqa: SLF001
+        "SELECT content_sha256, raw_json FROM message_versions WHERE channel_id='C1'"
+    ).fetchall()
+    assert len(rows) == 1
+    assert rows[0]["content_sha256"] == filed.content_sha256
+    assert "F1" in rows[0]["raw_json"]
+    repo.close()

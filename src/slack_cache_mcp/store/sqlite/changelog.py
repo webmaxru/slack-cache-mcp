@@ -520,12 +520,15 @@ class ChangelogMixin:
     def delete_incomplete_local_message_outbox(self, device_id: str) -> int:
         """Drop legacy stub message_version outbox rows missing full content fields."""
         # json_type is NULL only when the path is absent — matches ``"k" in payload``
-        # (including when the value is JSON null). One DELETE avoids loading ~all
-        # message_version payloads into Python on every backfill/rebuild.
+        # (including when the value is JSON null). Require json_valid + object so
+        # malformed JSON and arrays/scalars are preserved (not aborted / deleted).
+        # One DELETE avoids loading ~all message_version payloads into Python.
         cur = self._conn.execute(
             """
             DELETE FROM change_log
             WHERE device_id=? AND entity='message_version'
+              AND json_valid(payload_json)
+              AND json_type(payload_json) = 'object'
               AND (
                 json_type(payload_json, '$.text') IS NULL
                 OR json_type(payload_json, '$.raw') IS NULL
@@ -583,8 +586,11 @@ class ChangelogMixin:
             """,
             (device_id, entity, entity_key),
         ).fetchall()
-        payloads = [_loads_dict(row["payload_json"]) for row in rows]
-        payloads = [p for p in payloads if p]
+        payloads: list[dict[str, Any]] = []
+        for row in rows:
+            parsed = _loads_dict(row["payload_json"], default=None)
+            if parsed is not None:
+                payloads.append(parsed)
         return self._payloads_cover_fields(payloads, required)
 
     def backfill_outbox(self, *, device_id: str, hlc: str) -> dict[str, int]:
@@ -684,8 +690,8 @@ class ChangelogMixin:
             entity = str(row["entity"])
             entity_key = str(row["entity_key"])
             outbox_keys.add((entity, entity_key))
-            payload = _loads_dict(row["payload_json"])
-            if payload:
+            payload = _loads_dict(row["payload_json"], default=None)
+            if payload is not None:
                 outbox_payloads.setdefault((entity, entity_key), []).append(payload)
         for row in self._conn.execute(
             """
@@ -715,7 +721,7 @@ class ChangelogMixin:
                 domain=r["domain"],
                 self_user_id=r["self_user_id"],
                 self_is_guest=bool(r["self_is_guest"]),
-                raw=_loads_dict(r["raw_json"]),
+                raw=_loads_dict(r["raw_json"]) or {},
             )
             # Export only known clocks — never invent row HLC for unclocked fields.
             field_hlcs = {
@@ -804,7 +810,7 @@ class ChangelogMixin:
                 topic=r["topic"],
                 purpose=r["purpose"],
                 im_user_id=r["im_user_id"],
-                raw=_loads_dict(r["raw_json"]),
+                raw=_loads_dict(r["raw_json"]) or {},
             )
             field_hlcs = {
                 k: v
@@ -882,7 +888,7 @@ class ChangelogMixin:
                 is_ultra_restricted=bool(r["is_ultra_restricted"]),
                 is_external=bool(r["is_external"]),
                 tz=r["tz"],
-                raw=_loads_dict(r["raw_json"]),
+                raw=_loads_dict(r["raw_json"]) or {},
                 workspace_key=ws_keys[0] if ws_keys else None,
             )
             field_hlcs = {
@@ -926,7 +932,7 @@ class ChangelogMixin:
             if ("message_version", entity_key) in outbox_keys:
                 continue
             workspace_key = channel_primary_ws.get(str(r["channel_id"]), "unknown")
-            raw = _loads_dict(r["raw_json"])
+            raw = _loads_dict(r["raw_json"]) or {}
             payload = {
                 "channel_id": r["channel_id"],
                 "ts": r["ts"],
@@ -1031,23 +1037,28 @@ class ChangelogMixin:
         if not siblings:
             return
         # Prefetch tip payloads for all siblings (avoids N+1 tip lookups).
+        # Latest row per key only — salted watermark history can be large.
         entity_keys = [f"{channel_id}|{ts}|{sib['content_sha256']}" for sib in siblings]
         tip_by_key: dict[str, dict[str, Any]] = {}
         placeholders = ",".join("?" for _ in entity_keys)
         tip_rows = self._conn.execute(
             f"""
-            SELECT entity_key, payload_json, seq FROM change_log
-            WHERE device_id=? AND entity='message_version'
-              AND entity_key IN ({placeholders})
-            ORDER BY seq DESC
+            SELECT c.entity_key, c.payload_json, c.seq
+            FROM change_log c
+            INNER JOIN (
+              SELECT entity_key, MAX(seq) AS max_seq
+              FROM change_log
+              WHERE device_id=? AND entity='message_version'
+                AND entity_key IN ({placeholders})
+              GROUP BY entity_key
+            ) latest
+              ON c.entity_key = latest.entity_key AND c.seq = latest.max_seq
+            WHERE c.device_id=? AND c.entity='message_version'
             """,
-            (device_id, *entity_keys),
+            (device_id, *entity_keys, device_id),
         ).fetchall()
         for tip in tip_rows:
-            key = str(tip["entity_key"])
-            if key in tip_by_key:
-                continue  # first row per key is highest seq
-            tip_by_key[key] = _loads_dict(tip["payload_json"])
+            tip_by_key[str(tip["entity_key"])] = _loads_dict(tip["payload_json"]) or {}
         for sib in siblings:
             sha = str(sib["content_sha256"])
             # Prefer live sighting watermark over MV.last_seen which may still
@@ -1087,7 +1098,7 @@ class ChangelogMixin:
             # Do not export a corrective that is still purely historical.
             if "historical" in wm_source:
                 continue
-            raw = _loads_dict(sib["raw_json"])
+            raw = _loads_dict(sib["raw_json"]) or {}
             # Prefer persisted version users (incl. explicit empty) over a
             # stale outbox tip list that may predate a peer reply-meta update
             # (R13 #1).
@@ -1190,7 +1201,7 @@ class ChangelogMixin:
                         else None
                     )
 
-                tip_payload = _loads_dict(latest_row["payload_json"])
+                tip_payload = _loads_dict(latest_row["payload_json"]) or {}
                 latest_id = _row_id_from_payload_json(latest_row["payload_json"])
 
                 def _id_core(d: dict[str, Any] | None) -> dict[str, Any] | None:

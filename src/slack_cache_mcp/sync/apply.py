@@ -174,7 +174,7 @@ def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> b
     if isinstance(incoming_users, list) and (
         incoming_users or incoming_rc is not None or incoming_lr is not None
     ):
-        local_raw = _loads_dict(row["raw_json"])
+        local_raw = _loads_dict(row["raw_json"]) or {}
         local_users = (
             list(local_raw["reply_users"])
             if isinstance(local_raw.get("reply_users"), list)
@@ -898,7 +898,7 @@ def _apply_channel(
         prev_assoc and _hlc_dominates(prev_assoc, hlc)
     )
     if do_reset and existing is not None and existing["updated_hlc"]:
-        existing_raw = _loads_dict(existing["raw_json"])
+        existing_raw = _loads_dict(existing["raw_json"]) or {}
         existing_stub = bool(
             existing_raw.get("isNonExistent") or existing_raw.get("is_non_existent")
         )

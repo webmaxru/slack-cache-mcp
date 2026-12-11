@@ -336,7 +336,7 @@ class DirectoryMixin:
                 effective_fill_nulls=effective_fill_nulls,
             )
             if force_fields and not effective_fill_nulls and not row_wins:
-                existing_raw = _loads_dict(existing["raw_json"])
+                existing_raw = _loads_dict(existing["raw_json"]) or {}
                 if existing_raw.get("isNonExistent") or existing_raw.get(
                     "is_non_existent"
                 ):

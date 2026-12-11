@@ -2062,8 +2062,9 @@ class MessagesMixin:
             unfiled_match: sqlite3.Row | None = None
             filed_matches: list[sqlite3.Row] = []
             for er in existing_rows:
-                er_raw = _loads_dict(er["raw_json"])
-                if not er_raw:
+                # default=None: valid empty ``{}`` must participate in fold matching.
+                er_raw = _loads_dict(er["raw_json"], default=None)
+                if er_raw is None:
                     continue
                 if _base_sha256(er_raw) != obs_base:
                     continue
@@ -2083,9 +2084,9 @@ class MessagesMixin:
                 # resurrect stale reply_users over the accepted list (R21 #3).
                 fold_raw = raw
                 if presence_only or not apply_reply_pair:
-                    prior_raw = _loads_dict(unfiled_match["raw_json"])
+                    prior_raw = _loads_dict(unfiled_match["raw_json"], default=None)
                     if (
-                        prior_raw
+                        prior_raw is not None
                         and isinstance(obs.raw, dict)
                         and isinstance(prior_raw.get("reply_users"), list)
                     ):
@@ -2416,8 +2417,8 @@ class MessagesMixin:
                     quality_upgrade = True
                 if bool(prior_quality["is_partial"]) and not bool(obs.is_partial):
                     quality_upgrade = True
-                stored_raw = _loads_dict(prior_quality["raw_json"])
-                if stored_raw and isinstance(obs.raw, dict):
+                stored_raw = _loads_dict(prior_quality["raw_json"], default=None)
+                if stored_raw is not None and isinstance(obs.raw, dict):
                     # Same shapes as fold (`files`/`file`/`file_id`/`file_ids`) (R21 #4).
                     if set(_msg_file_ids(obs.raw)) - set(_msg_file_ids(stored_raw)):
                         quality_upgrade = True
@@ -2429,7 +2430,7 @@ class MessagesMixin:
             # attachment upgrades. Canonical payload identity strips volatile
             # watermarks so idle cycles with unchanged content insert 0 rows.
             if folded_row is not None:
-                folded_raw = _loads_dict(folded_row["raw_json"])
+                folded_raw = _loads_dict(folded_row["raw_json"]) or {}
                 # Emit reply pair as a unit only when count/tip are supplied.
                 # Users-only updates keep the stored pair and refresh users (R5).
                 obs_has_reply_pair = not skip_reply_meta and (
@@ -2527,8 +2528,10 @@ class MessagesMixin:
                     (obs.channel_id, obs.ts, target_sha),
                 ).fetchone()
                 if stored is not None:
-                    stored_raw = _loads_dict(stored["raw_json"])
-                    if not stored_raw:
+                    # default=None: retain valid empty ``{}`` (hash-excluded meta
+                    # must not invent a new outbox identity from obs.raw).
+                    stored_raw = _loads_dict(stored["raw_json"], default=None)
+                    if stored_raw is None:
                         stored_raw = obs.raw if isinstance(obs.raw, dict) else {}
                     # Keep stored quality fields; emit pair only when supplied.
                     # Users-only updates preserve the stored count/tip (R5).
@@ -2843,7 +2846,7 @@ class MessagesMixin:
         bot_id: str | None = None
         username: str | None = None
         content_kind: str | None = None
-        raw_obj: dict[str, Any] = _loads_dict(raw_by_sha.get(chosen.content_sha256))
+        raw_obj: dict[str, Any] = _loads_dict(raw_by_sha.get(chosen.content_sha256)) or {}
         try:
             from slack_cache_mcp.ingest.hashing import (
                 content_kind_from_message,
