@@ -250,6 +250,59 @@ def test_scan_null_key_treated_as_keyless(tmp_path: Path) -> None:
     assert all(r.identity_key is None for r in rows)
 
 
+def test_scan_surrogate_pk_still_exposes_logical_key(tmp_path: Path) -> None:
+    """id INTEGER PK + separate key TEXT keeps syncer.* logical (#29 R13)."""
+    mirror = tmp_path / "mirror"
+    idb = mirror / "IndexedDB"
+    idb.mkdir(parents=True)
+    db_path = idb / "synth.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, key TEXT, value BLOB)"
+    )
+    conn.execute(
+        "INSERT INTO docs(id, key, value) VALUES (?, ?, ?)",
+        (1, "syncer.Document/D123", b"garbage"),
+    )
+    conn.commit()
+    conn.close()
+
+    backend = SqliteIdbBackend(mirror)
+    rows = [r for r in backend.iter_records() if r.store == "docs"]
+    assert len(rows) == 1
+    assert rows[0].key == "syncer.Document/D123"
+    assert rows[0].identity_key == _encode_idb_record_key([1])
+
+
+def test_scan_partial_null_composite_pk_is_keyless_identity(tmp_path: Path) -> None:
+    """Any NULL in a composite PK → no identity_key (#29 R13)."""
+    mirror = tmp_path / "mirror"
+    idb = mirror / "IndexedDB"
+    idb.mkdir(parents=True)
+    db_path = idb / "synth.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE msgs("
+        "object_store_id INTEGER, key TEXT, value BLOB, "
+        "PRIMARY KEY(object_store_id, key))"
+    )
+    conn.execute(
+        "INSERT INTO msgs(object_store_id, key, value) VALUES (?, ?, ?)",
+        (1, None, b"garbage-a"),
+    )
+    conn.execute(
+        "INSERT INTO msgs(object_store_id, key, value) VALUES (?, ?, ?)",
+        (1, None, b"garbage-b"),
+    )
+    conn.commit()
+    conn.close()
+
+    backend = SqliteIdbBackend(mirror)
+    rows = [r for r in backend.iter_records() if r.store == "msgs"]
+    assert len(rows) == 2
+    assert all(r.identity_key is None for r in rows)
+
+
 def test_scan_without_rowid_falls_back_to_values(tmp_path: Path) -> None:
     """WITHOUT ROWID tables still yield values (no silent drop) (#29 R9)."""
     mirror = tmp_path / "mirror"

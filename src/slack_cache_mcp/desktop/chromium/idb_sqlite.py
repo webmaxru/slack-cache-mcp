@@ -208,6 +208,13 @@ class SqliteIdbBackend:
                     if pref in cols_by_lower:
                         key_cols = [cols_by_lower[pref]]
                         break
+            # Logical Slack/IDB key column (canvas syncer.*) — may sit outside
+            # the declared PRIMARY KEY (e.g. id INTEGER PK + key TEXT).
+            logical_col: str | None = None
+            for pref in ("key", "key_data"):
+                if pref in cols_by_lower:
+                    logical_col = cols_by_lower[pref]
+                    break
             # Intentionally ignore lone object_store_id (not a record key).
             if not blob_cols:
                 continue
@@ -222,7 +229,14 @@ class SqliteIdbBackend:
                     q_keys = []
                     break
                 q_keys.append(qk)
-            select_cols = [*q_keys, q_blob]
+            logical_idx: int | None = None
+            select_cols = list(q_keys)
+            if logical_col is not None and logical_col not in key_cols:
+                q_logical = _safe_column(logical_col, allowed)
+                if q_logical is not None:
+                    logical_idx = len(select_cols)
+                    select_cols.append(q_logical)
+            select_cols.append(q_blob)
             blob_idx = len(select_cols) - 1
             sql = (
                 f"SELECT {', '.join(select_cols)} FROM {qtable} LIMIT {_MAX_ROWS_PER_TABLE}"
@@ -232,7 +246,7 @@ class SqliteIdbBackend:
             except sqlite3.Error:
                 # WITHOUT ROWID / odd schemas: still harvest values with empty keys
                 # rather than silently dropping the table (Copilot R8/R9).
-                if q_keys:
+                if q_keys or logical_idx is not None:
                     try:
                         cur = conn.execute(
                             f"SELECT {q_blob} FROM {qtable} LIMIT {_MAX_ROWS_PER_TABLE}"
@@ -240,18 +254,36 @@ class SqliteIdbBackend:
                     except sqlite3.Error:
                         continue
                     q_keys = []
+                    logical_idx = None
                     blob_idx = 0
                 else:
                     continue
             for row in cur:
                 raw_val = row[blob_idx]
                 identity_key: str | None = None
+                key_s = ""
+                logical_val: Any = None
+                if logical_idx is not None:
+                    logical_val = row[logical_idx]
+                elif q_keys and key_cols:
+                    for col_name, val in zip(
+                        key_cols, [row[i] for i in range(len(q_keys))], strict=True
+                    ):
+                        if str(col_name).lower() in {"key", "key_data"}:
+                            logical_val = val
+                            break
+                if isinstance(logical_val, str):
+                    key_s = logical_val
+                elif logical_val is not None and not q_keys:
+                    key_s = str(logical_val)
+
                 if q_keys:
                     parts = [row[i] for i in range(len(q_keys))]
-                    # NULL-only keys are ambiguous / non-unique — treat as
-                    # keyless so payload-scoped slots apply (Copilot R12).
-                    if all(p is None for p in parts):
-                        key_s = ""
+                    # Any NULL in a PK makes SQLite allow duplicates — treat as
+                    # keyless for generation identity (Copilot R12/R13).
+                    if any(p is None for p in parts):
+                        if not key_s and len(parts) == 1 and isinstance(parts[0], str):
+                            key_s = parts[0]
                     else:
                         try:
                             identity_key = _encode_idb_record_key(parts)
@@ -260,7 +292,7 @@ class SqliteIdbBackend:
                             yield IdbRecord(
                                 database=db_name,
                                 store=table,
-                                key="",
+                                key=key_s,
                                 value=None,
                                 seq=None,
                                 state="live",
@@ -268,25 +300,13 @@ class SqliteIdbBackend:
                                 error=f"key-encode:{type(exc).__name__}: {exc}",
                             )
                             continue
-                        # Logical key for canvas/syncer: prefer a string
-                        # key/key_data column even inside a composite PK.
-                        logical: str | None = None
-                        for col_name, val in zip(key_cols, parts, strict=True):
-                            if str(col_name).lower() in {"key", "key_data"} and isinstance(
-                                val, str
-                            ):
-                                logical = val
-                                break
-                        if logical is not None:
-                            key_s = logical
-                        elif len(parts) == 1 and isinstance(parts[0], str):
-                            key_s = parts[0]
-                        elif len(parts) == 1:
-                            key_s = str(parts[0])
-                        else:
-                            key_s = identity_key
-                else:
-                    key_s = ""
+                        if not key_s:
+                            if len(parts) == 1 and isinstance(parts[0], str):
+                                key_s = parts[0]
+                            elif len(parts) == 1:
+                                key_s = str(parts[0])
+                            else:
+                                key_s = identity_key
                 decoded: Any | None = None
                 err: str | None = None
                 if isinstance(raw_val, (bytes, memoryview)):
