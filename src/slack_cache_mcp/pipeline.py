@@ -207,19 +207,21 @@ def _idb_record_generation_id(
     seq: int | None,
     payload_fp: str = "",
     source_id: str = "",
+    seqless_epoch: int = 0,
 ) -> str:
     """Stable identity for one IndexedDB value generation (issue #29).
 
     LevelDB ``seq`` uniquely identifies a generation of a key. ``source_id``
     scopes the id to a Slack profile/device so independent caches that happen
     to share database/store/key/seq do not collide. When ``seq`` is missing
-    (SQLite IDB / sidecars), ``payload_fp`` salts the id so distinct values
-    diverge — callers must pass ``seq=None`` (not ``0``) in that case.
+    (SQLite IDB / sidecars), ``payload_fp`` plus ``seqless_epoch`` salt the id
+    so A→B→A across snapshots stays distinct while idle re-harvests of the
+    tip payload reuse the same epoch (callers must pass ``seq=None``, not ``0``).
     """
     seq_part = str(int(seq)) if seq is not None else "none"
     base = f"{source_id}\0{database}\0{store}\0{key}\0{seq_part}"
     if seq is None:
-        base = f"{base}\0{payload_fp}"
+        base = f"{base}\0{payload_fp}\0epoch:{int(seqless_epoch)}"
     return hashlib.sha256(base.encode("utf-8")).hexdigest()[:32]
 
 
@@ -684,6 +686,10 @@ def _ingest_profile(
                     [(seq, kind) for seq, kind, _rec, _payload in hist_ingest_recs]
                 )
                 force_rederive = repo.get_meta("issue23_needs_observation_rederive") == "1"
+                # Seq-less tip payload → epoch map (issue #29 Copilot R3 #1).
+                # Advance epoch only when the tip payload for a key changes so
+                # cross-snapshot A→B→A stays distinct; idle re-harvests reuse.
+                seqless_epochs_dirty: dict[str, tuple[str, int]] = {}
 
                 for (idb_seq, kind, rec, payload), (_seq, _kind, dense_rank) in zip(
                     hist_ingest_recs, rank_plan, strict=True
@@ -691,16 +697,34 @@ def _ingest_profile(
                     hist_seen = _ordered_seen_at(seen_at, dense_rank)
                     # Stable across re-harvests of the same LevelDB generation so
                     # observation runs merge without new µs watermarks (issue #29).
-                    # Pass seq=None (not 0) when missing so payload_fp salts.
+                    # Pass seq=None (not 0) when missing so payload_fp + epoch salt.
+                    payload_fp = (
+                        _state_sha(payload) if isinstance(payload, dict) else ""
+                    )
+                    rec_seq = int(rec.seq) if rec.seq is not None else None
+                    seqless_epoch = 0
+                    if rec_seq is None:
+                        sk = (
+                            f"{rec.database or ''}\0{rec.store or ''}\0{rec.key or ''}"
+                        )
+                        tip_meta = f"idb_seqless_tip:{source_id}:{sk}"
+                        epoch_meta = f"idb_seqless_epoch:{source_id}:{sk}"
+                        if sk in seqless_epochs_dirty:
+                            tip_fp, seqless_epoch = seqless_epochs_dirty[sk]
+                        else:
+                            tip_fp = repo.get_meta(tip_meta) or ""
+                            seqless_epoch = int(repo.get_meta(epoch_meta) or "0")
+                        if tip_fp and tip_fp != payload_fp:
+                            seqless_epoch += 1
+                        seqless_epochs_dirty[sk] = (payload_fp, seqless_epoch)
                     hist_gen_id = _idb_record_generation_id(
                         database=str(rec.database or ""),
                         store=str(rec.store or ""),
                         key=str(rec.key or ""),
-                        seq=int(rec.seq) if rec.seq is not None else None,
-                        payload_fp=(
-                            _state_sha(payload) if isinstance(payload, dict) else ""
-                        ),
+                        seq=rec_seq,
+                        payload_fp=payload_fp,
                         source_id=source_id,
+                        seqless_epoch=seqless_epoch,
                     )
                     if kind == "message":
                         cid = payload.get("channel")
@@ -842,6 +866,12 @@ def _ingest_profile(
                     for doc in canvas.extract_from_idb_records(rows, database=db_name):
                         repo.upsert_canvas(doc, seen_at)
                         _bump("canvas", canvases=1)
+
+                # Persist seq-less tip/epoch after the harvest so A→B→A across
+                # snapshots advances exactly once per tip change (issue #29 R3).
+                for sk, (tip_fp, epoch) in seqless_epochs_dirty.items():
+                    repo.set_meta(f"idb_seqless_tip:{source_id}:{sk}", tip_fp)
+                    repo.set_meta(f"idb_seqless_epoch:{source_id}:{sk}", str(epoch))
 
                 # Keep messages and errors on the same canonical historical bucket
                 # so yield reports don't split 0-message error buckets from message rows.

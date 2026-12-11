@@ -460,6 +460,84 @@ def test_adjacent_null_gen_not_claimed_by_incoming_generation(
     repo.close()
 
 
+def test_covering_null_gen_not_claimed_by_incoming_generation(
+    tmp_path: Path,
+) -> None:
+    """Covering same-sig NULL-gen must not be stamped (Copilot R3 #2)."""
+    repo = SqliteRepository(tmp_path / "cover-null.db")
+    _setup(repo)
+    tts = "280.000001"
+    stamp = "2026-12-01T01:00:00.000001Z"
+    repo._upsert_thread_reply_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        seen_at=stamp,
+        reply_count=3,
+        latest_reply="10.0",
+        reply_users=None,
+        source="idb.leveldb.historical",
+        hlc="1-0-dev1",
+    )
+    repo._upsert_thread_reply_observation(  # noqa: SLF001
+        channel_id="C09J9G50PSQ",
+        thread_ts=tts,
+        seen_at=stamp,
+        reply_count=3,
+        latest_reply="10.0",
+        reply_users=None,
+        source="idb.leveldb.historical",
+        hlc="2-0-dev1",
+        generation_id="gen-cover-claim-0000000000001",
+    )
+    runs = _obs_runs(repo, tts)
+    assert len(runs) == 2
+    assert runs[0][2] is None
+    assert runs[1][2] == "gen-cover-claim-0000000000001"
+    repo.close()
+
+
+def test_seqless_epoch_distinguishes_cross_snapshot_aba() -> None:
+    """Seq-less A→B→A across snapshots gets distinct gens (Copilot R3 #1)."""
+    a0 = _idb_record_generation_id(
+        database="redux",
+        store="state",
+        key="k1",
+        seq=None,
+        payload_fp="AAA",
+        source_id="src",
+        seqless_epoch=0,
+    )
+    b1 = _idb_record_generation_id(
+        database="redux",
+        store="state",
+        key="k1",
+        seq=None,
+        payload_fp="BBB",
+        source_id="src",
+        seqless_epoch=1,
+    )
+    a2 = _idb_record_generation_id(
+        database="redux",
+        store="state",
+        key="k1",
+        seq=None,
+        payload_fp="AAA",
+        source_id="src",
+        seqless_epoch=2,
+    )
+    a2_again = _idb_record_generation_id(
+        database="redux",
+        store="state",
+        key="k1",
+        seq=None,
+        payload_fp="AAA",
+        source_id="src",
+        seqless_epoch=2,
+    )
+    assert len({a0, b1, a2}) == 3
+    assert a2 == a2_again
+
+
 def test_ingest_observation_plumbs_generation_id(tmp_path: Path) -> None:
     """ingest_observation forwards generation_id into thread_observations."""
     from slack_cache_mcp.domain.models import MessageObservation

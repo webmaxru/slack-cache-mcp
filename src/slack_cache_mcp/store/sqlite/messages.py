@@ -671,13 +671,11 @@ class MessagesMixin:
                 r_ls = str(r["last_seen"] or r_oa)
                 r_sg = max(1, int(r["sightings"] or 1))
                 r_gen = _gen_key(r)
-                # Distinct non-null generation ids must never collapse even when
-                # signatures match (issue #29 Copilot R1 #4).
-                incompatible_gen = (
-                    keeper is not None
-                    and keeper["gen"] is not None
-                    and r_gen is not None
-                    and keeper["gen"] != r_gen
+                # Distinct generation identities must never collapse — including
+                # generated vs NULL-legacy neighbours (issue #29 Copilot R3 #3).
+                incompatible_gen = keeper is not None and (
+                    (keeper["gen"] is not None and r_gen is not None and keeper["gen"] != r_gen)
+                    or ((keeper["gen"] is None) != (r_gen is None))
                 )
                 if keeper is None or r_sig != keeper["sig"] or incompatible_gen:
                     _flush(keeper)
@@ -858,10 +856,12 @@ class MessagesMixin:
             cov_sig = _row_sig(covering)
             cov_oa = str(covering["observed_at"])
             cov_gen = str(covering["generation_id"] or "") or None
-            # Distinct non-null generations must not absorb or split each other's
-            # time window — insert with PK uniquify instead (issue #29 R2 #1).
+            # Distinct generation identities must not absorb or split each
+            # other's time window — including when the covering row is a
+            # NULL-generation legacy run (issue #29 R2 #1 / R3 #2).
             distinct_gen_cover = bool(
-                generation_id and cov_gen and cov_gen != generation_id
+                generation_id
+                and (cov_gen is None or cov_gen != generation_id)
             )
             if not distinct_gen_cover and cov_sig == sig:
                 _ensure_run_seeded(covering)
