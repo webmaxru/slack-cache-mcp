@@ -117,6 +117,95 @@ def test_loads_dict_tolerant() -> None:
     assert _loads_dict("[1]", default=None) is None
 
 
+def test_delete_incomplete_outbox_closes_noop_txn(tmp_path: Path) -> None:
+    """No-op scrub must not leave a write txn open (R2 #1)."""
+    from slack_cache_mcp.store.sqlite.repo import SqliteRepository
+
+    repo = SqliteRepository(tmp_path / "noop_txn.db")
+    assert not repo._conn.in_transaction  # noqa: SLF001
+    assert repo.delete_incomplete_local_message_outbox("dev1") == 0
+    assert not repo._conn.in_transaction  # noqa: SLF001
+    # Subsequent writer must succeed.
+    repo._conn.execute("BEGIN IMMEDIATE")  # noqa: SLF001
+    repo._conn.rollback()  # noqa: SLF001
+    repo.close()
+
+
+def test_backfill_alias_prefetch_name_order(tmp_path: Path) -> None:
+    """Bulk alias prefetch must export name order, not insertion order (R2 #2)."""
+    from slack_cache_mcp.domain.models import Channel, Workspace
+    from slack_cache_mcp.store.sqlite.repo import SqliteRepository
+
+    repo = SqliteRepository(tmp_path / "alias_order.db")
+    repo.upsert_workspace(
+        Workspace(
+            workspace_key="W1",
+            team_id="T1",
+            enterprise_id=None,
+            name="n",
+            domain=None,
+            self_user_id=None,
+            self_is_guest=False,
+            raw={},
+        ),
+        "1-0-dev1",
+        "2026-01-01T00:00:00Z",
+        device_id="dev1",
+        write_change_log=False,
+    )
+    repo.upsert_channel(
+        Channel(
+            channel_id="C1",
+            workspace_key="W1",
+            context_team_id=None,
+            name="zeta",
+            kind="public",
+            is_ext_shared=False,
+            is_archived=False,
+            is_member=True,
+            topic=None,
+            purpose=None,
+            im_user_id=None,
+            raw={},
+        ),
+        "1-0-dev1",
+        "2026-01-01T00:00:00Z",
+        device_id="dev1",
+        write_change_log=False,
+    )
+    # Insert aliases out of name order (zeta then alpha).
+    repo._conn.execute(  # noqa: SLF001
+        "INSERT OR IGNORE INTO channel_aliases(channel_id, name, first_seen) VALUES (?,?,?)",
+        ("C1", "zeta", "2026-01-01T00:00:00Z"),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "INSERT OR IGNORE INTO channel_aliases(channel_id, name, first_seen) VALUES (?,?,?)",
+        ("C1", "alpha", "2026-01-02T00:00:00Z"),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    # Clear any prior channel outbox so backfill emits.
+    repo._conn.execute(  # noqa: SLF001
+        "DELETE FROM change_log WHERE device_id=? AND entity='channel'",
+        ("dev1",),
+    )
+    repo._conn.commit()  # noqa: SLF001
+    counts = repo.backfill_outbox(device_id="dev1", hlc="2-0-dev1")
+    assert counts["channels"] >= 1
+    tip = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT payload_json FROM change_log
+        WHERE device_id=? AND entity='channel' AND entity_key='C1'
+        ORDER BY seq DESC LIMIT 1
+        """,
+        ("dev1",),
+    ).fetchone()
+    assert tip is not None
+    payload = json.loads(tip["payload_json"])
+    assert payload["aliases"] == ["alpha", "zeta"]
+    assert [a["name"] for a in payload["alias_records"]] == ["alpha", "zeta"]
+    repo.close()
+
+
 def test_delete_incomplete_outbox_preserves_malformed_and_non_objects(
     tmp_path: Path,
 ) -> None:

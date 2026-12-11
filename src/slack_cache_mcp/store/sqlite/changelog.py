@@ -523,6 +523,9 @@ class ChangelogMixin:
         # (including when the value is JSON null). Require json_valid + object so
         # malformed JSON and arrays/scalars are preserved (not aborted / deleted).
         # One DELETE avoids loading ~all message_version payloads into Python.
+        # DELETE always opens a write txn; close it on the no-op path when we
+        # started it, so a covered backfill cannot leave the writer lock held.
+        started_here = not self._conn.in_transaction
         cur = self._conn.execute(
             """
             DELETE FROM change_log
@@ -540,6 +543,8 @@ class ChangelogMixin:
         deleted = int(cur.rowcount or 0)
         if deleted:
             self._conn.commit()
+        elif started_here and self._conn.in_transaction:
+            self._conn.rollback()
         return deleted
 
     def _has_entity_outbox(self, device_id: str, entity: str, entity_key: str) -> bool:
@@ -654,21 +659,32 @@ class ChangelogMixin:
             return str(value) if value else fallback
 
         # Prefetch associations + directory outbox payloads once (avoid N+1 scans).
+        # ORDER BY keeps alias/workspace lists name-stable for canonical identity
+        # (insertion order would spuriously rehash unchanged directory facts).
         channel_ws: dict[str, list[str]] = {}
         for row in self._conn.execute(
-            "SELECT channel_id, workspace_key FROM channel_workspaces"
+            """
+            SELECT channel_id, workspace_key FROM channel_workspaces
+            ORDER BY channel_id, workspace_key
+            """
         ).fetchall():
             channel_ws.setdefault(str(row["channel_id"]), []).append(str(row["workspace_key"]))
         channel_aliases: dict[str, list[dict[str, Any]]] = {}
         for row in self._conn.execute(
-            "SELECT channel_id, name, first_seen FROM channel_aliases"
+            """
+            SELECT channel_id, name, first_seen FROM channel_aliases
+            ORDER BY channel_id, name
+            """
         ).fetchall():
             channel_aliases.setdefault(str(row["channel_id"]), []).append(
                 {"name": row["name"], "first_seen": row["first_seen"]}
             )
         user_ws: dict[str, list[str]] = {}
         for row in self._conn.execute(
-            "SELECT user_id, workspace_key FROM user_workspaces"
+            """
+            SELECT user_id, workspace_key FROM user_workspaces
+            ORDER BY user_id, workspace_key
+            """
         ).fetchall():
             user_ws.setdefault(str(row["user_id"]), []).append(str(row["workspace_key"]))
         channel_primary_ws = {
