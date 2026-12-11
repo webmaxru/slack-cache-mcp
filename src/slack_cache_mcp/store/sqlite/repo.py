@@ -5494,9 +5494,10 @@ class SqliteRepository:
             if latest_row is not None:
                 clean_id = _canonical_identity(clean)
 
-                def _row_id(row: Any) -> dict[str, Any] | None:
+                def _row_id_from_payload_json(raw: str | None) -> dict[str, Any] | None:
+                    # Preserve prior semantics: corrupt JSON → None (not {}).
                     try:
-                        payload = json.loads(row["payload_json"] or "{}")
+                        payload = json.loads(raw or "{}")
                     except (TypeError, json.JSONDecodeError):
                         return None
                     return (
@@ -5505,7 +5506,8 @@ class SqliteRepository:
                         else None
                     )
 
-                latest_id = _row_id(latest_row)
+                tip_payload = _loads_dict(latest_row["payload_json"])
+                latest_id = _row_id_from_payload_json(latest_row["payload_json"])
 
                 def _id_core(d: dict[str, Any] | None) -> dict[str, Any] | None:
                     if d is None:
@@ -5522,17 +5524,7 @@ class SqliteRepository:
                     and bool(latest_id.get("reply_observation"))
                     and not bool(clean_id.get("reply_observation"))
                 ):
-                    try:
-                        tip_payload = json.loads(
-                            latest_row["payload_json"] or "{}"
-                        )
-                    except (TypeError, json.JSONDecodeError):
-                        tip_payload = {}
-                    tip_roa = (
-                        str(tip_payload.get("reply_observed_at") or "")
-                        if isinstance(tip_payload, dict)
-                        else ""
-                    )
+                    tip_roa = str(tip_payload.get("reply_observed_at") or "")
                     if tip_roa:
                         clean = dict(clean)
                         clean["reply_observed_at"] = tip_roa
@@ -5586,17 +5578,7 @@ class SqliteRepository:
                         # version loses locally — a third device may still need
                         # the advance to beat its own rival (R13 #3 / R14 #3).
                         # Idle same-watermark restamps stay suppressed.
-                        try:
-                            tip_payload = json.loads(
-                                latest_row["payload_json"] or "{}"
-                            )
-                        except (TypeError, json.JSONDecodeError):
-                            tip_payload = {}
-                        old_ls = (
-                            str(tip_payload.get("last_seen") or "")
-                            if isinstance(tip_payload, dict)
-                            else ""
-                        )
+                        old_ls = str(tip_payload.get("last_seen") or "")
                         if old_ls and incoming_ls <= old_ls:
                             return False
                         sha = hashlib.sha256(
@@ -5621,7 +5603,7 @@ class SqliteRepository:
                     is_historical = "historical" in src
                     hist_mv_aba = entity == "message_version" and is_historical
                     for row in hist:
-                        rid = _row_id(row)
+                        rid = _row_id_from_payload_json(row["payload_json"])
                         if rid is None:
                             continue
                         if rid == clean_id:
