@@ -121,11 +121,13 @@ WHERE o.source NOT IN ('captured_floor','recovered_backup') AND o.source NOT LIK
 """
 
 
-def test_schema_version_is_10(tmp_path: Path) -> None:
-    repo = SqliteRepository(tmp_path / "v10.db")
-    assert SCHEMA_VERSION == "10"
-    assert repo.get_meta("schema_version") == "10"
+def test_schema_version_is_11(tmp_path: Path) -> None:
+    """Fresh archive lands on schema v11; v10 migration markers still set."""
+    repo = SqliteRepository(tmp_path / "v11.db")
+    assert SCHEMA_VERSION == "11"
+    assert repo.get_meta("schema_version") == "11"
     assert repo.get_meta("issue23_observation_integrity_v10") == "1"
+    assert repo.get_meta("issue25_observation_integrity_v11") == "1"
     cols = {
         r[1] for r in repo._conn.execute("PRAGMA table_info(messages)").fetchall()  # noqa: SLF001
     }
@@ -524,7 +526,8 @@ def test_p1_1_merge_sigs_rejects_partial_cross_fill(tmp_path: Path) -> None:
     repo.close()
 
 
-def test_p2_3_rejects_captured_count_leak_under_raw_source(tmp_path: Path) -> None:
+def test_p2_3_keeps_older_pair_despite_newer_higher_count(tmp_path: Path) -> None:
+    """Older (rc, tip) with rc==captured is history, not floor leakage (issue #25 R7)."""
     repo = SqliteRepository(tmp_path / "p23.db")
     _setup(repo)
     tts = "1795715125.355459"
@@ -554,8 +557,7 @@ def test_p2_3_rejects_captured_count_leak_under_raw_source(tmp_path: Path) -> No
             seen_at="2026-12-06T17:01:00Z",
             hlc=f"1000-{i + 1}-dev1",
         )
-    # Attempt to write a raw observation with rc == replies_captured (5) while
-    # a higher decoded count (10) already exists — must be skipped.
+    # Older pair with rc==captured must be kept even when a higher newer tip exists.
     repo._upsert_thread_reply_observation(  # noqa: SLF001
         channel_id="C09J9G50PSQ",
         thread_ts=tts,
@@ -566,7 +568,7 @@ def test_p2_3_rejects_captured_count_leak_under_raw_source(tmp_path: Path) -> No
         source="redux.messages",
         hlc="2000-0-dev1",
     )
-    leaked = repo._conn.execute(  # noqa: SLF001
+    kept = repo._conn.execute(  # noqa: SLF001
         """
         SELECT 1 FROM thread_observations
         WHERE channel_id=? AND thread_ts=? AND source='redux.messages'
@@ -574,7 +576,7 @@ def test_p2_3_rejects_captured_count_leak_under_raw_source(tmp_path: Path) -> No
         """,
         ("C09J9G50PSQ", tts),
     ).fetchone()
-    assert leaked is None
+    assert kept is not None
     repo.close()
 
 

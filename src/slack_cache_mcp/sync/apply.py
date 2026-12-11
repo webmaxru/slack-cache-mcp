@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+from dataclasses import replace
 from typing import Any
 
 from slack_cache_mcp.desktop.sanitize import sanitize
@@ -87,6 +88,242 @@ def _translate_sighting_payload(
     return out
 
 
+def _ensure_peer_source(repo: SqliteRepository, device_id: str) -> None:
+    """Register a peer device in ``sources`` when missing (issue #25 P1-2)."""
+    if not device_id:
+        return
+    existing = repo._conn.execute(  # noqa: SLF001
+        "SELECT 1 FROM sources WHERE device_id=? LIMIT 1",
+        (device_id,),
+    ).fetchone()
+    if existing is not None:
+        return
+    # Avoid full upsert_source commit mid-apply; write directly.
+    # Use the same ISO-8601 ``…T…Z`` stamps as the rest of the store (R16).
+    from slack_cache_mcp.store.sqlite.repo import _utc_now
+
+    now = _utc_now()
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT OR IGNORE INTO devices(device_id, label, created_at)
+        VALUES (?, 'peer', ?)
+        """,
+        (device_id, now),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        """
+        INSERT OR IGNORE INTO sources(
+          source_id, device_id, kind, path_hint, slack_version, first_seen, last_seen
+        ) VALUES (?, ?, 'peer', 'peer-sync', NULL, ?, ?)
+        """,
+        (f"peer-{device_id}", device_id, now, now),
+    )
+
+
+def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> bool:
+    """True when local already stores this version's canonical content + reply meta."""
+    from slack_cache_mcp.store.sqlite.repo import _is_epoch_seen_at
+
+    channel_id = str(payload.get("channel_id") or "")
+    ts = str(payload.get("ts") or "")
+    sha = str(payload.get("content_sha256") or "")
+    if not channel_id or not ts or not sha:
+        return False
+    row = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT reply_count, latest_reply, is_partial, is_deletion, source_rank,
+               raw_json, first_seen, last_seen
+        FROM message_versions
+        WHERE channel_id=? AND ts=? AND content_sha256=?
+        """,
+        (channel_id, ts, sha),
+    ).fetchone()
+    if row is None:
+        return False
+    incoming_rc = payload.get("reply_count")
+    incoming_lr = payload.get("latest_reply")
+    local_rc = row["reply_count"]
+    local_lr = row["latest_reply"]
+    # When either reply-pair member is supplied, compare both. A null tip on an
+    # incoming (6, None) must not match a stored (6, tip) (issue #25 Copilot R5).
+    if incoming_rc is not None or incoming_lr is not None:
+        local_rc_i = None if local_rc is None else int(local_rc)
+        incoming_rc_i = None if incoming_rc is None else int(incoming_rc)
+        if incoming_rc_i != local_rc_i:
+            return False
+        local_lr_s = str(local_lr) if local_lr else None
+        incoming_lr_s = str(incoming_lr) if incoming_lr else None
+        if incoming_lr_s != local_lr_s:
+            return False
+    # Deletion upgrades must still merge (same content hash is common).
+    if bool(payload.get("is_deletion")) and not bool(row["is_deletion"]):
+        return False
+    # Partial→complete and higher source_rank must still merge.
+    if "is_partial" in payload and bool(row["is_partial"]) and not bool(
+        payload.get("is_partial")
+    ):
+        return False
+    if payload.get("source_rank") is not None and int(
+        payload.get("source_rank") or 0
+    ) > int(row["source_rank"] or 0):
+        return False
+    incoming_users = payload.get("reply_users")
+    # Compare users when a non-empty list arrives, or when a reply pair is
+    # supplied with an explicit empty list (clear stale users — R13 #7).
+    if isinstance(incoming_users, list) and (
+        incoming_users or incoming_rc is not None or incoming_lr is not None
+    ):
+        try:
+            local_raw = json.loads(row["raw_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            local_raw = {}
+        local_users = (
+            list(local_raw["reply_users"])
+            if isinstance(local_raw, dict)
+            and isinstance(local_raw.get("reply_users"), list)
+            else []
+        )
+        if list(incoming_users) != local_users:
+            return False
+    # Epoch-sentinel local bounds are not covered — force normal apply so
+    # first_seen/last_seen merge and reproject (issue #25 Copilot R4).
+    # Pad bare ISO timestamps so …00Z and …00.000001Z compare correctly (R6).
+    incoming_fs = _pad_bare_iso_z(str(payload.get("first_seen") or ""))
+    incoming_ls = _pad_bare_iso_z(str(payload.get("last_seen") or ""))
+    local_fs = _pad_bare_iso_z(str(row["first_seen"] or ""))
+    # Compare against the trusted selection watermark, not a harvest-inflated
+    # MV.last_seen that would suppress a live correction (R17 #4).
+    local_ls = _pad_bare_iso_z(
+        str(
+            repo.live_selection_last_seen(channel_id, ts, sha)
+            or row["last_seen"]
+            or ""
+        )
+    )
+    if _is_epoch_seen_at(local_fs) or _is_epoch_seen_at(local_ls):
+        if (incoming_fs and not _is_epoch_seen_at(incoming_fs)) or (
+            incoming_ls and not _is_epoch_seen_at(incoming_ls)
+        ):
+            return False
+    # Newer non-epoch bounds can flip choose_current; force merge+reproject (R5).
+    if (
+        incoming_ls
+        and not _is_epoch_seen_at(incoming_ls)
+        and local_ls
+        and not _is_epoch_seen_at(local_ls)
+        and incoming_ls > local_ls
+    ):
+        return False
+    if (
+        incoming_fs
+        and not _is_epoch_seen_at(incoming_fs)
+        and local_fs
+        and not _is_epoch_seen_at(local_fs)
+        and incoming_fs < local_fs
+    ):
+        return False
+    # Subscription flags live on threads, not message_versions — force apply
+    # when incoming wants subscribed but the local thread does not (R6).
+    # Ingestion ORs `_subscribed` and `subscribed`; match that here (R9).
+    raw = payload.get("raw")
+    if isinstance(raw, dict):
+        has_sub_flag = "_subscribed" in raw or "subscribed" in raw
+        want_sub = bool(raw.get("_subscribed") or raw.get("subscribed"))
+        if has_sub_flag and want_sub:
+            thread_ts = str(
+                payload.get("thread_ts") or payload.get("ts") or ts or ""
+            )
+            if channel_id and thread_ts:
+                thr = repo._conn.execute(  # noqa: SLF001
+                    """
+                    SELECT subscribed FROM threads
+                    WHERE channel_id=? AND thread_ts=?
+                    """,
+                    (channel_id, thread_ts),
+                ).fetchone()
+                if thr is None or not int(thr["subscribed"] or 0):
+                    return False
+    return True
+
+
+def _needs_dated_thread_observation(
+    repo: SqliteRepository, payload: dict[str, Any]
+) -> bool:
+    """True when reply meta is dated but local lacks that observation coverage."""
+    from slack_cache_mcp.store.sqlite.repo import _is_epoch_seen_at
+
+    if payload.get("selection_watermark_only"):
+        # Corrective watermark-only facts never record observations (R15 #5).
+        return False
+    rc = payload.get("reply_count")
+    lr = payload.get("latest_reply")
+    users = payload.get("reply_users")
+    has_users = isinstance(users, list) and bool(users)
+    # Explicit empty reply_observed_at must not fall back to selection wm and
+    # force a full apply that cannot record (R18 #6).
+    if "reply_observed_at" in payload:
+        seen = _pad_bare_iso_z(str(payload.get("reply_observed_at") or ""))
+    else:
+        seen = _pad_bare_iso_z(
+            str(payload.get("last_seen") or payload.get("first_seen") or "")
+        )
+    if not seen or _is_epoch_seen_at(seen):
+        return False
+    # Pair-less users-only facts still need apply so threads.reply_users_json
+    # catches up (R18 #6).
+    if rc is None and not lr and not has_users:
+        return False
+    channel_id = str(payload.get("channel_id") or "")
+    thread_ts = str(payload.get("thread_ts") or payload.get("ts") or "")
+    if not channel_id or not thread_ts:
+        return False
+    source = str(payload.get("source") or "")
+    if rc is None and not lr and has_users:
+        # Users-only: force apply when projected thread users differ.
+        thr = repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT reply_users_json FROM threads
+            WHERE channel_id=? AND thread_ts=?
+            """,
+            (channel_id, thread_ts),
+        ).fetchone()
+        local_users: list[str] = []
+        if thr is not None and thr["reply_users_json"]:
+            try:
+                parsed = json.loads(thr["reply_users_json"])
+            except (TypeError, json.JSONDecodeError):
+                parsed = None
+            if isinstance(parsed, list):
+                local_users = [str(u) for u in parsed]
+        incoming_users = [str(u) for u in users] if isinstance(users, list) else []
+        return incoming_users != local_users
+    # Require same source, count/tip, *and* normalized reply_users so an
+    # A→B→A users flip is not treated as already covered (R21 #6).
+    from slack_cache_mcp.store.sqlite.repo import _parse_reply_users_json
+
+    incoming_users = (
+        sorted(str(u) for u in users) if isinstance(users, list) else []
+    )
+    rows = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT reply_users_json FROM thread_observations
+        WHERE channel_id=? AND thread_ts=?
+          AND source NOT IN ('captured_floor','recovered_backup')
+          AND source NOT LIKE 'derived.%'
+          AND IFNULL(reply_count, -1)=IFNULL(?, -1)
+          AND IFNULL(latest_reply, '')=IFNULL(?, '')
+          AND (? = '' OR source = ?)
+          AND first_seen <= ? AND last_seen >= ?
+        """,
+        (channel_id, thread_ts, rc, lr, source, source, seen, seen),
+    ).fetchall()
+    for cov in rows:
+        local_users = sorted(_parse_reply_users_json(cov["reply_users_json"]))
+        if local_users == incoming_users:
+            return False
+    return True
+
+
 def apply_change_row(
     repo: SqliteRepository,
     row: dict[str, Any],
@@ -123,7 +360,12 @@ def apply_change_row(
         )
     elif entity == "sighting":
         payload = _translate_sighting_payload(repo, original_payload, remap=hash_remap)
-    payload_sha = str(row.get("payload_sha256") or payload_sha256(original_payload))
+    # Prefer the peer-provided sha so A→B→A transition salts survive import
+    # (issue #25 Copilot R3). Fall back to canonical identity for local emits.
+    provided_sha = row.get("payload_sha256")
+    payload_sha = (
+        str(provided_sha) if provided_sha else payload_sha256(original_payload)
+    )
     reproject: set[tuple[str, str]] = set()
 
     if hlc_clock is not None:
@@ -142,10 +384,50 @@ def apply_change_row(
                 repo._conn.commit()  # noqa: SLF001
         return False, reproject
 
+    # Skip apply when local already holds identical canonical content — unless a
+    # dated thread observation is still missing from an earlier undated import.
+    if (
+        entity == "message_version"
+        and _local_version_matches(repo, payload)
+        and not _needs_dated_thread_observation(repo, payload)
+    ):
+        if record_outbox:
+            try:
+                if not repo._conn.in_transaction:  # noqa: SLF001
+                    repo._conn.execute("BEGIN")  # noqa: SLF001
+                _ensure_peer_source(repo, device_id)
+                _persist_hash_alias(repo, original_payload, old_sha, new_sha)
+                inserted = repo.insert_change_log_row(
+                    hlc=hlc,
+                    device_id=device_id,
+                    entity=entity,
+                    entity_key=entity_key,
+                    op=op,
+                    payload=original_payload,
+                    payload_sha256=payload_sha,
+                    commit=False,
+                )
+                if inserted:
+                    repo._conn.commit()  # noqa: SLF001
+                else:
+                    repo._conn.rollback()  # noqa: SLF001
+            except Exception:
+                with contextlib.suppress(Exception):
+                    repo._conn.rollback()  # noqa: SLF001
+                raise
+        else:
+            _ensure_peer_source(repo, device_id)
+            _persist_hash_alias(repo, original_payload, old_sha, new_sha)
+            with contextlib.suppress(Exception):
+                repo._conn.commit()  # noqa: SLF001
+        return False, reproject
+
     # Marker + fact updates in one transaction; rollback on any failure so a
     # failed FK/apply cannot permanently skip the row.
     try:
-        repo._conn.execute("BEGIN")  # noqa: SLF001
+        if not repo._conn.in_transaction:  # noqa: SLF001
+            repo._conn.execute("BEGIN")  # noqa: SLF001
+        _ensure_peer_source(repo, device_id)
         if entity == "message_version":
             _persist_hash_alias(repo, original_payload, old_sha, new_sha)
         if record_outbox:
@@ -289,31 +571,96 @@ def _apply_message_version(
     )
     first_seen = _pad_bare_iso_z(str(payload.get("first_seen") or ""))
     last_seen = _pad_bare_iso_z(str(payload.get("last_seen") or first_seen or ""))
+    # Reply-observation time is separate from the selection watermark so
+    # historical reply-pair updates do not collide on receivers (R14 #4).
+    # Keep them separate through ingest: version bounds use selection, thread
+    # history uses reply_observed_at (R15 #3).
+    has_reply_obs_key = "reply_observed_at" in payload
+    reply_observed_at = _pad_bare_iso_z(
+        str(payload.get("reply_observed_at") or "")
+    )
     # Prefer real bounds when present; avoid inventing 1970 when both missing —
     # sightings later repair version timestamps via merge_version_sighting_times.
     # ingest_observation skips thread_observations when seen_at is the epoch sentinel.
-    seen_at = _pad_bare_iso_z(last_seen or first_seen or "1970-01-01T00:00:00Z")
+    selection_seen = _pad_bare_iso_z(
+        last_seen or first_seen or "1970-01-01T00:00:00Z"
+    )
+    selection_only = bool(payload.get("selection_watermark_only"))
+    # Body-only exports may carry a stored pair with reply_observed_at="" to
+    # suppress inventing fresh reply-pair evidence (R15 #4). Legacy payloads
+    # omit the key and still record at selection time.
+    suppress_reply_history = False
+    if selection_only:
+        record_thread = False
+        thread_seen: str | None = None
+        suppress_reply_history = True
+    elif has_reply_obs_key and not reply_observed_at:
+        # Empty reply_observed_at: do not record raw reply-pair history, but
+        # still allow captured-reply + subscription bookkeeping (R19 #6).
+        record_thread = True
+        thread_seen = selection_seen
+        suppress_reply_history = True
+    elif has_reply_obs_key:
+        record_thread = True
+        thread_seen = reply_observed_at
+    else:
+        record_thread = True
+        thread_seen = selection_seen
+    # Without a dated reply observation, do not overwrite newer local reply
+    # evidence with a stale pair (R18 #5).
+    if suppress_reply_history:
+        obs = replace(
+            obs,
+            reply_count=None,
+            latest_reply=None,
+            reply_users=[],
+        )
     repo.ingest_observation(
         obs,
         device_id=device_id,
         snapshot_id=str(payload.get("snapshot_id") or "sync"),
         state_sha256=str(payload.get("state_sha256") or "sync"),
-        seen_at=seen_at,
+        seen_at=selection_seen,
         hlc=hlc,
         write_change_log=False,
         write_sighting=False,
         commit=False,
         reproject=False,
+        record_thread_observations=record_thread,
+        thread_seen_at=thread_seen,
     )
     target_sha = repo.resolve_content_sha256(obs.channel_id, obs.ts, obs.content_sha256)
+    hist_payload = "historical" in str(payload.get("source") or "")
     if first_seen or last_seen:
         repo.merge_version_sighting_times(
             channel_id=obs.channel_id,
             ts=obs.ts,
             content_sha256=target_sha,
-            first_seen=first_seen or seen_at,
-            last_seen=last_seen or seen_at,
+            first_seen=first_seen or selection_seen,
+            last_seen=last_seen or selection_seen,
             commit=False,
+            historical=hist_payload,
+        )
+    # Non-historical peer/version watermarks need live sighting provenance so
+    # live_selection_last_seen trusts them when historical rows also exist (R21 #1).
+    peer_source = str(payload.get("source") or "sync.peer")
+    if (
+        not hist_payload
+        and "historical" not in peer_source
+        and (first_seen or last_seen)
+    ):
+        repo.upsert_sighting_only(
+            channel_id=obs.channel_id,
+            ts=obs.ts,
+            content_sha256=target_sha,
+            device_id=device_id,
+            source=peer_source,
+            seen_at=last_seen or selection_seen,
+            first_seen=first_seen or last_seen or selection_seen,
+            snapshot_id=str(payload.get("snapshot_id") or "sync"),
+            state_sha256=str(payload.get("state_sha256") or "sync"),
+            commit=False,
+            bump_count=False,
         )
     # Sightings may have arrived earlier; pull their bounds onto this version
     # (projection / first_seen / last_seen only — never reply_count history).
@@ -323,6 +670,57 @@ def _apply_message_version(
         content_sha256=target_sha,
         commit=False,
     )
+    # Peer rival arrival must re-export local sibling watermarks that were
+    # suppressed while solo (R11 #3). write_change_log=False skipped ingest's
+    # corrective path; emit under each local device that already owns a tip.
+    rival = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT 1 FROM message_versions
+        WHERE channel_id=? AND ts=? AND content_sha256!=?
+        LIMIT 1
+        """,
+        (obs.channel_id, obs.ts, target_sha),
+    ).fetchone()
+    if rival is not None:
+        # Only verified local capture devices — never mint correctives under
+        # another peer's identity (R12 #8).
+        from slack_cache_mcp.store.sqlite.repo import _LOCAL_CAPTURE_KIND_SQL
+
+        # Half-open entity_key range seeks the (device_id, entity, entity_key)
+        # index instead of a LIKE scan (R14 #8). Hex SHAs sort below 'g'.
+        key_prefix = f"{obs.channel_id}|{obs.ts}|"
+        local_devices = repo._conn.execute(  # noqa: SLF001
+            f"""
+            SELECT DISTINCT cl.device_id AS device_id
+            FROM change_log cl
+            JOIN sources s ON s.device_id=cl.device_id
+            WHERE cl.entity='message_version'
+              AND cl.entity_key >= ?
+              AND cl.entity_key < ?
+              AND cl.device_id != ?
+              AND s.kind IN ({_LOCAL_CAPTURE_KIND_SQL})
+            """,
+            (key_prefix, f"{key_prefix}g", device_id),
+        ).fetchall()
+        for row in local_devices:
+            local_id = str(row["device_id"] or "")
+            if not local_id:
+                continue
+            # Author correctives under local_id with a clock that dominates the
+            # peer event and that device's tip (R20 #6).
+            local_clock = HLC(device_id=local_id)
+            local_clock.observe(hlc)
+            local_max = repo.max_local_hlc(local_id)
+            if local_max:
+                local_clock.observe(local_max)
+            repo._export_corrective_selection_watermarks(  # noqa: SLF001
+                channel_id=obs.channel_id,
+                ts=obs.ts,
+                exclude_sha=target_sha,
+                device_id=local_id,
+                hlc=local_clock.now(),
+                workspace_key=obs.workspace_key,
+            )
     # Never stamp thread observations from a prior sighting time: content hash
     # excludes reply_count, so a matching sighting may belong to a different
     # count observation. Dated counts require first_seen/last_seen on the
@@ -684,6 +1082,7 @@ def _apply_sighting(
         bump_count=False,
     )
     # Merge sighting times into the version row used by projection.
+    # Historical harvest must not inflate live selection bounds (R18 #3).
     repo.merge_version_sighting_times(
         channel_id=channel_id,
         ts=ts,
@@ -691,6 +1090,7 @@ def _apply_sighting(
         first_seen=first_seen or last_seen,
         last_seen=last_seen,
         commit=False,
+        historical="historical" in source,
     )
     # Do NOT stamp thread observations from sightings. Content hash excludes
     # reply_count, so the same version row can accumulate different counts

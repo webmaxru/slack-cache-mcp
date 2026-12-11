@@ -388,6 +388,8 @@ CREATE TABLE IF NOT EXISTS change_log (
   UNIQUE (device_id, entity, entity_key, payload_sha256)
 ) STRICT;
 
+CREATE INDEX IF NOT EXISTS change_log_device_seq ON change_log(device_id, seq);
+
 CREATE TABLE IF NOT EXISTS sync_cursors (
   peer TEXT NOT NULL,
   direction TEXT NOT NULL,
