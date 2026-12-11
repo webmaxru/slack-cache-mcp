@@ -318,6 +318,52 @@ def _needs_dated_thread_observation(
     return True
 
 
+def _record_outbox_marker(
+    repo: SqliteRepository,
+    *,
+    hlc: str,
+    device_id: str,
+    entity: str,
+    entity_key: str,
+    op: str,
+    payload: dict[str, Any],
+    payload_sha256: str,
+    original_payload: dict[str, Any] | None = None,
+    old_sha: str = "",
+    new_sha: str = "",
+    persist_alias: bool = False,
+) -> bool:
+    """Begin → peer source → optional hash alias → insert change_log → commit.
+
+    Returns True when a new outbox row was inserted. Rolls back on duplicate.
+    """
+    try:
+        if not repo._conn.in_transaction:  # noqa: SLF001
+            repo._conn.execute("BEGIN")  # noqa: SLF001
+        _ensure_peer_source(repo, device_id)
+        if persist_alias and original_payload is not None:
+            _persist_hash_alias(repo, original_payload, old_sha, new_sha)
+        inserted = repo.insert_change_log_row(
+            hlc=hlc,
+            device_id=device_id,
+            entity=entity,
+            entity_key=entity_key,
+            op=op,
+            payload=payload,
+            payload_sha256=payload_sha256,
+            commit=False,
+        )
+        if inserted:
+            repo._conn.commit()  # noqa: SLF001
+        else:
+            repo._conn.rollback()  # noqa: SLF001
+        return inserted
+    except Exception:
+        with contextlib.suppress(Exception):
+            repo._conn.rollback()  # noqa: SLF001
+        raise
+
+
 def apply_change_row(
     repo: SqliteRepository,
     row: dict[str, Any],
@@ -386,29 +432,20 @@ def apply_change_row(
         and not _needs_dated_thread_observation(repo, payload)
     ):
         if record_outbox:
-            try:
-                if not repo._conn.in_transaction:  # noqa: SLF001
-                    repo._conn.execute("BEGIN")  # noqa: SLF001
-                _ensure_peer_source(repo, device_id)
-                _persist_hash_alias(repo, original_payload, old_sha, new_sha)
-                inserted = repo.insert_change_log_row(
-                    hlc=hlc,
-                    device_id=device_id,
-                    entity=entity,
-                    entity_key=entity_key,
-                    op=op,
-                    payload=original_payload,
-                    payload_sha256=payload_sha,
-                    commit=False,
-                )
-                if inserted:
-                    repo._conn.commit()  # noqa: SLF001
-                else:
-                    repo._conn.rollback()  # noqa: SLF001
-            except Exception:
-                with contextlib.suppress(Exception):
-                    repo._conn.rollback()  # noqa: SLF001
-                raise
+            _record_outbox_marker(
+                repo,
+                hlc=hlc,
+                device_id=device_id,
+                entity=entity,
+                entity_key=entity_key,
+                op=op,
+                payload=original_payload,
+                payload_sha256=payload_sha,
+                original_payload=original_payload,
+                old_sha=old_sha,
+                new_sha=new_sha,
+                persist_alias=True,
+            )
         else:
             _ensure_peer_source(repo, device_id)
             _persist_hash_alias(repo, original_payload, old_sha, new_sha)

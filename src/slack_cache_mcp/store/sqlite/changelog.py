@@ -519,25 +519,22 @@ class ChangelogMixin:
 
     def delete_incomplete_local_message_outbox(self, device_id: str) -> int:
         """Drop legacy stub message_version outbox rows missing full content fields."""
-        rows = self._conn.execute(
+        # json_type is NULL only when the path is absent — matches ``"k" in payload``
+        # (including when the value is JSON null). One DELETE avoids loading ~all
+        # message_version payloads into Python on every backfill/rebuild.
+        cur = self._conn.execute(
             """
-            SELECT seq, payload_json FROM change_log
+            DELETE FROM change_log
             WHERE device_id=? AND entity='message_version'
+              AND (
+                json_type(payload_json, '$.text') IS NULL
+                OR json_type(payload_json, '$.raw') IS NULL
+                OR json_type(payload_json, '$.workspace_key') IS NULL
+              )
             """,
             (device_id,),
-        ).fetchall()
-        deleted = 0
-        for r in rows:
-            try:
-                payload = json.loads(r["payload_json"])
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(payload, dict):
-                continue
-            if "text" in payload and "raw" in payload and "workspace_key" in payload:
-                continue
-            self._conn.execute("DELETE FROM change_log WHERE seq=?", (r["seq"],))
-            deleted += 1
+        )
+        deleted = int(cur.rowcount or 0)
         if deleted:
             self._conn.commit()
         return deleted
@@ -552,6 +549,24 @@ class ChangelogMixin:
             (device_id, entity, entity_key),
         ).fetchone()
         return row is not None
+
+    @staticmethod
+    def _payloads_cover_fields(
+        payloads: list[dict[str, Any]],
+        required: dict[str, Any],
+    ) -> bool:
+        """True when union of payloads carries every non-null required field."""
+        if not payloads:
+            return False
+        merged: dict[str, Any] = {}
+        for payload in payloads:
+            for key, value in payload.items():
+                if value is not None:
+                    merged[key] = value
+        for key, value in required.items():
+            if value is not None and merged.get(key) is None:
+                return False
+        return True
 
     def _outbox_covers_fields(
         self,
@@ -568,23 +583,9 @@ class ChangelogMixin:
             """,
             (device_id, entity, entity_key),
         ).fetchall()
-        if not rows:
-            return False
-        merged: dict[str, Any] = {}
-        for row in rows:
-            try:
-                payload = json.loads(row["payload_json"])
-            except (TypeError, json.JSONDecodeError):
-                continue
-            if not isinstance(payload, dict):
-                continue
-            for key, value in payload.items():
-                if value is not None:
-                    merged[key] = value
-        for key, value in required.items():
-            if value is not None and merged.get(key) is None:
-                return False
-        return True
+        payloads = [_loads_dict(row["payload_json"]) for row in rows]
+        payloads = [p for p in payloads if p]
+        return self._payloads_cover_fields(payloads, required)
 
     def backfill_outbox(self, *, device_id: str, hlc: str) -> dict[str, int]:
         """Write missing sanitized outbox facts from archive tables (M4→M5 upgrade).
@@ -646,6 +647,55 @@ class ChangelogMixin:
                 value = None
             return str(value) if value else fallback
 
+        # Prefetch associations + directory outbox payloads once (avoid N+1 scans).
+        channel_ws: dict[str, list[str]] = {}
+        for row in self._conn.execute(
+            "SELECT channel_id, workspace_key FROM channel_workspaces"
+        ).fetchall():
+            channel_ws.setdefault(str(row["channel_id"]), []).append(str(row["workspace_key"]))
+        channel_aliases: dict[str, list[dict[str, Any]]] = {}
+        for row in self._conn.execute(
+            "SELECT channel_id, name, first_seen FROM channel_aliases"
+        ).fetchall():
+            channel_aliases.setdefault(str(row["channel_id"]), []).append(
+                {"name": row["name"], "first_seen": row["first_seen"]}
+            )
+        user_ws: dict[str, list[str]] = {}
+        for row in self._conn.execute(
+            "SELECT user_id, workspace_key FROM user_workspaces"
+        ).fetchall():
+            user_ws.setdefault(str(row["user_id"]), []).append(str(row["workspace_key"]))
+        channel_primary_ws = {
+            str(row["channel_id"]): str(row["workspace_key"] or "unknown")
+            for row in self._conn.execute(
+                "SELECT channel_id, workspace_key FROM channels"
+            ).fetchall()
+        }
+        outbox_payloads: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        outbox_keys: set[tuple[str, str]] = set()
+        # Directory payloads only — message/sighting outboxes can be huge; key set is enough.
+        for row in self._conn.execute(
+            """
+            SELECT entity, entity_key, payload_json FROM change_log
+            WHERE device_id=? AND entity IN ('workspace', 'channel', 'user')
+            """,
+            (device_id,),
+        ).fetchall():
+            entity = str(row["entity"])
+            entity_key = str(row["entity_key"])
+            outbox_keys.add((entity, entity_key))
+            payload = _loads_dict(row["payload_json"])
+            if payload:
+                outbox_payloads.setdefault((entity, entity_key), []).append(payload)
+        for row in self._conn.execute(
+            """
+            SELECT entity, entity_key FROM change_log
+            WHERE device_id=? AND entity IN ('message_version', 'sighting')
+            """,
+            (device_id,),
+        ).fetchall():
+            outbox_keys.add((str(row["entity"]), str(row["entity_key"])))
+
         for r in self._conn.execute("SELECT * FROM workspaces").fetchall():
             required = {
                 "team_id": r["team_id"],
@@ -654,7 +704,8 @@ class ChangelogMixin:
                 "domain": r["domain"],
                 "self_user_id": r["self_user_id"],
             }
-            if self._outbox_covers_fields(device_id, "workspace", r["workspace_key"], required):
+            payloads = outbox_payloads.get(("workspace", str(r["workspace_key"])), [])
+            if self._payloads_cover_fields(payloads, required):
                 continue
             ws = Workspace(
                 workspace_key=r["workspace_key"],
@@ -664,7 +715,7 @@ class ChangelogMixin:
                 domain=r["domain"],
                 self_user_id=r["self_user_id"],
                 self_is_guest=bool(r["self_is_guest"]),
-                raw=json.loads(r["raw_json"] or "{}"),
+                raw=_loads_dict(r["raw_json"]),
             )
             # Export only known clocks — never invent row HLC for unclocked fields.
             field_hlcs = {
@@ -694,6 +745,7 @@ class ChangelogMixin:
                 },
             ):
                 counts["workspaces"] += 1
+                outbox_keys.add(("workspace", ws.workspace_key))
         for r in self._conn.execute("SELECT * FROM channels").fetchall():
             required = {
                 "workspace_key": r["workspace_key"],
@@ -703,34 +755,15 @@ class ChangelogMixin:
                 "purpose": r["purpose"],
                 "im_user_id": r["im_user_id"],
             }
-            ws_keys = [
-                row["workspace_key"]
-                for row in self._conn.execute(
-                    "SELECT workspace_key FROM channel_workspaces WHERE channel_id=?",
-                    (r["channel_id"],),
-                ).fetchall()
-            ]
-            alias_rows = self._conn.execute(
-                "SELECT name, first_seen FROM channel_aliases WHERE channel_id=?",
-                (r["channel_id"],),
-            ).fetchall()
-            aliases = [{"name": row["name"], "first_seen": row["first_seen"]} for row in alias_rows]
+            channel_id = str(r["channel_id"])
+            ws_keys = channel_ws.get(channel_id, [])
+            aliases = channel_aliases.get(channel_id, [])
+            payloads = outbox_payloads.get(("channel", channel_id), [])
             # Union coverage: every workspace/alias (with earliest first_seen) must appear.
             covered_ws: set[str] = set()
             covered_alias_seen: dict[str, str] = {}
-            for prow in self._conn.execute(
-                """
-                SELECT payload_json FROM change_log
-                WHERE device_id=? AND entity='channel' AND entity_key=?
-                """,
-                (device_id, r["channel_id"]),
-            ).fetchall():
-                try:
-                    payload = json.loads(prow["payload_json"])
-                except (TypeError, json.JSONDecodeError):
-                    continue
-                if not isinstance(payload, dict):
-                    continue
+            has_string_aliases = False
+            for payload in payloads:
                 if isinstance(payload.get("workspace_key"), str):
                     covered_ws.add(payload["workspace_key"])
                 for wk in payload.get("workspace_keys") or []:
@@ -743,24 +776,8 @@ class ChangelogMixin:
                         prev = covered_alias_seen.get(name)
                         if prev is None or (seen and (not prev or seen < prev)):
                             covered_alias_seen[name] = seen
-            # Dual-format coverage: require string aliases list AND earliest first_seen.
-            has_string_aliases = False
-            for prow2 in self._conn.execute(
-                """
-                SELECT payload_json FROM change_log
-                WHERE device_id=? AND entity='channel' AND entity_key=?
-                """,
-                (device_id, r["channel_id"]),
-            ).fetchall():
-                try:
-                    p2 = json.loads(prow2["payload_json"])
-                except (TypeError, json.JSONDecodeError):
-                    continue
-                if not isinstance(p2, dict):
-                    continue
-                if any(isinstance(a, str) for a in (p2.get("aliases") or [])):
+                if any(isinstance(a, str) for a in (payload.get("aliases") or [])):
                     has_string_aliases = True
-                    break
             aliases_covered = has_string_aliases or not aliases
             for alias in aliases:
                 name = alias["name"]
@@ -770,7 +787,7 @@ class ChangelogMixin:
                     aliases_covered = False
                     break
             if (
-                self._outbox_covers_fields(device_id, "channel", r["channel_id"], required)
+                self._payloads_cover_fields(payloads, required)
                 and set(ws_keys).issubset(covered_ws)
                 and aliases_covered
             ):
@@ -787,7 +804,7 @@ class ChangelogMixin:
                 topic=r["topic"],
                 purpose=r["purpose"],
                 im_user_id=r["im_user_id"],
-                raw=json.loads(r["raw_json"] or "{}"),
+                raw=_loads_dict(r["raw_json"]),
             )
             field_hlcs = {
                 k: v
@@ -823,6 +840,7 @@ class ChangelogMixin:
                 },
             ):
                 counts["channels"] += 1
+                outbox_keys.add(("channel", ch.channel_id))
         for r in self._conn.execute("SELECT * FROM users").fetchall():
             required = {
                 "name": r["name"],
@@ -832,33 +850,17 @@ class ChangelogMixin:
                 "tz": r["tz"],
                 "team_id": r["team_id"],
             }
-            ws_keys = [
-                row["workspace_key"]
-                for row in self._conn.execute(
-                    "SELECT workspace_key FROM user_workspaces WHERE user_id=?",
-                    (r["user_id"],),
-                ).fetchall()
-            ]
+            user_id = str(r["user_id"])
+            ws_keys = user_ws.get(user_id, [])
             required_with_assoc = {
                 **required,
                 "workspace_keys": ws_keys or None,
             }
-            if self._outbox_covers_fields(device_id, "user", r["user_id"], required_with_assoc):
+            payloads = outbox_payloads.get(("user", user_id), [])
+            if self._payloads_cover_fields(payloads, required_with_assoc):
                 # Association coverage: every workspace_key must appear in some payload.
                 covered_user_ws: set[str] = set()
-                for prow in self._conn.execute(
-                    """
-                    SELECT payload_json FROM change_log
-                    WHERE device_id=? AND entity='user' AND entity_key=?
-                    """,
-                    (device_id, r["user_id"]),
-                ).fetchall():
-                    try:
-                        payload = json.loads(prow["payload_json"])
-                    except (TypeError, json.JSONDecodeError):
-                        continue
-                    if not isinstance(payload, dict):
-                        continue
+                for payload in payloads:
                     if isinstance(payload.get("workspace_key"), str):
                         covered_user_ws.add(payload["workspace_key"])
                     for wk in payload.get("workspace_keys") or []:
@@ -880,7 +882,7 @@ class ChangelogMixin:
                 is_ultra_restricted=bool(r["is_ultra_restricted"]),
                 is_external=bool(r["is_external"]),
                 tz=r["tz"],
-                raw=json.loads(r["raw_json"] or "{}"),
+                raw=_loads_dict(r["raw_json"]),
                 workspace_key=ws_keys[0] if ws_keys else None,
             )
             field_hlcs = {
@@ -918,16 +920,13 @@ class ChangelogMixin:
                 },
             ):
                 counts["users"] += 1
+                outbox_keys.add(("user", user.user_id))
         for r in self._conn.execute("SELECT * FROM message_versions").fetchall():
             entity_key = f"{r['channel_id']}|{r['ts']}|{r['content_sha256']}"
-            if self._has_entity_outbox(device_id, "message_version", entity_key):
+            if ("message_version", entity_key) in outbox_keys:
                 continue
-            ch = self._conn.execute(
-                "SELECT workspace_key FROM channels WHERE channel_id=?",
-                (r["channel_id"],),
-            ).fetchone()
-            workspace_key = ch["workspace_key"] if ch else "unknown"
-            raw = json.loads(r["raw_json"] or "{}")
+            workspace_key = channel_primary_ws.get(str(r["channel_id"]), "unknown")
+            raw = _loads_dict(r["raw_json"])
             payload = {
                 "channel_id": r["channel_id"],
                 "ts": r["ts"],
@@ -955,6 +954,7 @@ class ChangelogMixin:
                 payload=payload,
             ):
                 counts["message_versions"] += 1
+                outbox_keys.add(("message_version", entity_key))
         for r in self._conn.execute(
             """
             SELECT * FROM message_sightings
@@ -965,7 +965,7 @@ class ChangelogMixin:
             sighting_key = (
                 f"{r['channel_id']}|{r['ts']}|{r['content_sha256']}|{r['device_id']}|{r['source']}"
             )
-            if self._has_entity_outbox(device_id, "sighting", sighting_key):
+            if ("sighting", sighting_key) in outbox_keys:
                 continue
             if self.append_entity_change(
                 hlc=hlc,
@@ -985,6 +985,7 @@ class ChangelogMixin:
                 },
             ):
                 counts["sightings"] += 1
+                outbox_keys.add(("sighting", sighting_key))
         if emit_clock_repair:
             self.set_meta("field_hlcs_policy", "v8-epoch-repair", commit=True)
         return counts

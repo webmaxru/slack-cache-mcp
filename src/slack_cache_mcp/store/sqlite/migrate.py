@@ -146,6 +146,13 @@ class MigrateMixin:
               ON change_log(device_id, seq)
             """
         )
+        # Tip / coverage lookups by (device, entity, key) — no schema version bump.
+        self._conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS change_log_device_entity_key_seq
+              ON change_log(device_id, entity, entity_key, seq)
+            """
+        )
         # M5 sync cursors (additive)
         self._conn.execute(
             """
