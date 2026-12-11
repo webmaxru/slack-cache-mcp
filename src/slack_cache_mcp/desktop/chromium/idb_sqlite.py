@@ -160,10 +160,19 @@ class SqliteIdbBackend:
                 continue
             allowed = set(cols)
             blob_cols = [c for c in cols if c.lower() in {"value", "value_data", "data", "blob"}]
-            key_cols = [c for c in cols if c.lower() in {"key", "key_data", "object_store_id"}]
+            # Prefer real record-key columns over object_store_id (store-scoped id
+            # shared by every row — must not be used as a per-record key for
+            # issue #29 generation identity / seq-less epochs).
+            cols_by_lower = {str(c).lower(): c for c in cols}
+            key_col = None
+            for pref in ("key", "key_data"):
+                if pref in cols_by_lower:
+                    key_col = cols_by_lower[pref]
+                    break
+            # Intentionally ignore object_store_id — leave key empty so callers
+            # fall back to message channel|ts or a per-store singleton slot.
             if not blob_cols:
                 continue
-            key_col = key_cols[0] if key_cols else None
             blob_col = blob_cols[0]
             q_blob = _safe_column(blob_col, allowed)
             if q_blob is None:

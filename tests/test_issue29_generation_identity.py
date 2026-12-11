@@ -599,3 +599,46 @@ def test_ingest_observation_plumbs_generation_id(tmp_path: Path) -> None:
     runs = _obs_runs(repo, tts)
     assert runs[0][2] == gen
     repo.close()
+
+
+def test_state_generation_commit_false_defers_visibility(tmp_path: Path) -> None:
+    """touch/insert commit=False stay invisible until the shared txn commits (#29 R6)."""
+    db = tmp_path / "defer.db"
+    repo = SqliteRepository(db)
+    _setup(repo)
+    repo.begin_snapshot("snap1", "src1", "test")
+    sha = "a" * 64
+    repo.insert_state_generation(
+        sha,
+        "T09J9G50P00",
+        "U1",
+        None,
+        "snap1",
+        "2026-12-01T01:00:00.000001Z",
+        commit=False,
+    )
+    # Second connection must not see the uncommitted insert.
+    peer = SqliteRepository(db, read_only=True)
+    assert peer.has_state_generation(sha) is False
+    peer.close()
+    repo._conn.commit()  # noqa: SLF001
+    peer = SqliteRepository(db, read_only=True)
+    assert peer.has_state_generation(sha) is True
+    peer.close()
+    repo.touch_state_generation(sha, "2026-12-08T16:28:46.000001Z", commit=False)
+    peer = SqliteRepository(db, read_only=True)
+    row = peer._conn.execute(  # noqa: SLF001
+        "SELECT last_seen FROM state_generations WHERE state_sha256=?", (sha,)
+    ).fetchone()
+    assert row is not None
+    assert row[0] == "2026-12-01T01:00:00.000001Z"
+    peer.close()
+    repo._conn.commit()  # noqa: SLF001
+    peer = SqliteRepository(db, read_only=True)
+    row = peer._conn.execute(  # noqa: SLF001
+        "SELECT last_seen FROM state_generations WHERE state_sha256=?", (sha,)
+    ).fetchone()
+    assert row is not None
+    assert row[0] == "2026-12-08T16:28:46.000001Z"
+    peer.close()
+    repo.close()

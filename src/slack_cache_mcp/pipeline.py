@@ -753,8 +753,6 @@ def _ingest_profile(
                         if tip_fp and tip_fp != payload_fp:
                             seqless_epoch += 1
                         seqless_epochs_dirty[seqless_sk] = (payload_fp, seqless_epoch)
-                        # Stage tip/epoch on the open txn before ingest (R5 #1).
-                        _persist_seqless_epoch(seqless_sk, payload_fp, seqless_epoch)
                     hist_gen_id = _idb_record_generation_id(
                         database=str(rec.database or ""),
                         store=str(rec.store or ""),
@@ -776,6 +774,12 @@ def _ingest_profile(
                         )
                         if hist_obs is None:
                             continue
+                        # Persist epoch in the same commit as this observation
+                        # (standalone ingest commits by default) — R5/R6.
+                        if rec_seq is None and seqless_sk is not None:
+                            _persist_seqless_epoch(
+                                seqless_sk, payload_fp, seqless_epoch
+                            )
                         existed_msg = repo.has_message(hist_obs.channel_id, hist_obs.ts)
                         is_new_ver = repo.ingest_observation(
                             hist_obs,
@@ -801,7 +805,9 @@ def _ingest_profile(
                     sha = _state_sha(clean)
                     known = repo.has_state_generation(sha)
                     if known:
-                        repo.touch_state_generation(sha, seen_at)
+                        # Defer commit so seq-less epoch + observations share one
+                        # txn (issue #29 Copilot R6 #2).
+                        repo.touch_state_generation(sha, seen_at, commit=False)
                         skipped_known += 1
                     ws, channels, users, files, messages, reactions, saved = redux.extract_all(
                         clean
@@ -826,6 +832,7 @@ def _ingest_profile(
                             snapshot_id,
                             seen_at,
                             vault_path=None,
+                            commit=False,
                         )
                         generations_new += 1
                     is_live_idb = rec.state == "live"
@@ -838,6 +845,7 @@ def _ingest_profile(
                         device_id=device_id,
                         fill_nulls_only=not is_live_idb,
                         historical=True,
+                        commit=False,
                     )
                     for ch in channels:
                         repo.upsert_channel(
@@ -847,6 +855,7 @@ def _ingest_profile(
                             device_id=device_id,
                             fill_nulls_only=not is_live_idb,
                             historical=True,
+                            commit=False,
                         )
                     for u in users:
                         repo.upsert_user(
@@ -856,13 +865,18 @@ def _ingest_profile(
                             device_id=device_id,
                             fill_nulls_only=not is_live_idb,
                             historical=True,
+                            commit=False,
                         )
                     for f in files:
-                        repo.upsert_file(f, hlc.now(), seen_at)
+                        repo.upsert_file(f, hlc.now(), seen_at, commit=False)
                     for rx in reactions:
-                        repo.upsert_reaction(rx, hlc.now())
+                        repo.upsert_reaction(rx, hlc.now(), commit=False)
                     for item in saved:
-                        repo.upsert_saved_item(item, seen_at)
+                        repo.upsert_saved_item(item, seen_at, commit=False)
+                    # Stage seq-less tip/epoch into the same final commit as
+                    # state/directory rows + observations (R5/R6).
+                    if rec_seq is None:
+                        _persist_seqless_epoch(seqless_sk, payload_fp, seqless_epoch)
                     hist_base = (
                         "idb.leveldb.historical"
                         if rec.state == "deleted"
@@ -899,7 +913,7 @@ def _ingest_profile(
                         if is_new_ver:
                             messages_ingested += 1
                             ext["versions_new"] = int(ext.get("versions_new", 0)) + 1
-                    repo._conn.commit()  # noqa: SLF001 — per-state transaction
+                    repo._conn.commit()  # noqa: SLF001 — epoch + state + observations
 
                 # Group canvas records by database
                 by_db: dict[str, list[Any]] = {}
@@ -910,8 +924,8 @@ def _ingest_profile(
                         repo.upsert_canvas(doc, seen_at)
                         _bump("canvas", canvases=1)
 
-                # Seq-less tip/epoch already persisted per record before ingest
-                # (R4 #3); dirty map is only an in-harvest cache.
+                # Seq-less tip/epoch staged per record into the ingest commit
+                # (R5/R6); dirty map is only an in-harvest cache.
 
                 # Keep messages and errors on the same canonical historical bucket
                 # so yield reports don't split 0-message error buckets from message rows.
