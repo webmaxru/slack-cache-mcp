@@ -5321,6 +5321,22 @@ class SqliteRepository:
                     )
 
                 latest_id = _row_id(latest_row)
+
+                def _id_core(d: dict[str, Any] | None) -> dict[str, Any] | None:
+                    if d is None:
+                        return None
+                    return {k: v for k, v in d.items() if k != "reply_observation"}
+
+                # Presence/body-only empty reply_observed_at must not identity-
+                # downgrade a dated tip into a new outbox row (R19 #5).
+                if (
+                    entity == "message_version"
+                    and latest_id is not None
+                    and _id_core(latest_id) == _id_core(clean_id)
+                    and bool(latest_id.get("reply_observation"))
+                    and not bool(clean_id.get("reply_observation"))
+                ):
+                    return False
                 if latest_id == clean_id and entity != "message_version":
                     # Directory identical tip: drop watermark-only restamps.
                     # Capture cycles refresh last_seen every run (R14 #7);
@@ -7764,8 +7780,11 @@ class SqliteRepository:
         version_latest_reply = None if skip_reply_meta else obs.latest_reply
         # Apply reply count+tip as one unit when either pair member is supplied.
         # Users-only observations must not erase a previously stored pair (R5).
-        apply_reply_pair = not skip_reply_meta and (
-            obs.reply_count is not None or obs.latest_reply is not None
+        # Presence-only known-generation must not overwrite newer reply meta (R19 #2).
+        apply_reply_pair = (
+            not presence_only
+            and not skip_reply_meta
+            and (obs.reply_count is not None or obs.latest_reply is not None)
         )
 
         if existed is None:
@@ -7799,6 +7818,10 @@ class SqliteRepository:
                     filed_matches.append(er)
 
             if obs_fids and unfiled_match is not None:
+                # Folding onto an existing row: presence-only must freeze even
+                # though existed was None at entry (R19 #3).
+                if presence_only:
+                    freeze_last_seen = True
                 old_sha = str(unfiled_match["content_sha256"])
                 self.record_content_sha_alias(
                     obs.channel_id, obs.ts, old_sha, target_sha
@@ -7869,6 +7892,9 @@ class SqliteRepository:
                 )
                 inserted_new = False
             elif not obs_fids and filed_matches:
+                # Folding onto an existing filed version (R19 #3).
+                if presence_only:
+                    freeze_last_seen = True
                 best_filed = max(
                     filed_matches,
                     key=lambda r: (
@@ -8023,8 +8049,11 @@ class SqliteRepository:
             )
         # Persist accepted reply users into raw_json so later body-only exports
         # do not resurrect a stale users list from the initial payload (R12 #6).
-        if not skip_reply_meta and (
-            apply_reply_pair or bool(obs.reply_users)
+        # Presence-only must not clear/overwrite stored users (R19 #2).
+        if (
+            not presence_only
+            and not skip_reply_meta
+            and (apply_reply_pair or bool(obs.reply_users))
         ):
             self._persist_version_reply_users_in_raw(
                 obs.channel_id,
@@ -8033,66 +8062,42 @@ class SqliteRepository:
                 list(obs.reply_users or []),
             )
         if write_sighting:
-            # Presence-only known-generation restamps bump counts without
-            # advancing last_seen so rival selection salts stay bounded (R18 #1).
-            if freeze_last_seen:
-                self._conn.execute(
-                    """
-                    INSERT INTO message_sightings(
-                      channel_id, ts, content_sha256, device_id, source,
-                      first_seen, last_seen, sightings, first_snapshot_id,
-                      last_snapshot_id, last_state_sha256, ingested_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-                    ON CONFLICT(channel_id, ts, content_sha256, device_id, source)
-                    DO UPDATE SET
-                      sightings=message_sightings.sightings + 1,
-                      last_snapshot_id=excluded.last_snapshot_id,
-                      last_state_sha256=excluded.last_state_sha256
-                    """,
-                    (
-                        obs.channel_id,
-                        obs.ts,
-                        target_sha,
-                        device_id,
-                        obs.source,
-                        seen_at,
-                        seen_at,
-                        snapshot_id,
-                        snapshot_id,
-                        state_sha256,
-                        write_time,
-                    ),
-                )
-            else:
-                self._conn.execute(
-                    """
-                    INSERT INTO message_sightings(
-                      channel_id, ts, content_sha256, device_id, source,
-                      first_seen, last_seen, sightings, first_snapshot_id,
-                      last_snapshot_id, last_state_sha256, ingested_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-                    ON CONFLICT(channel_id, ts, content_sha256, device_id, source)
-                    DO UPDATE SET
-                      last_seen=excluded.last_seen,
-                      sightings=message_sightings.sightings + 1,
-                      last_snapshot_id=excluded.last_snapshot_id,
-                      last_state_sha256=excluded.last_state_sha256
-                    """,
-                    (
-                        obs.channel_id,
-                        obs.ts,
-                        target_sha,
-                        device_id,
-                        obs.source,
-                        seen_at,
-                        seen_at,
-                        snapshot_id,
-                        snapshot_id,
-                        state_sha256,
-                        write_time,
-                    ),
-                )
-        if write_change_log:
+            # Always advance sighting last_seen for capture provenance / get_message
+            # (R19 #4). Selection salt is bounded by skipping presence-only version
+            # exports below and freezing MV.last_seen (R18 #1).
+            self._conn.execute(
+                """
+                INSERT INTO message_sightings(
+                  channel_id, ts, content_sha256, device_id, source,
+                  first_seen, last_seen, sightings, first_snapshot_id,
+                  last_snapshot_id, last_state_sha256, ingested_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                ON CONFLICT(channel_id, ts, content_sha256, device_id, source)
+                DO UPDATE SET
+                  last_seen=excluded.last_seen,
+                  sightings=message_sightings.sightings + 1,
+                  last_snapshot_id=excluded.last_snapshot_id,
+                  last_state_sha256=excluded.last_state_sha256
+                """,
+                (
+                    obs.channel_id,
+                    obs.ts,
+                    target_sha,
+                    device_id,
+                    obs.source,
+                    seen_at,
+                    seen_at,
+                    snapshot_id,
+                    snapshot_id,
+                    state_sha256,
+                    write_time,
+                ),
+            )
+        if write_change_log and presence_only and not inserted_new:
+            # Presence restamp: sightings only — no version outbox growth from
+            # eligibility downgrades or selection restamps (R18 #1 / R19 #4/#5).
+            pass
+        elif write_change_log:
             # P1-2: emit message_version on new insert *and* on reply-meta /
             # attachment upgrades. Canonical payload identity strips volatile
             # watermarks so idle cycles with unchanged content insert 0 rows.

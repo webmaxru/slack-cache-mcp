@@ -578,20 +578,28 @@ def _apply_message_version(
     )
     selection_only = bool(payload.get("selection_watermark_only"))
     # Body-only exports may carry a stored pair with reply_observed_at="" to
-    # suppress inventing fresh reply evidence (R15 #4). Legacy payloads omit
-    # the key and still record at selection time.
+    # suppress inventing fresh reply-pair evidence (R15 #4). Legacy payloads
+    # omit the key and still record at selection time.
+    suppress_reply_history = False
     if selection_only:
         record_thread = False
         thread_seen: str | None = None
+        suppress_reply_history = True
+    elif has_reply_obs_key and not reply_observed_at:
+        # Empty reply_observed_at: do not record raw reply-pair history, but
+        # still allow captured-reply + subscription bookkeeping (R19 #6).
+        record_thread = True
+        thread_seen = selection_seen
+        suppress_reply_history = True
     elif has_reply_obs_key:
-        record_thread = bool(reply_observed_at)
-        thread_seen = reply_observed_at or None
+        record_thread = True
+        thread_seen = reply_observed_at
     else:
         record_thread = True
         thread_seen = selection_seen
-    # Without a dated reply observation, merge selection bounds only — do not
-    # overwrite newer local reply evidence with a stale pair (R18 #5).
-    if not record_thread:
+    # Without a dated reply observation, do not overwrite newer local reply
+    # evidence with a stale pair (R18 #5).
+    if suppress_reply_history:
         obs = replace(
             obs,
             reply_count=None,

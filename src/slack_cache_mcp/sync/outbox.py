@@ -34,12 +34,13 @@ def canonical_payload_identity(payload: dict[str, Any]) -> dict[str, Any]:
     stable = {
         key: value for key, value in payload.items() if key not in _VOLATILE_IDENTITY_FIELDS
     }
-    # Eligibility bit (not the timestamp): body-only ``reply_observed_at=""``
-    # then a later dated observation must mint a distinct fact (R18 #7).
-    if "reply_observed_at" in payload:
-        stable["reply_observation"] = bool(
-            str(payload.get("reply_observed_at") or "")
-        )
+    # Eligibility bit (not the timestamp): dated observation must mint a
+    # distinct fact after an undated export (R18 #7). Only set when true so
+    # empty/presence exports do not identity-downgrade a dated tip (R19 #5).
+    if "reply_observed_at" in payload and str(
+        payload.get("reply_observed_at") or ""
+    ):
+        stable["reply_observation"] = True
     raw = stable.get("raw")
     if isinstance(raw, dict):
         stable["raw"] = {

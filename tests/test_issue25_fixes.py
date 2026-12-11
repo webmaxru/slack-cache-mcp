@@ -4933,6 +4933,15 @@ def test_copilot_r15_body_only_suppresses_reply_observation_export(
         seen_at=t2,
         hlc="2-0-dev1",
     )
+    before_n = int(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT COUNT(*) AS c FROM change_log
+            WHERE entity='message_version' AND entity_key=? AND device_id='dev1'
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha}",),
+        ).fetchone()["c"]
+    )
     obs_body = _msg("C09J9G50PSQ", ts, "A", thread_ts=ts)
     assert obs_body.content_sha256 == sha
     repo.ingest_observation(
@@ -4953,10 +4962,22 @@ def test_copilot_r15_body_only_suppresses_reply_observation_export(
             (f"C09J9G50PSQ|{ts}|{sha}",),
         ).fetchone()["payload_json"]
     )
+    after_n = int(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT COUNT(*) AS c FROM change_log
+            WHERE entity='message_version' AND entity_key=? AND device_id='dev1'
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha}",),
+        ).fetchone()["c"]
+    )
+    # Body-only after a dated tip must not eligibility-downgrade into a new
+    # outbox row (R19 #5); peers keep the dated observation only.
+    assert after_n == before_n
     assert tip.get("reply_count") == 1
     assert tip.get("latest_reply") == lr
-    assert tip.get("reply_observed_at") == ""
-    # Peer apply must not mint a fresh observation at the body-only capture time.
+    assert tip.get("reply_observed_at") == t1
+    # Dated tip records at t1; body-only restamp must not invent t3 evidence.
     peer = SqliteRepository(tmp_path / "r15-body-only-peer.db")
     _setup(peer)
     apply_change_row(
@@ -4966,7 +4987,7 @@ def test_copilot_r15_body_only_suppresses_reply_observation_export(
             "entity": "message_version",
             "entity_key": f"C09J9G50PSQ|{ts}|{sha}",
             "op": "upsert",
-            "hlc": "3-0-dev1",
+            "hlc": "1-0-dev1",
             "payload": tip,
         },
         record_outbox=False,
@@ -4979,7 +5000,8 @@ def test_copilot_r15_body_only_suppresses_reply_observation_export(
         """,
         ("C09J9G50PSQ", ts),
     ).fetchall()
-    assert rows == []
+    assert [str(r["observed_at"]) for r in rows] == [t1]
+    assert t3 not in {str(r["observed_at"]) for r in rows}
     peer.close()
     repo.close()
 
@@ -5195,6 +5217,15 @@ def test_copilot_r17_skip_thread_obs_suppresses_reply_observed_at(
         seen_at=t2,
         hlc="2-0-dev1",
     )
+    before_n = int(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT COUNT(*) AS c FROM change_log
+            WHERE entity='message_version' AND entity_key=? AND device_id='dev1'
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha}",),
+        ).fetchone()["c"]
+    )
     obs_skip = _msg(
         "C09J9G50PSQ",
         ts,
@@ -5214,6 +5245,26 @@ def test_copilot_r17_skip_thread_obs_suppresses_reply_observed_at(
         hlc="3-0-dev1",
         record_thread_observations=False,
     )
+    # Presence-only must not overwrite reply meta or salt a new tip (R19 #2/#5).
+    row = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT reply_count, latest_reply FROM message_versions
+        WHERE channel_id=? AND ts=? AND content_sha256=?
+        """,
+        ("C09J9G50PSQ", ts, sha),
+    ).fetchone()
+    assert int(row["reply_count"]) == 1
+    assert row["latest_reply"] == lr
+    after_n = int(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT COUNT(*) AS c FROM change_log
+            WHERE entity='message_version' AND entity_key=? AND device_id='dev1'
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha}",),
+        ).fetchone()["c"]
+    )
+    assert after_n == before_n
     tip = json.loads(
         repo._conn.execute(  # noqa: SLF001
             """
@@ -5224,8 +5275,7 @@ def test_copilot_r17_skip_thread_obs_suppresses_reply_observed_at(
             (f"C09J9G50PSQ|{ts}|{sha}",),
         ).fetchone()["payload_json"]
     )
-    assert tip.get("reply_count") == 2
-    assert tip.get("reply_observed_at") == ""
+    assert tip.get("reply_count") == 1
     repo.close()
 
 
@@ -5758,4 +5808,318 @@ def test_copilot_r18_dated_upgrade_after_empty_reply_obs_salts(
         "SELECT COUNT(*) AS c FROM change_log WHERE entity_key=?", (key,)
     ).fetchone()["c"]
     assert int(n) == 2
+    # Dated → empty must not salt an eligibility downgrade (R19 #5).
+    assert (
+        repo.append_entity_change(
+            hlc="3-0-dev1",
+            device_id="dev1",
+            entity="message_version",
+            entity_key=key,
+            payload={**base, "reply_observed_at": ""},
+            commit=True,
+        )
+        is False
+    )
+    repo.close()
+
+
+def test_copilot_r19_presence_preserves_reply_meta(tmp_path: Path) -> None:
+    """Presence-only must not overwrite a newer stored reply pair (R19 #2)."""
+    repo = SqliteRepository(tmp_path / "r19-presence-meta.db")
+    _setup(repo)
+    ts = "100.000001"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    lr = "200.000001"
+    obs = _msg(
+        "C09J9G50PSQ",
+        ts,
+        "parent",
+        thread_ts=ts,
+        reply_count=2,
+        latest_reply=lr,
+        reply_users=["U1", "U2"],
+    )
+    sha = obs.content_sha256
+    repo.ingest_observation(
+        obs,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    stale = _msg(
+        "C09J9G50PSQ",
+        ts,
+        "parent",
+        thread_ts=ts,
+        reply_count=1,
+        latest_reply="150.000001",
+        reply_users=["U1"],
+    )
+    assert stale.content_sha256 == sha
+    repo.ingest_observation(
+        stale,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at=t2,
+        hlc="2-0-dev1",
+        record_thread_observations=False,
+    )
+    row = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT reply_count, latest_reply, raw_json FROM message_versions
+        WHERE channel_id=? AND ts=? AND content_sha256=?
+        """,
+        ("C09J9G50PSQ", ts, sha),
+    ).fetchone()
+    assert int(row["reply_count"]) == 2
+    assert row["latest_reply"] == lr
+    import json
+
+    assert json.loads(row["raw_json"]).get("reply_users") == ["U1", "U2"]
+    repo.close()
+
+
+def test_copilot_r19_presence_advances_sighting_not_version_outbox(
+    tmp_path: Path,
+) -> None:
+    """Presence restamp updates sighting time without salting version tips (R19 #4)."""
+    repo = SqliteRepository(tmp_path / "r19-sighting.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    obs_a = _msg("C09J9G50PSQ", ts, "A")
+    obs_b = _msg("C09J9G50PSQ", ts, "B")
+    sha_b = obs_b.content_sha256
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    repo.ingest_observation(
+        obs_b,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at=t1,
+        hlc="2-0-dev1",
+    )
+    before = int(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT COUNT(*) AS c FROM change_log
+            WHERE entity='message_version' AND entity_key=?
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha_b}",),
+        ).fetchone()["c"]
+    )
+    repo.ingest_observation(
+        obs_b,
+        device_id="dev1",
+        snapshot_id="snap2",
+        state_sha256="s3",
+        seen_at=t2,
+        hlc="3-0-dev1",
+        record_thread_observations=False,
+    )
+    after = int(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT COUNT(*) AS c FROM change_log
+            WHERE entity='message_version' AND entity_key=?
+            """,
+            (f"C09J9G50PSQ|{ts}|{sha_b}",),
+        ).fetchone()["c"]
+    )
+    assert after == before
+    sight = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT last_seen, last_snapshot_id FROM message_sightings
+        WHERE channel_id=? AND ts=? AND content_sha256=? AND device_id='dev1'
+        """,
+        ("C09J9G50PSQ", ts, sha_b),
+    ).fetchone()
+    assert sight["last_seen"] == t2
+    assert sight["last_snapshot_id"] == "snap2"
+    mv_ls = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT last_seen FROM message_versions
+        WHERE channel_id=? AND ts=? AND content_sha256=?
+        """,
+        ("C09J9G50PSQ", ts, sha_b),
+    ).fetchone()["last_seen"]
+    assert mv_ls == t1
+    repo.close()
+
+
+def test_copilot_r19_empty_reply_obs_still_records_captured_reply(
+    tmp_path: Path,
+) -> None:
+    """reply_observed_at='' must still bookkeep captured replies (R19 #6)."""
+    repo = SqliteRepository(tmp_path / "r19-captured.db")
+    _setup(repo)
+    parent = "100.000001"
+    reply_ts = "100.000002"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    obs = _msg("C09J9G50PSQ", reply_ts, "reply", thread_ts=parent)
+    sha = obs.content_sha256
+    applied, _ = apply_change_row(
+        repo,
+        {
+            "device_id": "peer1",
+            "entity": "message_version",
+            "entity_key": f"C09J9G50PSQ|{reply_ts}|{sha}",
+            "op": "upsert",
+            "hlc": "1-0-peer1",
+            "payload": {
+                "channel_id": "C09J9G50PSQ",
+                "ts": reply_ts,
+                "workspace_key": "T09J9G50P00",
+                "content_sha256": sha,
+                "text": "reply",
+                "search_text": "reply",
+                "raw": dict(obs.raw),
+                "source": "redux.messages",
+                "source_rank": 80,
+                "is_partial": False,
+                "is_deletion": False,
+                "user_id": "U1",
+                "thread_ts": parent,
+                "first_seen": t1,
+                "last_seen": t1,
+                "reply_observed_at": "",
+            },
+        },
+        record_outbox=False,
+    )
+    assert applied is True
+    thr = repo._conn.execute(  # noqa: SLF001
+        "SELECT 1 FROM threads WHERE channel_id=? AND thread_ts=?",
+        ("C09J9G50PSQ", parent),
+    ).fetchone()
+    assert thr is not None
+    obs_row = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT 1 FROM thread_observations
+        WHERE channel_id=? AND thread_ts=? AND source='derived.captured_reply'
+        """,
+        ("C09J9G50PSQ", parent),
+    ).fetchone()
+    assert obs_row is not None
+    repo.close()
+
+
+def test_copilot_r19_fold_presence_freezes_filed_target(tmp_path: Path) -> None:
+    """Unfiled→filed fold under presence-only must freeze the survivor (R19 #3)."""
+    from slack_cache_mcp.domain.models import MessageObservation
+    from slack_cache_mcp.ingest.hashing import content_sha256
+
+    repo = SqliteRepository(tmp_path / "r19-fold.db")
+    _setup(repo)
+    ts = "1795443569.208079"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    # Filed version first.
+    filed_raw = {
+        "ts": ts,
+        "user": "U1",
+        "text": "hello",
+        "type": "message",
+        "files": [{"id": "F1"}],
+    }
+    filed = MessageObservation(
+        channel_id="C09J9G50PSQ",
+        ts=ts,
+        workspace_key="T09J9G50P00",
+        user_id="U1",
+        thread_ts=None,
+        subtype=None,
+        text="hello",
+        search_text="hello",
+        content_sha256=content_sha256(filed_raw),
+        edited_ts=None,
+        is_deletion=False,
+        is_partial=False,
+        source="redux.messages",
+        source_rank=80,
+        raw=filed_raw,
+        reply_count=None,
+        latest_reply=None,
+        reply_users=[],
+        file_ids=["F1"],
+    )
+    repo.ingest_observation(
+        filed,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    unfiled_raw = {"ts": ts, "user": "U1", "text": "hello", "type": "message"}
+    unfiled = MessageObservation(
+        channel_id="C09J9G50PSQ",
+        ts=ts,
+        workspace_key="T09J9G50P00",
+        user_id="U1",
+        thread_ts=None,
+        subtype=None,
+        text="hello",
+        search_text="hello",
+        content_sha256=content_sha256(unfiled_raw),
+        edited_ts=None,
+        is_deletion=False,
+        is_partial=False,
+        source="redux.messages",
+        source_rank=80,
+        raw=unfiled_raw,
+        reply_count=None,
+        latest_reply=None,
+        reply_users=[],
+        file_ids=[],
+    )
+    assert unfiled.content_sha256 != filed.content_sha256
+    before = int(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT COUNT(*) AS c FROM change_log
+            WHERE entity='message_version' AND entity_key=?
+            """,
+            (f"C09J9G50PSQ|{ts}|{filed.content_sha256}",),
+        ).fetchone()["c"]
+    )
+    repo.ingest_observation(
+        unfiled,
+        device_id="dev1",
+        snapshot_id="snap2",
+        state_sha256="s2",
+        seen_at=t2,
+        hlc="2-0-dev1",
+        record_thread_observations=False,
+    )
+    after = int(
+        repo._conn.execute(  # noqa: SLF001
+            """
+            SELECT COUNT(*) AS c FROM change_log
+            WHERE entity='message_version' AND entity_key=?
+            """,
+            (f"C09J9G50PSQ|{ts}|{filed.content_sha256}",),
+        ).fetchone()["c"]
+    )
+    assert after == before
+    mv_ls = repo._conn.execute(  # noqa: SLF001
+        """
+        SELECT last_seen FROM message_versions
+        WHERE channel_id=? AND ts=? AND content_sha256=?
+        """,
+        ("C09J9G50PSQ", ts, filed.content_sha256),
+    ).fetchone()["last_seen"]
+    assert mv_ls == t1
     repo.close()
