@@ -4,32 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from slack_cache_mcp.config import load_settings
 from slack_cache_mcp.pipeline import run_snapshot_once
 from slack_cache_mcp.store.sqlite.repo import SqliteRepository
 from tests.fixture_gen.build_profile import build_synthetic_profile
 
 
-def test_pipeline_ingest_and_idempotent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Avoid Windows CI keyring flakiness across two snapshot cycles in one test:
-    # keyring can verify at create then fail to reload, with no device.secrets fallback.
-    # Patch the name bound in bundle (where pipeline calls ensure_local_device).
-    import slack_cache_mcp.sync.bundle as bundle_mod
-    import slack_cache_mcp.sync.device as device_mod
-
-    def _file_backed(
-        data_dir: Path, *, label: str = "local", prefer_keyring: bool = True
-    ):
-        return device_mod.load_or_create_device(
-            data_dir, label=label, prefer_keyring=False
-        )
-
-    monkeypatch.setattr(bundle_mod, "load_or_create_device", _file_backed)
-
+def test_pipeline_ingest_and_idempotent(tmp_path: Path) -> None:
     profile = build_synthetic_profile(tmp_path / "profile")
     data = tmp_path / "data"
     settings = load_settings(data_dir=data, source=profile)
