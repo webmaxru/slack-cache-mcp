@@ -185,8 +185,8 @@ def _decode_ts_cursor(cursor: str) -> str:
     return ts
 
 
-def _raw_has_blocks_or_files(raw_json: str | None) -> bool:
-    obj = _loads_dict(raw_json)
+def _raw_has_blocks_or_files(raw: str | dict[str, Any] | None) -> bool:
+    obj = raw if isinstance(raw, dict) else _loads_dict(raw)
     files = obj.get("files")
     if isinstance(files, list) and any(isinstance(f, dict) and f.get("id") for f in files):
         return True
@@ -6283,256 +6283,147 @@ class SqliteRepository:
         if ch.raw.get("isNonExistent") or ch.raw.get("is_non_existent"):
             return
         raw = json.dumps(ch.raw, ensure_ascii=False)
-        if hlc_lww:
-            existing = self._conn.execute(
-                "SELECT * FROM channels WHERE channel_id=?",
-                (ch.channel_id,),
-            ).fetchone()
-            if existing is None:
-                # workspace_key is required on insert; seed its clock even when
-                # sparse fields below may be null.
-                if incoming_field_hlcs is not None:
-                    field_hlcs = {
-                        "workspace_key": incoming_field_hlcs.get(
-                            "workspace_key", _UNKNOWN_FIELD_HLC
-                        )
-                    }
-                elif fill_nulls_only:
-                    field_hlcs = {"workspace_key": _UNKNOWN_FIELD_HLC}
-                else:
-                    field_hlcs = {"workspace_key": hlc}
-                field_hlcs.update(
-                    _directory_seed_field_hlcs(
-                        (
-                            ("name", ch.name),
-                            ("topic", ch.topic),
-                            ("purpose", ch.purpose),
-                            ("im_user_id", ch.im_user_id),
-                            ("context_team_id", ch.context_team_id),
-                        ),
-                        hlc=hlc,
-                        incoming_field_hlcs=incoming_field_hlcs,
-                        fill_nulls_only=fill_nulls_only,
+        _ = hlc_lww  # callers always pass True; non-HLC path removed
+        existing = self._conn.execute(
+            "SELECT * FROM channels WHERE channel_id=?",
+            (ch.channel_id,),
+        ).fetchone()
+        if existing is None:
+            # workspace_key is required on insert; seed its clock even when
+            # sparse fields below may be null.
+            if incoming_field_hlcs is not None:
+                field_hlcs = {
+                    "workspace_key": incoming_field_hlcs.get(
+                        "workspace_key", _UNKNOWN_FIELD_HLC
                     )
-                )
-                self._conn.execute(
-                    """
-                    INSERT INTO channels(
-                      channel_id, workspace_key, context_team_id, name, kind,
-                      is_ext_shared, is_archived, is_member, topic, purpose, im_user_id,
-                      raw_json, first_seen, last_seen, updated_hlc, field_hlcs_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        ch.channel_id,
-                        ch.workspace_key,
-                        ch.context_team_id,
-                        ch.name,
-                        ch.kind,
-                        1 if ch.is_ext_shared else 0,
-                        1 if ch.is_archived else 0,
-                        1 if ch.is_member else 0,
-                        ch.topic,
-                        ch.purpose,
-                        ch.im_user_id,
-                        raw,
-                        seen_at,
-                        seen_at,
-                        hlc,
-                        _dump_field_hlcs(field_hlcs),
-                    ),
-                )
+                }
+            elif fill_nulls_only:
+                field_hlcs = {"workspace_key": _UNKNOWN_FIELD_HLC}
             else:
-                field_hlcs = _load_field_hlcs(existing["field_hlcs_json"])
-                effective_fill_nulls = fill_nulls_only or (
-                    historical and not str(existing["updated_hlc"] or "").startswith("0-")
+                field_hlcs = {"workspace_key": hlc}
+            field_hlcs.update(
+                _directory_seed_field_hlcs(
+                    (
+                        ("name", ch.name),
+                        ("topic", ch.topic),
+                        ("purpose", ch.purpose),
+                        ("im_user_id", ch.im_user_id),
+                        ("context_team_id", ch.context_team_id),
+                    ),
+                    hlc=hlc,
+                    incoming_field_hlcs=incoming_field_hlcs,
+                    fill_nulls_only=fill_nulls_only,
                 )
+            )
+            self._conn.execute(
+                """
+                INSERT INTO channels(
+                  channel_id, workspace_key, context_team_id, name, kind,
+                  is_ext_shared, is_archived, is_member, topic, purpose, im_user_id,
+                  raw_json, first_seen, last_seen, updated_hlc, field_hlcs_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ch.channel_id,
+                    ch.workspace_key,
+                    ch.context_team_id,
+                    ch.name,
+                    ch.kind,
+                    1 if ch.is_ext_shared else 0,
+                    1 if ch.is_archived else 0,
+                    1 if ch.is_member else 0,
+                    ch.topic,
+                    ch.purpose,
+                    ch.im_user_id,
+                    raw,
+                    seen_at,
+                    seen_at,
+                    hlc,
+                    _dump_field_hlcs(field_hlcs),
+                ),
+            )
+        else:
+            field_hlcs = _load_field_hlcs(existing["field_hlcs_json"])
+            effective_fill_nulls = fill_nulls_only or (
+                historical and not str(existing["updated_hlc"] or "").startswith("0-")
+            )
 
-                def _take(field: str, current: Any, incoming: Any) -> Any:
-                    return _directory_take_field(
-                        field_hlcs,
-                        field,
-                        current,
-                        incoming,
-                        hlc=hlc,
-                        incoming_field_hlcs=incoming_field_hlcs,
-                        force_fields=force_fields,
-                        effective_fill_nulls=effective_fill_nulls,
-                    )
-
-                # workspace_key is required; still LWW by its own field clock so
-                # opposite delivery orders converge.
-                workspace_key = _take("workspace_key", existing["workspace_key"], ch.workspace_key)
-                name = _take("name", existing["name"], ch.name)
-                topic = _take("topic", existing["topic"], ch.topic)
-                purpose = _take("purpose", existing["purpose"], ch.purpose)
-                im_user_id = _take("im_user_id", existing["im_user_id"], ch.im_user_id)
-                context_team_id = _take(
-                    "context_team_id", existing["context_team_id"], ch.context_team_id
-                )
-                _directory_apply_repair_hlc(
+            def _take(field: str, current: Any, incoming: Any) -> Any:
+                return _directory_take_field(
                     field_hlcs,
+                    field,
+                    current,
+                    incoming,
+                    hlc=hlc,
+                    incoming_field_hlcs=incoming_field_hlcs,
                     force_fields=force_fields,
                     effective_fill_nulls=effective_fill_nulls,
-                    incoming_field_hlcs=incoming_field_hlcs,
                 )
-                # Normal LWW for kind/raw/flags. force_fields may only override when the
-                # stored raw is still an isNonExistent stub (do not rewind newer real rows).
-                row_wins = _directory_row_wins(
-                    hlc=hlc,
-                    existing_updated_hlc=existing["updated_hlc"],
-                    effective_fill_nulls=effective_fill_nulls,
-                )
-                if force_fields and not effective_fill_nulls and not row_wins:
-                    existing_raw = _loads_dict(existing["raw_json"])
-                    if existing_raw.get("isNonExistent") or existing_raw.get(
-                        "is_non_existent"
-                    ):
-                        row_wins = True
-                kind = ch.kind if row_wins else existing["kind"]
-                is_ext_shared = (
-                    (1 if ch.is_ext_shared else 0) if row_wins else existing["is_ext_shared"]
-                )
-                is_archived = (1 if ch.is_archived else 0) if row_wins else existing["is_archived"]
-                is_member = (1 if ch.is_member else 0) if row_wins else existing["is_member"]
-                raw_json = raw if row_wins else existing["raw_json"]
-                updated_hlc = hlc if row_wins else existing["updated_hlc"]
-                self._conn.execute(
-                    """
-                    UPDATE channels SET
-                      workspace_key=?, context_team_id=?, name=?, kind=?,
-                      is_ext_shared=?, is_archived=?, is_member=?,
-                      topic=?, purpose=?, im_user_id=?, raw_json=?,
-                      last_seen=MAX(last_seen, ?), updated_hlc=?, field_hlcs_json=?
-                    WHERE channel_id=?
-                    """,
-                    (
-                        workspace_key,
-                        context_team_id,
-                        name,
-                        kind,
-                        is_ext_shared,
-                        is_archived,
-                        is_member,
-                        topic,
-                        purpose,
-                        im_user_id,
-                        raw_json,
-                        seen_at,
-                        updated_hlc,
-                        _dump_field_hlcs(field_hlcs),
-                        ch.channel_id,
-                    ),
-                )
-            if associate_workspace:
-                self._conn.execute(
-                    """
-                    INSERT OR IGNORE INTO channel_workspaces(channel_id, workspace_key)
-                    VALUES (?, ?)
-                    """,
-                    (ch.channel_id, ch.workspace_key),
-                )
-            if ch.name:
-                self._conn.execute(
-                    """
-                    INSERT OR IGNORE INTO channel_aliases(channel_id, name, first_seen)
-                    VALUES (?, ?, ?)
-                    """,
-                    (ch.channel_id, ch.name, seen_at),
-                )
-            if write_change_log and device_id:
-                stored = self._conn.execute(
-                    "SELECT * FROM channels WHERE channel_id=?",
-                    (ch.channel_id,),
-                ).fetchone()
-                if stored is not None:
-                    ws_keys = [
-                        row["workspace_key"]
-                        for row in self._conn.execute(
-                            "SELECT workspace_key FROM channel_workspaces WHERE channel_id=?",
-                            (ch.channel_id,),
-                        ).fetchall()
-                    ]
-                    aliases = [
-                        {"name": row["name"], "first_seen": row["first_seen"]}
-                        for row in self._conn.execute(
-                            "SELECT name, first_seen FROM channel_aliases WHERE channel_id=?",
-                            (ch.channel_id,),
-                        ).fetchall()
-                    ]
-                    self.append_entity_change(
-                        hlc=str(stored["updated_hlc"] or hlc),
-                        device_id=device_id,
-                        entity="channel",
-                        entity_key=ch.channel_id,
-                        payload={
-                            "channel_id": stored["channel_id"],
-                            "workspace_key": stored["workspace_key"],
-                            "observed_workspace_key": ch.workspace_key,
-                            "workspace_keys": ws_keys,
-                            "aliases": [a["name"] for a in aliases],
-                            "alias_records": aliases,
-                            "context_team_id": stored["context_team_id"],
-                            "name": stored["name"],
-                            "kind": stored["kind"],
-                            "is_ext_shared": bool(stored["is_ext_shared"]),
-                            "is_archived": bool(stored["is_archived"]),
-                            "is_member": bool(stored["is_member"]),
-                            "topic": stored["topic"],
-                            "purpose": stored["purpose"],
-                            "im_user_id": stored["im_user_id"],
-                            "raw": json.loads(stored["raw_json"] or "{}"),
-                            "first_seen": stored["first_seen"],
-                            "last_seen": stored["last_seen"],
-                            "field_hlcs": {
-                                k: v
-                                for k, v in _load_field_hlcs(stored["field_hlcs_json"]).items()
-                                if v and v != _UNKNOWN_FIELD_HLC and not k.startswith("_")
-                            },
-                            "clock_epoch": self.directory_clock_epoch(),
-                        },
-                    )
-            if commit:
-                self._conn.commit()
-            return
-        self._conn.execute(
-            """
-            INSERT INTO channels(
-              channel_id, workspace_key, context_team_id, name, kind,
-              is_ext_shared, is_archived, is_member, topic, purpose, im_user_id,
-              raw_json, first_seen, last_seen, updated_hlc
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(channel_id) DO UPDATE SET
-              workspace_key=excluded.workspace_key,
-              name=COALESCE(excluded.name, channels.name),
-              kind=excluded.kind,
-              is_ext_shared=excluded.is_ext_shared,
-              is_archived=excluded.is_archived,
-              is_member=excluded.is_member,
-              topic=COALESCE(excluded.topic, channels.topic),
-              purpose=COALESCE(excluded.purpose, channels.purpose),
-              raw_json=excluded.raw_json,
-              last_seen=excluded.last_seen,
-              updated_hlc=excluded.updated_hlc
-            """,
-            (
-                ch.channel_id,
-                ch.workspace_key,
-                ch.context_team_id,
-                ch.name,
-                ch.kind,
-                1 if ch.is_ext_shared else 0,
-                1 if ch.is_archived else 0,
-                1 if ch.is_member else 0,
-                ch.topic,
-                ch.purpose,
-                ch.im_user_id,
-                raw,
-                seen_at,
-                seen_at,
-                hlc,
-            ),
-        )
+
+            # workspace_key is required; still LWW by its own field clock so
+            # opposite delivery orders converge.
+            workspace_key = _take("workspace_key", existing["workspace_key"], ch.workspace_key)
+            name = _take("name", existing["name"], ch.name)
+            topic = _take("topic", existing["topic"], ch.topic)
+            purpose = _take("purpose", existing["purpose"], ch.purpose)
+            im_user_id = _take("im_user_id", existing["im_user_id"], ch.im_user_id)
+            context_team_id = _take(
+                "context_team_id", existing["context_team_id"], ch.context_team_id
+            )
+            _directory_apply_repair_hlc(
+                field_hlcs,
+                force_fields=force_fields,
+                effective_fill_nulls=effective_fill_nulls,
+                incoming_field_hlcs=incoming_field_hlcs,
+            )
+            # Normal LWW for kind/raw/flags. force_fields may only override when the
+            # stored raw is still an isNonExistent stub (do not rewind newer real rows).
+            row_wins = _directory_row_wins(
+                hlc=hlc,
+                existing_updated_hlc=existing["updated_hlc"],
+                effective_fill_nulls=effective_fill_nulls,
+            )
+            if force_fields and not effective_fill_nulls and not row_wins:
+                existing_raw = _loads_dict(existing["raw_json"])
+                if existing_raw.get("isNonExistent") or existing_raw.get(
+                    "is_non_existent"
+                ):
+                    row_wins = True
+            kind = ch.kind if row_wins else existing["kind"]
+            is_ext_shared = (
+                (1 if ch.is_ext_shared else 0) if row_wins else existing["is_ext_shared"]
+            )
+            is_archived = (1 if ch.is_archived else 0) if row_wins else existing["is_archived"]
+            is_member = (1 if ch.is_member else 0) if row_wins else existing["is_member"]
+            raw_json = raw if row_wins else existing["raw_json"]
+            updated_hlc = hlc if row_wins else existing["updated_hlc"]
+            self._conn.execute(
+                """
+                UPDATE channels SET
+                  workspace_key=?, context_team_id=?, name=?, kind=?,
+                  is_ext_shared=?, is_archived=?, is_member=?,
+                  topic=?, purpose=?, im_user_id=?, raw_json=?,
+                  last_seen=MAX(last_seen, ?), updated_hlc=?, field_hlcs_json=?
+                WHERE channel_id=?
+                """,
+                (
+                    workspace_key,
+                    context_team_id,
+                    name,
+                    kind,
+                    is_ext_shared,
+                    is_archived,
+                    is_member,
+                    topic,
+                    purpose,
+                    im_user_id,
+                    raw_json,
+                    seen_at,
+                    updated_hlc,
+                    _dump_field_hlcs(field_hlcs),
+                    ch.channel_id,
+                ),
+            )
         if associate_workspace:
             self._conn.execute(
                 """
@@ -6550,29 +6441,57 @@ class SqliteRepository:
                 (ch.channel_id, ch.name, seen_at),
             )
         if write_change_log and device_id:
-            self.append_entity_change(
-                hlc=hlc,
-                device_id=device_id,
-                entity="channel",
-                entity_key=ch.channel_id,
-                payload={
-                    "channel_id": ch.channel_id,
-                    "workspace_key": ch.workspace_key,
-                    "observed_workspace_key": ch.workspace_key,
-                    "context_team_id": ch.context_team_id,
-                    "name": ch.name,
-                    "kind": ch.kind,
-                    "is_ext_shared": ch.is_ext_shared,
-                    "is_archived": ch.is_archived,
-                    "is_member": ch.is_member,
-                    "topic": ch.topic,
-                    "purpose": ch.purpose,
-                    "im_user_id": ch.im_user_id,
-                    "raw": ch.raw,
-                    "first_seen": seen_at,
-                    "last_seen": seen_at,
-                },
-            )
+            stored = self._conn.execute(
+                "SELECT * FROM channels WHERE channel_id=?",
+                (ch.channel_id,),
+            ).fetchone()
+            if stored is not None:
+                ws_keys = [
+                    row["workspace_key"]
+                    for row in self._conn.execute(
+                        "SELECT workspace_key FROM channel_workspaces WHERE channel_id=?",
+                        (ch.channel_id,),
+                    ).fetchall()
+                ]
+                aliases = [
+                    {"name": row["name"], "first_seen": row["first_seen"]}
+                    for row in self._conn.execute(
+                        "SELECT name, first_seen FROM channel_aliases WHERE channel_id=?",
+                        (ch.channel_id,),
+                    ).fetchall()
+                ]
+                self.append_entity_change(
+                    hlc=str(stored["updated_hlc"] or hlc),
+                    device_id=device_id,
+                    entity="channel",
+                    entity_key=ch.channel_id,
+                    payload={
+                        "channel_id": stored["channel_id"],
+                        "workspace_key": stored["workspace_key"],
+                        "observed_workspace_key": ch.workspace_key,
+                        "workspace_keys": ws_keys,
+                        "aliases": [a["name"] for a in aliases],
+                        "alias_records": aliases,
+                        "context_team_id": stored["context_team_id"],
+                        "name": stored["name"],
+                        "kind": stored["kind"],
+                        "is_ext_shared": bool(stored["is_ext_shared"]),
+                        "is_archived": bool(stored["is_archived"]),
+                        "is_member": bool(stored["is_member"]),
+                        "topic": stored["topic"],
+                        "purpose": stored["purpose"],
+                        "im_user_id": stored["im_user_id"],
+                        "raw": json.loads(stored["raw_json"] or "{}"),
+                        "first_seen": stored["first_seen"],
+                        "last_seen": stored["last_seen"],
+                        "field_hlcs": {
+                            k: v
+                            for k, v in _load_field_hlcs(stored["field_hlcs_json"]).items()
+                            if v and v != _UNKNOWN_FIELD_HLC and not k.startswith("_")
+                        },
+                        "clock_epoch": self.directory_clock_epoch(),
+                    },
+                )
         if commit:
             self._conn.commit()
 
@@ -6593,270 +6512,192 @@ class SqliteRepository:
         historical: bool = False,
     ) -> None:
         raw = json.dumps(user.raw, ensure_ascii=False)
+        _ = hlc_lww  # callers always pass True; non-HLC path removed
         assoc_keys = list(workspace_keys or [])
         if user.workspace_key and user.workspace_key not in assoc_keys:
             assoc_keys.append(user.workspace_key)
-        if hlc_lww:
-            existing = self._conn.execute(
-                "SELECT * FROM users WHERE user_id=?",
-                (user.user_id,),
-            ).fetchone()
-            if existing is None:
-                field_hlcs = _directory_seed_field_hlcs(
-                    (
-                        ("name", user.name),
-                        ("real_name", user.real_name),
-                        ("display_name", user.display_name),
-                        ("title", user.title),
-                        ("tz", user.tz),
-                        ("team_id", user.team_id),
-                    ),
+        existing = self._conn.execute(
+            "SELECT * FROM users WHERE user_id=?",
+            (user.user_id,),
+        ).fetchone()
+        if existing is None:
+            field_hlcs = _directory_seed_field_hlcs(
+                (
+                    ("name", user.name),
+                    ("real_name", user.real_name),
+                    ("display_name", user.display_name),
+                    ("title", user.title),
+                    ("tz", user.tz),
+                    ("team_id", user.team_id),
+                ),
+                hlc=hlc,
+                incoming_field_hlcs=incoming_field_hlcs,
+                fill_nulls_only=fill_nulls_only,
+            )
+            self._conn.execute(
+                """
+                INSERT INTO users(
+                  user_id, team_id, name, real_name, display_name, title, email,
+                  is_bot, is_deleted, is_restricted, is_ultra_restricted, is_external,
+                  tz, raw_json, first_seen, last_seen, updated_hlc, field_hlcs_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user.user_id,
+                    user.team_id,
+                    user.name,
+                    user.real_name,
+                    user.display_name,
+                    user.title,
+                    None,
+                    1 if user.is_bot else 0,
+                    1 if user.is_deleted else 0,
+                    1 if user.is_restricted else 0,
+                    1 if user.is_ultra_restricted else 0,
+                    1 if user.is_external else 0,
+                    user.tz,
+                    raw,
+                    seen_at,
+                    seen_at,
+                    hlc,
+                    _dump_field_hlcs(field_hlcs),
+                ),
+            )
+        else:
+            field_hlcs = _load_field_hlcs(existing["field_hlcs_json"])
+            effective_fill_nulls = fill_nulls_only or (
+                historical and not str(existing["updated_hlc"] or "").startswith("0-")
+            )
+
+            def _take(field: str, current: Any, incoming: Any) -> Any:
+                return _directory_take_field(
+                    field_hlcs,
+                    field,
+                    current,
+                    incoming,
                     hlc=hlc,
                     incoming_field_hlcs=incoming_field_hlcs,
-                    fill_nulls_only=fill_nulls_only,
-                )
-                self._conn.execute(
-                    """
-                    INSERT INTO users(
-                      user_id, team_id, name, real_name, display_name, title, email,
-                      is_bot, is_deleted, is_restricted, is_ultra_restricted, is_external,
-                      tz, raw_json, first_seen, last_seen, updated_hlc, field_hlcs_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        user.user_id,
-                        user.team_id,
-                        user.name,
-                        user.real_name,
-                        user.display_name,
-                        user.title,
-                        None,
-                        1 if user.is_bot else 0,
-                        1 if user.is_deleted else 0,
-                        1 if user.is_restricted else 0,
-                        1 if user.is_ultra_restricted else 0,
-                        1 if user.is_external else 0,
-                        user.tz,
-                        raw,
-                        seen_at,
-                        seen_at,
-                        hlc,
-                        _dump_field_hlcs(field_hlcs),
-                    ),
-                )
-            else:
-                field_hlcs = _load_field_hlcs(existing["field_hlcs_json"])
-                effective_fill_nulls = fill_nulls_only or (
-                    historical and not str(existing["updated_hlc"] or "").startswith("0-")
-                )
-
-                def _take(field: str, current: Any, incoming: Any) -> Any:
-                    return _directory_take_field(
-                        field_hlcs,
-                        field,
-                        current,
-                        incoming,
-                        hlc=hlc,
-                        incoming_field_hlcs=incoming_field_hlcs,
-                        force_fields=force_fields,
-                        effective_fill_nulls=effective_fill_nulls,
-                    )
-
-                name = _take("name", existing["name"], user.name)
-                real_name = _take("real_name", existing["real_name"], user.real_name)
-                display_name = _take("display_name", existing["display_name"], user.display_name)
-                title = _take("title", existing["title"], user.title)
-                tz = _take("tz", existing["tz"], user.tz)
-                team_id = _take("team_id", existing["team_id"], user.team_id)
-                _directory_apply_repair_hlc(
-                    field_hlcs,
                     force_fields=force_fields,
                     effective_fill_nulls=effective_fill_nulls,
-                    incoming_field_hlcs=incoming_field_hlcs,
                 )
-                row_wins = _directory_row_wins(
-                    hlc=hlc,
-                    existing_updated_hlc=existing["updated_hlc"],
-                    effective_fill_nulls=effective_fill_nulls,
-                )
-                flags = {
-                    "is_bot": (1 if user.is_bot else 0) if row_wins else existing["is_bot"],
-                    "is_deleted": (
-                        (1 if user.is_deleted else 0) if row_wins else existing["is_deleted"]
-                    ),
-                    "is_restricted": (
-                        (1 if user.is_restricted else 0) if row_wins else existing["is_restricted"]
-                    ),
-                    "is_ultra_restricted": (
-                        (1 if user.is_ultra_restricted else 0)
-                        if row_wins
-                        else existing["is_ultra_restricted"]
-                    ),
-                    "is_external": (
-                        (1 if user.is_external else 0) if row_wins else existing["is_external"]
-                    ),
-                }
-                raw_json = raw if row_wins else existing["raw_json"]
-                updated_hlc = hlc if row_wins else existing["updated_hlc"]
-                self._conn.execute(
-                    """
-                    UPDATE users SET
-                      team_id=?, name=?, real_name=?, display_name=?, title=?,
-                      is_bot=?, is_deleted=?, is_restricted=?, is_ultra_restricted=?,
-                      is_external=?, tz=?, raw_json=?, last_seen=MAX(last_seen, ?),
-                      updated_hlc=?, field_hlcs_json=?
-                    WHERE user_id=?
-                    """,
-                    (
-                        team_id,
-                        name,
-                        real_name,
-                        display_name,
-                        title,
-                        flags["is_bot"],
-                        flags["is_deleted"],
-                        flags["is_restricted"],
-                        flags["is_ultra_restricted"],
-                        flags["is_external"],
-                        tz,
-                        raw_json,
-                        seen_at,
-                        updated_hlc,
-                        _dump_field_hlcs(field_hlcs),
-                        user.user_id,
-                    ),
-                )
-            for wk in assoc_keys:
-                self._conn.execute(
-                    """
-                    INSERT OR IGNORE INTO user_workspaces(user_id, workspace_key)
-                    VALUES (?, ?)
-                    """,
-                    (user.user_id, wk),
-                )
-            if write_change_log and device_id:
-                stored = self._conn.execute(
-                    "SELECT * FROM users WHERE user_id=?",
-                    (user.user_id,),
-                ).fetchone()
-                ws_stored = [
-                    row["workspace_key"]
-                    for row in self._conn.execute(
-                        "SELECT workspace_key FROM user_workspaces WHERE user_id=?",
-                        (user.user_id,),
-                    ).fetchall()
-                ]
-                if stored is not None:
-                    self.append_entity_change(
-                        hlc=str(stored["updated_hlc"] or hlc),
-                        device_id=device_id,
-                        entity="user",
-                        entity_key=user.user_id,
-                        payload={
-                            "user_id": stored["user_id"],
-                            "team_id": stored["team_id"],
-                            "name": stored["name"],
-                            "real_name": stored["real_name"],
-                            "display_name": stored["display_name"],
-                            "title": stored["title"],
-                            "email": None,
-                            "is_bot": bool(stored["is_bot"]),
-                            "is_deleted": bool(stored["is_deleted"]),
-                            "is_restricted": bool(stored["is_restricted"]),
-                            "is_ultra_restricted": bool(stored["is_ultra_restricted"]),
-                            "is_external": bool(stored["is_external"]),
-                            "tz": stored["tz"],
-                            "raw": json.loads(stored["raw_json"] or "{}"),
-                            "workspace_key": ws_stored[0] if ws_stored else None,
-                            "workspace_keys": ws_stored,
-                            "first_seen": stored["first_seen"],
-                            "last_seen": stored["last_seen"],
-                            "field_hlcs": {
-                                k: v
-                                for k, v in _load_field_hlcs(stored["field_hlcs_json"]).items()
-                                if v and v != _UNKNOWN_FIELD_HLC and not k.startswith("_")
-                            },
-                            "clock_epoch": self.directory_clock_epoch(),
-                        },
-                    )
-            if commit:
-                self._conn.commit()
-            return
-        self._conn.execute(
-            """
-            INSERT INTO users(
-              user_id, team_id, name, real_name, display_name, title, email,
-              is_bot, is_deleted, is_restricted, is_ultra_restricted, is_external,
-              tz, raw_json, first_seen, last_seen, updated_hlc
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-              name=COALESCE(excluded.name, users.name),
-              real_name=COALESCE(excluded.real_name, users.real_name),
-              display_name=COALESCE(excluded.display_name, users.display_name),
-              title=COALESCE(excluded.title, users.title),
-              is_bot=excluded.is_bot,
-              is_deleted=excluded.is_deleted,
-              is_restricted=excluded.is_restricted,
-              is_ultra_restricted=excluded.is_ultra_restricted,
-              is_external=excluded.is_external,
-              raw_json=excluded.raw_json,
-              last_seen=excluded.last_seen,
-              updated_hlc=excluded.updated_hlc
-            """,
-            (
-                user.user_id,
-                user.team_id,
-                user.name,
-                user.real_name,
-                user.display_name,
-                user.title,
-                None,
-                1 if user.is_bot else 0,
-                1 if user.is_deleted else 0,
-                1 if user.is_restricted else 0,
-                1 if user.is_ultra_restricted else 0,
-                1 if user.is_external else 0,
-                user.tz,
-                raw,
-                seen_at,
-                seen_at,
-                hlc,
-            ),
-        )
-        if user.workspace_key:
+
+            name = _take("name", existing["name"], user.name)
+            real_name = _take("real_name", existing["real_name"], user.real_name)
+            display_name = _take("display_name", existing["display_name"], user.display_name)
+            title = _take("title", existing["title"], user.title)
+            tz = _take("tz", existing["tz"], user.tz)
+            team_id = _take("team_id", existing["team_id"], user.team_id)
+            _directory_apply_repair_hlc(
+                field_hlcs,
+                force_fields=force_fields,
+                effective_fill_nulls=effective_fill_nulls,
+                incoming_field_hlcs=incoming_field_hlcs,
+            )
+            row_wins = _directory_row_wins(
+                hlc=hlc,
+                existing_updated_hlc=existing["updated_hlc"],
+                effective_fill_nulls=effective_fill_nulls,
+            )
+            flags = {
+                "is_bot": (1 if user.is_bot else 0) if row_wins else existing["is_bot"],
+                "is_deleted": (
+                    (1 if user.is_deleted else 0) if row_wins else existing["is_deleted"]
+                ),
+                "is_restricted": (
+                    (1 if user.is_restricted else 0) if row_wins else existing["is_restricted"]
+                ),
+                "is_ultra_restricted": (
+                    (1 if user.is_ultra_restricted else 0)
+                    if row_wins
+                    else existing["is_ultra_restricted"]
+                ),
+                "is_external": (
+                    (1 if user.is_external else 0) if row_wins else existing["is_external"]
+                ),
+            }
+            raw_json = raw if row_wins else existing["raw_json"]
+            updated_hlc = hlc if row_wins else existing["updated_hlc"]
+            self._conn.execute(
+                """
+                UPDATE users SET
+                  team_id=?, name=?, real_name=?, display_name=?, title=?,
+                  is_bot=?, is_deleted=?, is_restricted=?, is_ultra_restricted=?,
+                  is_external=?, tz=?, raw_json=?, last_seen=MAX(last_seen, ?),
+                  updated_hlc=?, field_hlcs_json=?
+                WHERE user_id=?
+                """,
+                (
+                    team_id,
+                    name,
+                    real_name,
+                    display_name,
+                    title,
+                    flags["is_bot"],
+                    flags["is_deleted"],
+                    flags["is_restricted"],
+                    flags["is_ultra_restricted"],
+                    flags["is_external"],
+                    tz,
+                    raw_json,
+                    seen_at,
+                    updated_hlc,
+                    _dump_field_hlcs(field_hlcs),
+                    user.user_id,
+                ),
+            )
+        for wk in assoc_keys:
             self._conn.execute(
                 """
                 INSERT OR IGNORE INTO user_workspaces(user_id, workspace_key)
                 VALUES (?, ?)
                 """,
-                (user.user_id, user.workspace_key),
+                (user.user_id, wk),
             )
         if write_change_log and device_id:
-            self.append_entity_change(
-                hlc=hlc,
-                device_id=device_id,
-                entity="user",
-                entity_key=user.user_id,
-                payload={
-                    "user_id": user.user_id,
-                    "team_id": user.team_id,
-                    "name": user.name,
-                    "real_name": user.real_name,
-                    "display_name": user.display_name,
-                    "title": user.title,
-                    "email": None,
-                    "is_bot": user.is_bot,
-                    "is_deleted": user.is_deleted,
-                    "is_restricted": user.is_restricted,
-                    "is_ultra_restricted": user.is_ultra_restricted,
-                    "is_external": user.is_external,
-                    "tz": user.tz,
-                    "raw": user.raw,
-                    "workspace_key": user.workspace_key,
-                    "first_seen": seen_at,
-                    "last_seen": seen_at,
-                },
-            )
+            stored = self._conn.execute(
+                "SELECT * FROM users WHERE user_id=?",
+                (user.user_id,),
+            ).fetchone()
+            ws_stored = [
+                row["workspace_key"]
+                for row in self._conn.execute(
+                    "SELECT workspace_key FROM user_workspaces WHERE user_id=?",
+                    (user.user_id,),
+                ).fetchall()
+            ]
+            if stored is not None:
+                self.append_entity_change(
+                    hlc=str(stored["updated_hlc"] or hlc),
+                    device_id=device_id,
+                    entity="user",
+                    entity_key=user.user_id,
+                    payload={
+                        "user_id": stored["user_id"],
+                        "team_id": stored["team_id"],
+                        "name": stored["name"],
+                        "real_name": stored["real_name"],
+                        "display_name": stored["display_name"],
+                        "title": stored["title"],
+                        "email": None,
+                        "is_bot": bool(stored["is_bot"]),
+                        "is_deleted": bool(stored["is_deleted"]),
+                        "is_restricted": bool(stored["is_restricted"]),
+                        "is_ultra_restricted": bool(stored["is_ultra_restricted"]),
+                        "is_external": bool(stored["is_external"]),
+                        "tz": stored["tz"],
+                        "raw": json.loads(stored["raw_json"] or "{}"),
+                        "workspace_key": ws_stored[0] if ws_stored else None,
+                        "workspace_keys": ws_stored,
+                        "first_seen": stored["first_seen"],
+                        "last_seen": stored["last_seen"],
+                        "field_hlcs": {
+                            k: v
+                            for k, v in _load_field_hlcs(stored["field_hlcs_json"]).items()
+                            if v and v != _UNKNOWN_FIELD_HLC and not k.startswith("_")
+                        },
+                        "clock_epoch": self.directory_clock_epoch(),
+                    },
+                )
         if commit:
             self._conn.commit()
 
@@ -7024,7 +6865,12 @@ class SqliteRepository:
         )
 
     def live_selection_last_seen(
-        self, channel_id: str, ts: str, content_sha256: str
+        self,
+        channel_id: str,
+        ts: str,
+        content_sha256: str,
+        *,
+        mv_last_seen: str | None = None,
     ) -> str | None:
         """Trustworthy selection watermark for choose_current / corrective.
 
@@ -7033,34 +6879,104 @@ class SqliteRepository:
         historical harvest MAX dominate when a live/MV stamp exists (R11 #2);
         historical-only versions use the stable MV watermark (R12 #5).
         """
-        live_row = self._conn.execute(
-            """
-            SELECT MAX(last_seen) AS ls FROM message_sightings
-            WHERE channel_id=? AND ts=? AND content_sha256=?
-              AND source NOT LIKE '%historical%'
-            """,
-            (channel_id, ts, content_sha256),
-        ).fetchone()
-        live = str(live_row["ls"]) if live_row is not None and live_row["ls"] else ""
-        hist_row = self._conn.execute(
-            """
-            SELECT MAX(last_seen) AS ls FROM message_sightings
-            WHERE channel_id=? AND ts=? AND content_sha256=?
-              AND source LIKE '%historical%'
-            """,
-            (channel_id, ts, content_sha256),
-        ).fetchone()
-        hist_max = (
-            str(hist_row["ls"]) if hist_row is not None and hist_row["ls"] else ""
+        return self._live_selection_last_seen_computed(
+            channel_id,
+            ts,
+            content_sha256,
+            mv_last_seen=mv_last_seen,
         )
-        mv_row = self._conn.execute(
+
+    def live_selection_last_seen_many(
+        self, channel_id: str, ts: str, content_shas: list[str]
+    ) -> dict[str, str | None]:
+        """Batch ``live_selection_last_seen`` for multi-version reproject."""
+        if not content_shas:
+            return {}
+        # One sighting scan + one MV scan for all shas of this (channel, ts).
+        sight_rows = self._conn.execute(
             """
-            SELECT last_seen FROM message_versions
+            SELECT content_sha256, source, first_seen, last_seen
+            FROM message_sightings
+            WHERE channel_id=? AND ts=?
+            """,
+            (channel_id, ts),
+        ).fetchall()
+        by_sha: dict[str, list[sqlite3.Row]] = {sha: [] for sha in content_shas}
+        for row in sight_rows:
+            sha = str(row["content_sha256"])
+            if sha in by_sha:
+                by_sha[sha].append(row)
+        mv_rows = self._conn.execute(
+            """
+            SELECT content_sha256, last_seen FROM message_versions
+            WHERE channel_id=? AND ts=?
+            """,
+            (channel_id, ts),
+        ).fetchall()
+        mv_ls_by_sha = {
+            str(r["content_sha256"]): str(r["last_seen"] or "") for r in mv_rows
+        }
+        out: dict[str, str | None] = {}
+        for sha in content_shas:
+            out[sha] = self._live_selection_from_sighting_rows(
+                by_sha.get(sha, []),
+                mv_ls=mv_ls_by_sha.get(sha, ""),
+            )
+        return out
+
+    def _live_selection_last_seen_computed(
+        self,
+        channel_id: str,
+        ts: str,
+        content_sha256: str,
+        *,
+        mv_last_seen: str | None = None,
+    ) -> str | None:
+        sight_rows = self._conn.execute(
+            """
+            SELECT source, first_seen, last_seen FROM message_sightings
             WHERE channel_id=? AND ts=? AND content_sha256=?
             """,
             (channel_id, ts, content_sha256),
-        ).fetchone()
-        mv_ls = str(mv_row["last_seen"] or "") if mv_row is not None else ""
+        ).fetchall()
+        if mv_last_seen is None:
+            mv_row = self._conn.execute(
+                """
+                SELECT last_seen FROM message_versions
+                WHERE channel_id=? AND ts=? AND content_sha256=?
+                """,
+                (channel_id, ts, content_sha256),
+            ).fetchone()
+            mv_ls = str(mv_row["last_seen"] or "") if mv_row is not None else ""
+        else:
+            mv_ls = str(mv_last_seen or "")
+        return self._live_selection_from_sighting_rows(sight_rows, mv_ls=mv_ls)
+
+    @staticmethod
+    def _live_selection_from_sighting_rows(
+        sight_rows: list[Any],
+        *,
+        mv_ls: str,
+    ) -> str | None:
+        live = ""
+        hist_max = ""
+        hist_first = ""
+        live_hit = False
+        for row in sight_rows:
+            src = str(row["source"] or "")
+            ls = str(row["last_seen"] or "")
+            fs = str(row["first_seen"] or "")
+            is_hist = "historical" in src
+            if is_hist:
+                if ls and (not hist_max or ls > hist_max):
+                    hist_max = ls
+                if fs and (not hist_first or fs < hist_first):
+                    hist_first = fs
+            else:
+                if ls and (not live or ls > live):
+                    live = ls
+                if mv_ls and ls == mv_ls:
+                    live_hit = True
         candidates: list[str] = []
         if live:
             candidates.append(live)
@@ -7069,35 +6985,15 @@ class SqliteRepository:
             # the live watermark while historical sightings exist. Matching only
             # the current hist max fails after re-harvest overwrites that stamp
             # (R15 #2 / R20 #4).
-            live_hit = self._conn.execute(
-                """
-                SELECT 1 FROM message_sightings
-                WHERE channel_id=? AND ts=? AND content_sha256=?
-                  AND source NOT LIKE '%historical%' AND last_seen=?
-                LIMIT 1
-                """,
-                (channel_id, ts, content_sha256, mv_ls),
-            ).fetchone()
             inflated = bool(
-                hist_max
-                and live_hit is None
-                and (not live or mv_ls > live)
+                hist_max and not live_hit and (not live or mv_ls > live)
             )
             if not inflated:
                 candidates.append(mv_ls)
         if candidates:
             return max(candidates)
-        # Historical-only with empty/inflated MV: first harvest first_seen.
-        hist_first = self._conn.execute(
-            """
-            SELECT MIN(first_seen) AS fs FROM message_sightings
-            WHERE channel_id=? AND ts=? AND content_sha256=?
-              AND source LIKE '%historical%'
-            """,
-            (channel_id, ts, content_sha256),
-        ).fetchone()
-        if hist_first is not None and hist_first["fs"]:
-            return str(hist_first["fs"])
+        if hist_first:
+            return hist_first
         return None
 
     def reconcile_version_times_from_sightings(
@@ -8546,6 +8442,13 @@ class SqliteRepository:
             return None
         # Solo versions have no rival — skip live_selection queries (R20 #9).
         multi = len(rows) > 1
+        live_by_sha: dict[str, str | None] = {}
+        if multi:
+            live_by_sha = self.live_selection_last_seen_many(
+                channel_id,
+                ts,
+                [str(r["content_sha256"]) for r in rows],
+            )
         versions = [
             VersionCandidate(
                 channel_id=r["channel_id"],
@@ -8557,11 +8460,7 @@ class SqliteRepository:
                 source_rank=r["source_rank"],
                 last_seen=(
                     (
-                        self.live_selection_last_seen(
-                            str(r["channel_id"]),
-                            str(r["ts"]),
-                            str(r["content_sha256"]),
-                        )
+                        live_by_sha.get(str(r["content_sha256"]))
                         or str(r["last_seen"] or "")
                     )
                     if multi
@@ -8589,6 +8488,7 @@ class SqliteRepository:
         first_seen = min(r["first_seen"] for r in rows)
         last_seen = max(r["last_seen"] for r in rows)
         ingested_vals: list[str] = []
+        raw_by_sha = {str(r["content_sha256"]): r["raw_json"] for r in rows}
         for r in rows:
             with contextlib.suppress(IndexError, KeyError):
                 raw_ing = r["ingested_at"]
@@ -8604,15 +8504,8 @@ class SqliteRepository:
         bot_id: str | None = None
         username: str | None = None
         content_kind: str | None = None
-        raw_obj: dict[str, Any] = {}
+        raw_obj: dict[str, Any] = _loads_dict(raw_by_sha.get(chosen.content_sha256))
         try:
-            raw_row = self._conn.execute(
-                "SELECT raw_json FROM message_versions WHERE channel_id=? AND ts=? AND content_sha256=?",
-                (channel_id, ts, chosen.content_sha256),
-            ).fetchone()
-            parsed = json.loads(raw_row["raw_json"]) if raw_row else {}
-            if isinstance(parsed, dict):
-                raw_obj = parsed
             from slack_cache_mcp.ingest.hashing import (
                 content_kind_from_message,
                 message_file_ids,
@@ -8649,7 +8542,7 @@ class SqliteRepository:
             (not chosen.text)
             and not chosen.subtype
             and not has_files
-            and not _raw_has_blocks_or_files(json.dumps(raw_obj) if raw_obj else None)
+            and not _raw_has_blocks_or_files(raw_obj or None)
         ):
             if self._peer_edited_ts_matches(channel_id, ts, chosen.user_id):
                 is_edit_artifact = 1
