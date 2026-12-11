@@ -685,11 +685,23 @@ def _ingest_profile(
                 rank_plan = _hist_dense_rank_plan(
                     [(seq, kind) for seq, kind, _rec, _payload in hist_ingest_recs]
                 )
-                force_rederive = repo.get_meta("issue23_needs_observation_rederive") == "1"
-                # Seq-less tip payload → epoch map (issue #29 Copilot R3 #1).
-                # Advance epoch only when the tip payload for a key changes so
-                # cross-snapshot A→B→A stays distinct; idle re-harvests reuse.
+                # Seq-less tip payload → epoch map (issue #29). Advance epoch only
+                # when the tip payload for a *stable* key changes so cross-snapshot
+                # A→B→A stays distinct; idle re-harvests reuse. Ambiguous keys
+                # (empty / numeric object_store_id) stay content-addressed at
+                # epoch 0 so unrelated rows cannot share an epoch counter (R4 #2).
                 seqless_epochs_dirty: dict[str, tuple[str, int]] = {}
+
+                def _stable_seqless_key(raw_key: str) -> str | None:
+                    k = str(raw_key or "").strip()
+                    if not k or k.isdigit():
+                        return None
+                    return k
+
+                def _persist_seqless_epoch(sk: str, tip_fp: str, epoch: int) -> None:
+                    """Write tip/epoch on the open connection (same txn as ingest)."""
+                    repo.set_meta(f"idb_seqless_tip:{source_id}:{sk}", tip_fp)
+                    repo.set_meta(f"idb_seqless_epoch:{source_id}:{sk}", str(epoch))
 
                 for (idb_seq, kind, rec, payload), (_seq, _kind, dense_rank) in zip(
                     hist_ingest_recs, rank_plan, strict=True
@@ -703,20 +715,28 @@ def _ingest_profile(
                     )
                     rec_seq = int(rec.seq) if rec.seq is not None else None
                     seqless_epoch = 0
+                    seqless_sk: str | None = None
                     if rec_seq is None:
-                        sk = (
-                            f"{rec.database or ''}\0{rec.store or ''}\0{rec.key or ''}"
-                        )
-                        tip_meta = f"idb_seqless_tip:{source_id}:{sk}"
-                        epoch_meta = f"idb_seqless_epoch:{source_id}:{sk}"
-                        if sk in seqless_epochs_dirty:
-                            tip_fp, seqless_epoch = seqless_epochs_dirty[sk]
-                        else:
-                            tip_fp = repo.get_meta(tip_meta) or ""
-                            seqless_epoch = int(repo.get_meta(epoch_meta) or "0")
-                        if tip_fp and tip_fp != payload_fp:
-                            seqless_epoch += 1
-                        seqless_epochs_dirty[sk] = (payload_fp, seqless_epoch)
+                        stable_key = _stable_seqless_key(str(rec.key or ""))
+                        if stable_key is not None:
+                            seqless_sk = (
+                                f"{rec.database or ''}\0{rec.store or ''}\0{stable_key}"
+                            )
+                            tip_meta = f"idb_seqless_tip:{source_id}:{seqless_sk}"
+                            epoch_meta = f"idb_seqless_epoch:{source_id}:{seqless_sk}"
+                            if seqless_sk in seqless_epochs_dirty:
+                                tip_fp, seqless_epoch = seqless_epochs_dirty[seqless_sk]
+                            else:
+                                tip_fp = repo.get_meta(tip_meta) or ""
+                                seqless_epoch = int(repo.get_meta(epoch_meta) or "0")
+                            if tip_fp and tip_fp != payload_fp:
+                                seqless_epoch += 1
+                            seqless_epochs_dirty[seqless_sk] = (payload_fp, seqless_epoch)
+                            # Persist before ingest so a crash mid-harvest cannot
+                            # leave observations without matching epoch (R4 #3).
+                            _persist_seqless_epoch(
+                                seqless_sk, payload_fp, seqless_epoch
+                            )
                     hist_gen_id = _idb_record_generation_id(
                         database=str(rec.database or ""),
                         store=str(rec.store or ""),
@@ -836,6 +856,11 @@ def _ingest_profile(
                             obs.source = redux.edge_source_label(obs.source)
                         obs.source_rank = redux.SOURCE_RANK.get(obs.source, obs.source_rank)
                         existed_msg = repo.has_message(obs.channel_id, obs.ts)
+                        # Always record thread observations when we have a
+                        # generation_id: known-SHA presence skip would drop
+                        # distinct IDB generations / seq-less epoch advances
+                        # (issue #29 Copilot R4 #1). Idle re-harvests merge via
+                        # generation_id without extending historical last_seen.
                         is_new_ver = repo.ingest_observation(
                             obs,
                             device_id=device_id,
@@ -844,7 +869,7 @@ def _ingest_profile(
                             seen_at=hist_seen,
                             hlc=hlc.now(),
                             commit=False,
-                            record_thread_observations=(not known) or force_rederive,
+                            record_thread_observations=True,
                             generation_id=hist_gen_id,
                         )
                         _bump(obs.source, messages=1)
@@ -867,11 +892,8 @@ def _ingest_profile(
                         repo.upsert_canvas(doc, seen_at)
                         _bump("canvas", canvases=1)
 
-                # Persist seq-less tip/epoch after the harvest so A→B→A across
-                # snapshots advances exactly once per tip change (issue #29 R3).
-                for sk, (tip_fp, epoch) in seqless_epochs_dirty.items():
-                    repo.set_meta(f"idb_seqless_tip:{source_id}:{sk}", tip_fp)
-                    repo.set_meta(f"idb_seqless_epoch:{source_id}:{sk}", str(epoch))
+                # Seq-less tip/epoch already persisted per record before ingest
+                # (R4 #3); dirty map is only an in-harvest cache.
 
                 # Keep messages and errors on the same canonical historical bucket
                 # so yield reports don't split 0-message error buckets from message rows.
