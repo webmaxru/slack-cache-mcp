@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import shutil
@@ -37,6 +38,35 @@ def _safe_column(name: str, allowed: set[str]) -> str | None:
         # Still quote non-plain names that PRAGMA reported.
         pass
     return _quote_ident(name)
+
+
+def _encode_sqlite_key_part(value: Any) -> dict[str, Any]:
+    """Typed JSON-friendly encoding of one SQLite key component (issue #29)."""
+    if value is None:
+        return {"t": "n", "v": None}
+    if isinstance(value, bool):
+        return {"t": "i", "v": int(value)}
+    if isinstance(value, int):
+        return {"t": "i", "v": value}
+    if isinstance(value, float):
+        return {"t": "f", "v": value}
+    if isinstance(value, str):
+        return {"t": "s", "v": value}
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return {
+            "t": "b",
+            "v": base64.b64encode(bytes(value)).decode("ascii"),
+        }
+    return {"t": "s", "v": str(value)}
+
+
+def _encode_idb_record_key(parts: list[Any]) -> str:
+    """Unambiguous record-key string from one or more SQLite key parts."""
+    return json.dumps(
+        [_encode_sqlite_key_part(p) for p in parts],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
 
 
 def _copy_sqlite_bundle(src_db: Path, dest_dir: Path) -> Path:
@@ -158,29 +188,27 @@ class SqliteIdbBackend:
                 continue
             allowed = set(cols)
             blob_cols = [c for c in cols if c.lower() in {"value", "value_data", "data", "blob"}]
-            # Prefer real record-key columns over object_store_id (store-scoped id
-            # shared by every row — must not be used as a per-record key for
-            # issue #29 generation identity / seq-less epochs). Next: declared
-            # PRIMARY KEY columns (INTEGER PK aliases are durable across VACUUM;
-            # bare implicit rowids are not — Copilot R8/R9). Otherwise empty key
-            # + blob-only scan (payload-scoped seq-less slots in pipeline).
+            # Prefer the full declared PRIMARY KEY when present (may include
+            # object_store_id + key — using key alone would collide across
+            # stores; Copilot R10). Else key/key_data. Never bare object_store_id
+            # alone, and never unstable implicit rowids (R8/R9). Otherwise empty
+            # key + blob-only scan (payload-scoped seq-less slots in pipeline).
             cols_by_lower = {str(c).lower(): c for c in cols}
-            key_cols: list[str] = []
-            for pref in ("key", "key_data"):
-                if pref in cols_by_lower:
-                    key_cols = [cols_by_lower[pref]]
-                    break
+            pk_ordered = sorted(
+                (
+                    (int(r[5]), str(r[1]))
+                    for r in pragma_rows
+                    if r[1] is not None and int(r[5] or 0) > 0
+                ),
+                key=lambda t: t[0],
+            )
+            key_cols: list[str] = [name for _ord, name in pk_ordered]
             if not key_cols:
-                pk_ordered = sorted(
-                    (
-                        (int(r[5]), str(r[1]))
-                        for r in pragma_rows
-                        if r[1] is not None and int(r[5] or 0) > 0
-                    ),
-                    key=lambda t: t[0],
-                )
-                key_cols = [name for _ord, name in pk_ordered]
-            # Intentionally ignore object_store_id.
+                for pref in ("key", "key_data"):
+                    if pref in cols_by_lower:
+                        key_cols = [cols_by_lower[pref]]
+                        break
+            # Intentionally ignore lone object_store_id (not a record key).
             if not blob_cols:
                 continue
             blob_col = blob_cols[0]
@@ -219,12 +247,21 @@ class SqliteIdbBackend:
                 raw_val = row[blob_idx]
                 if q_keys:
                     parts = [row[i] for i in range(len(q_keys))]
-                    if len(parts) == 1:
-                        key_s = "" if parts[0] is None else str(parts[0])
-                    else:
-                        # JSON array keeps composite PK components unambiguous
-                        # (avoid '|' collisions — Copilot R9/R10).
-                        key_s = json.dumps(parts, separators=(",", ":"), ensure_ascii=False)
+                    try:
+                        key_s = _encode_idb_record_key(parts)
+                    except (TypeError, ValueError) as exc:
+                        # Never abort the harvest on one bad key row (R10).
+                        yield IdbRecord(
+                            database=db_name,
+                            store=table,
+                            key="",
+                            value=None,
+                            seq=None,
+                            state="live",
+                            source="idb.sqlite",
+                            error=f"key-encode:{type(exc).__name__}: {exc}",
+                        )
+                        continue
                 else:
                     key_s = ""
                 decoded: Any | None = None

@@ -5,12 +5,25 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from slack_cache_mcp.desktop.chromium.idb_sqlite import SqliteIdbBackend, _quote_ident
+from slack_cache_mcp.desktop.chromium.idb_sqlite import (
+    SqliteIdbBackend,
+    _encode_idb_record_key,
+    _quote_ident,
+)
 
 
 def test_quote_ident_escapes_quotes() -> None:
     assert _quote_ident("plain") == '"plain"'
     assert _quote_ident('a"b') == '"a""b"'
+
+
+def test_encode_idb_record_key_preserves_types_and_blobs() -> None:
+    """Typed encoding distinguishes int/text and accepts BLOB parts (#29 R10)."""
+    assert _encode_idb_record_key([1]) != _encode_idb_record_key(["1"])
+    assert _encode_idb_record_key([b"\x00\xff"]) == '[{"t":"b","v":"AP8="}]'
+    left = _encode_idb_record_key(["a|b", "c"])
+    right = _encode_idb_record_key(["a", "b|c"])
+    assert left != right
 
 
 def test_scan_quoted_table_and_limit(tmp_path: Path) -> None:
@@ -37,7 +50,7 @@ def test_scan_quoted_table_and_limit(tmp_path: Path) -> None:
 
 
 def test_scan_prefers_key_over_object_store_id(tmp_path: Path) -> None:
-    """object_store_id is store-scoped; must not win over a real key column (#29 R6)."""
+    """object_store_id alone is not a key; key/key_data still wins without PK (#29)."""
     mirror = tmp_path / "mirror"
     idb = mirror / "IndexedDB"
     idb.mkdir(parents=True)
@@ -60,7 +73,10 @@ def test_scan_prefers_key_over_object_store_id(tmp_path: Path) -> None:
 
     backend = SqliteIdbBackend(mirror)
     keys = sorted(r.key for r in backend.iter_records() if r.store == "msgs")
-    assert keys == ["rec-a", "rec-b"]
+    assert keys == [
+        _encode_idb_record_key(["rec-a"]),
+        _encode_idb_record_key(["rec-b"]),
+    ]
 
 
 def test_scan_empty_key_when_only_object_store_id(tmp_path: Path) -> None:
@@ -111,7 +127,41 @@ def test_scan_uses_integer_primary_key_not_object_store_id(tmp_path: Path) -> No
 
     backend = SqliteIdbBackend(mirror)
     keys = sorted(r.key for r in backend.iter_records() if r.store == "msgs")
-    assert keys == ["10", "11"]
+    assert keys == [
+        _encode_idb_record_key([10]),
+        _encode_idb_record_key([11]),
+    ]
+
+
+def test_scan_full_composite_pk_includes_object_store_id(tmp_path: Path) -> None:
+    """PRIMARY KEY(object_store_id, key) must keep both columns (#29 R10)."""
+    mirror = tmp_path / "mirror"
+    idb = mirror / "IndexedDB"
+    idb.mkdir(parents=True)
+    db_path = idb / "synth.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE msgs("
+        "object_store_id INTEGER, key TEXT, value BLOB, "
+        "PRIMARY KEY(object_store_id, key))"
+    )
+    conn.execute(
+        "INSERT INTO msgs(object_store_id, key, value) VALUES (?, ?, ?)",
+        (1, "same", b"garbage-a"),
+    )
+    conn.execute(
+        "INSERT INTO msgs(object_store_id, key, value) VALUES (?, ?, ?)",
+        (2, "same", b"garbage-b"),
+    )
+    conn.commit()
+    conn.close()
+
+    backend = SqliteIdbBackend(mirror)
+    keys = sorted(r.key for r in backend.iter_records() if r.store == "msgs")
+    assert keys == [
+        _encode_idb_record_key([1, "same"]),
+        _encode_idb_record_key([2, "same"]),
+    ]
 
 
 def test_scan_without_rowid_falls_back_to_values(tmp_path: Path) -> None:
@@ -131,7 +181,7 @@ def test_scan_without_rowid_falls_back_to_values(tmp_path: Path) -> None:
     backend = SqliteIdbBackend(mirror)
     rows = [r for r in backend.iter_records() if r.store == "wr"]
     assert len(rows) == 1
-    assert rows[0].key == "a"
+    assert rows[0].key == _encode_idb_record_key(["a"])
 
 
 def test_scan_composite_pk_encoding_unambiguous(tmp_path: Path) -> None:
@@ -159,4 +209,31 @@ def test_scan_composite_pk_encoding_unambiguous(tmp_path: Path) -> None:
     keys = sorted(r.key for r in backend.iter_records() if r.store == "comp")
     assert len(keys) == 2
     assert keys[0] != keys[1]
-    assert keys == ['["a","b|c"]', '["a|b","c"]']
+    assert keys == [
+        _encode_idb_record_key(["a", "b|c"]),
+        _encode_idb_record_key(["a|b", "c"]),
+    ]
+
+
+def test_scan_blob_composite_pk_does_not_abort(tmp_path: Path) -> None:
+    """BLOB PK parts encode without aborting the harvest (#29 R10)."""
+    mirror = tmp_path / "mirror"
+    idb = mirror / "IndexedDB"
+    idb.mkdir(parents=True)
+    db_path = idb / "synth.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE blobpk(a BLOB, b TEXT, value BLOB, PRIMARY KEY(a, b))"
+    )
+    conn.execute(
+        "INSERT INTO blobpk(a, b, value) VALUES (?, ?, ?)",
+        (b"\x01\x02", "x", b"garbage"),
+    )
+    conn.commit()
+    conn.close()
+
+    backend = SqliteIdbBackend(mirror)
+    rows = [r for r in backend.iter_records() if r.store == "blobpk"]
+    assert len(rows) == 1
+    assert rows[0].key == _encode_idb_record_key([b"\x01\x02", "x"])
+    assert rows[0].error is None or "key-encode" not in (rows[0].error or "")
