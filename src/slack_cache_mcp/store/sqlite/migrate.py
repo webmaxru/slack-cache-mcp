@@ -7,6 +7,8 @@ import contextlib
 import hashlib
 import json
 import sqlite3
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,59 @@ from slack_cache_mcp.store.sqlite.helpers import *  # noqa: F403
 
 class MigrateMixin:
     _conn: sqlite3.Connection
+
+    def _ensure_change_log_entity_key_index(self) -> None:
+        """Index for rebuild/repair lookups that omit device_id.
+
+        ``repair_nonexistent_channel_stubs`` / ``_stub_observed_workspaces`` /
+        ``_nonstub_channel_payloads`` and directory HLC pin all query
+        ``change_log`` by ``entity`` (+ optional ``entity_key``) without
+        ``device_id``. Without this index those paths full-scan the table
+        (70+ min on a ~2M-row archive). Same name / ``IF NOT EXISTS`` as the
+        S1 hot-fix so already-indexed archives are no-ops.
+
+        Called from ``ensure_schema`` *before* ``schema.sql`` so upgrade-time
+        builds print progress instead of blocking silently inside
+        ``executescript``. No-op when ``change_log`` does not exist yet (fresh DB).
+        """
+        table = self._conn.execute(
+            """
+            SELECT 1 FROM sqlite_master
+            WHERE type='table' AND name='change_log'
+            """
+        ).fetchone()
+        if not table:
+            return
+        present = self._conn.execute(
+            """
+            SELECT 1 FROM sqlite_master
+            WHERE type='index' AND name='change_log_entity_key'
+            """
+        ).fetchone()
+        if present:
+            return
+        # Large archives take ~2 min; say so before CREATE blocks.
+        print(
+            "slackcache: creating index change_log_entity_key "
+            "on change_log(entity, entity_key) "
+            "(may take ~2 min on large archives)...",
+            file=sys.stderr,
+            flush=True,
+        )
+        t0 = time.perf_counter()
+        self._conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS change_log_entity_key
+              ON change_log(entity, entity_key)
+            """
+        )
+        elapsed = time.perf_counter() - t0
+        print(
+            f"slackcache: index change_log_entity_key ready in {elapsed:.1f}s",
+            file=sys.stderr,
+            flush=True,
+        )
+
     def _migrate_schema(self) -> None:
         """Bring older on-disk DBs up to SCHEMA_VERSION (additive only)."""
         # state_generations.vault_path existed in M1 schema.sql; still guard partial DBs.
@@ -153,6 +208,11 @@ class MigrateMixin:
               ON change_log(device_id, entity, entity_key, seq)
             """
         )
+        # Rebuild/repair channel stub paths query by (entity, entity_key) without
+        # device_id; the device-prefixed index above cannot serve them. Large
+        # archives (~2M change_log rows) take ~2 min to build — print progress so
+        # open/migrate does not look hung. No schema version bump.
+        self._ensure_change_log_entity_key_index()
         # M5 sync cursors (additive)
         self._conn.execute(
             """

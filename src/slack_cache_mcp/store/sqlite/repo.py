@@ -107,6 +107,10 @@ class SqliteRepository(
                 self._release_embed_file_lock()
         self._conn.close()
     def ensure_schema(self) -> None:
+        # Upgrade path: build change_log_entity_key with stderr progress BEFORE
+        # schema.sql's CREATE INDEX IF NOT EXISTS would block silently.
+        # No-op on fresh DBs (table missing) and already-indexed archives.
+        self._ensure_change_log_entity_key_index()
         sql = _SCHEMA_PATH.read_text(encoding="utf-8")
         self._conn.executescript(sql)
         self._migrate_schema()

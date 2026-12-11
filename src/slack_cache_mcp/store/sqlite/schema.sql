@@ -389,6 +389,10 @@ CREATE TABLE IF NOT EXISTS change_log (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS change_log_device_seq ON change_log(device_id, seq);
+CREATE INDEX IF NOT EXISTS change_log_device_entity_key_seq
+  ON change_log(device_id, entity, entity_key, seq);
+CREATE INDEX IF NOT EXISTS change_log_entity_key
+  ON change_log(entity, entity_key);
 
 CREATE TABLE IF NOT EXISTS sync_cursors (
   peer TEXT NOT NULL,
