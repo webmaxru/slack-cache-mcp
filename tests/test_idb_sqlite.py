@@ -63,8 +63,8 @@ def test_scan_prefers_key_over_object_store_id(tmp_path: Path) -> None:
     assert keys == ["rec-a", "rec-b"]
 
 
-def test_scan_ignores_object_store_id_alone(tmp_path: Path) -> None:
-    """Only object_store_id → empty key (slot falls back in pipeline, #29 R6)."""
+def test_scan_uses_rowid_when_only_object_store_id(tmp_path: Path) -> None:
+    """No key/key_data → rowid-based key so A→B→A stays per-row (#29 R8)."""
     mirror = tmp_path / "mirror"
     idb = mirror / "IndexedDB"
     idb.mkdir(parents=True)
@@ -75,10 +75,19 @@ def test_scan_ignores_object_store_id_alone(tmp_path: Path) -> None:
         "INSERT INTO blobs(object_store_id, value) VALUES (?, ?)",
         (7, b"garbage"),
     )
+    conn.execute(
+        "INSERT INTO blobs(object_store_id, value) VALUES (?, ?)",
+        (7, b"garbage-2"),
+    )
     conn.commit()
     conn.close()
 
     backend = SqliteIdbBackend(mirror)
-    rows = [r for r in backend.iter_records() if r.store == "blobs"]
-    assert len(rows) == 1
-    assert rows[0].key == ""
+    rows = sorted(
+        (r for r in backend.iter_records() if r.store == "blobs"),
+        key=lambda r: r.key,
+    )
+    assert len(rows) == 2
+    assert rows[0].key.startswith("rowid:")
+    assert rows[1].key.startswith("rowid:")
+    assert rows[0].key != rows[1].key

@@ -497,7 +497,7 @@ def test_covering_null_gen_not_claimed_by_incoming_generation(
 
 
 def test_keyless_state_slots_are_payload_scoped() -> None:
-    """Distinct empty-key state rows must not share one ``__empty__`` epoch (#29 R7)."""
+    """Payload-scoped fallback when key truly empty (#29 R7); rowid preferred in scanner."""
     slot_a = _seqless_slot_key(
         kind="state",
         database="redux",
@@ -517,34 +517,55 @@ def test_keyless_state_slots_are_payload_scoped() -> None:
     assert slot_a != slot_b
     assert slot_a.endswith("__empty__:fpA")
     assert slot_b.endswith("__empty__:fpB")
-    # Idle re-harvest: each payload keeps epoch 0 → stable gen ids.
-    gen_a0 = _idb_record_generation_id(
+
+
+def test_rowid_key_slot_supports_aba_and_idle_merge() -> None:
+    """SQLite rowid keys give per-row epochs: ABA distinct, idle merge (#29 R8)."""
+    slot = _seqless_slot_key(
+        kind="state",
         database="redux",
         store="state",
-        key="",
+        key="rowid:3",
+        payload={"v": "A"},
+        payload_fp="fpA",
+    )
+    assert slot.endswith("rowid:3")
+    a0 = _idb_record_generation_id(
+        database="redux",
+        store="state",
+        key="rowid:3",
         seq=None,
         payload_fp="fpA",
         source_id="src",
         seqless_epoch=0,
     )
-    gen_b0 = _idb_record_generation_id(
+    b1 = _idb_record_generation_id(
         database="redux",
         store="state",
-        key="",
+        key="rowid:3",
         seq=None,
         payload_fp="fpB",
         source_id="src",
-        seqless_epoch=0,
+        seqless_epoch=1,
     )
-    assert gen_a0 != gen_b0
-    assert gen_a0 == _idb_record_generation_id(
+    a2 = _idb_record_generation_id(
         database="redux",
         store="state",
-        key="",
+        key="rowid:3",
         seq=None,
         payload_fp="fpA",
         source_id="src",
-        seqless_epoch=0,
+        seqless_epoch=2,
+    )
+    assert len({a0, b1, a2}) == 3
+    assert a2 == _idb_record_generation_id(
+        database="redux",
+        store="state",
+        key="rowid:3",
+        seq=None,
+        payload_fp="fpA",
+        source_id="src",
+        seqless_epoch=2,
     )
 
 

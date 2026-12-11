@@ -162,28 +162,38 @@ class SqliteIdbBackend:
             blob_cols = [c for c in cols if c.lower() in {"value", "value_data", "data", "blob"}]
             # Prefer real record-key columns over object_store_id (store-scoped id
             # shared by every row — must not be used as a per-record key for
-            # issue #29 generation identity / seq-less epochs).
+            # issue #29 generation identity / seq-less epochs). When no key
+            # column exists, use SQLite rowid so distinct rows stay distinct
+            # across A→B→A (Copilot R7/R8).
             cols_by_lower = {str(c).lower(): c for c in cols}
             key_col = None
             for pref in ("key", "key_data"):
                 if pref in cols_by_lower:
                     key_col = cols_by_lower[pref]
                     break
-            # Intentionally ignore object_store_id — leave key empty so callers
-            # fall back to message channel|ts or a per-store singleton slot.
+            # Intentionally ignore object_store_id.
             if not blob_cols:
                 continue
             blob_col = blob_cols[0]
             q_blob = _safe_column(blob_col, allowed)
             if q_blob is None:
                 continue
-            select_cols = [q_blob]
-            key_idx: int | None = None
+            use_rowid = False
+            select_cols: list[str]
+            key_idx: int | None
             if key_col is not None:
                 q_key = _safe_column(key_col, allowed)
                 if q_key is not None:
-                    select_cols.insert(0, q_key)
+                    select_cols = [q_key, q_blob]
                     key_idx = 0
+                else:
+                    select_cols = ["rowid", q_blob]
+                    key_idx = 0
+                    use_rowid = True
+            else:
+                select_cols = ["rowid", q_blob]
+                key_idx = 0
+                use_rowid = True
             blob_idx = len(select_cols) - 1
             sql = (
                 f"SELECT {', '.join(select_cols)} FROM {qtable} LIMIT {_MAX_ROWS_PER_TABLE}"
@@ -194,7 +204,10 @@ class SqliteIdbBackend:
                 continue
             for row in cur:
                 raw_val = row[blob_idx]
-                key_s = str(row[key_idx]) if key_idx is not None else ""
+                if use_rowid:
+                    key_s = f"rowid:{row[key_idx]}"
+                else:
+                    key_s = str(row[key_idx]) if key_idx is not None else ""
                 decoded: Any | None = None
                 err: str | None = None
                 if isinstance(raw_val, (bytes, memoryview)):

@@ -989,7 +989,10 @@ def _ingest_profile(
                 _bump(hist_source, errors=hist_err)
                 if hist_hard_err:
                     yield_extras.setdefault(hist_source, {})["hard_errors"] = hist_hard_err
-                if fp_tag is not None:
+                # Only seal the harvest fingerprint when every record succeeded;
+                # otherwise an unchanged next snapshot would skip and never
+                # retry the rolled-back row (issue #29 Copilot R7/R8).
+                if fp_tag is not None and hist_hard_err == 0:
                     repo.set_meta(fp_key, fp_tag)
             except Exception as exc:  # noqa: BLE001 — never fail the cycle on optional harvest
                 with contextlib.suppress(Exception):
