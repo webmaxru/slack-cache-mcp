@@ -18,6 +18,7 @@ from slack_cache_mcp.store.sqlite.repo import (
     _dump_field_hlcs,
     _hlc_dominates,
     _load_field_hlcs,
+    _loads_dict,
     _pad_bare_iso_z,
 )
 from slack_cache_mcp.sync.outbox import payload_sha256
@@ -173,14 +174,10 @@ def _local_version_matches(repo: SqliteRepository, payload: dict[str, Any]) -> b
     if isinstance(incoming_users, list) and (
         incoming_users or incoming_rc is not None or incoming_lr is not None
     ):
-        try:
-            local_raw = json.loads(row["raw_json"] or "{}")
-        except (TypeError, json.JSONDecodeError):
-            local_raw = {}
+        local_raw = _loads_dict(row["raw_json"]) or {}
         local_users = (
             list(local_raw["reply_users"])
-            if isinstance(local_raw, dict)
-            and isinstance(local_raw.get("reply_users"), list)
+            if isinstance(local_raw.get("reply_users"), list)
             else []
         )
         if list(incoming_users) != local_users:
@@ -289,12 +286,9 @@ def _needs_dated_thread_observation(
         ).fetchone()
         local_users: list[str] = []
         if thr is not None and thr["reply_users_json"]:
-            try:
-                parsed = json.loads(thr["reply_users_json"])
-            except (TypeError, json.JSONDecodeError):
-                parsed = None
-            if isinstance(parsed, list):
-                local_users = [str(u) for u in parsed]
+            from slack_cache_mcp.store.sqlite.repo import _parse_reply_users_json as _pru
+
+            local_users = list(_pru(thr["reply_users_json"]))
         incoming_users = [str(u) for u in users] if isinstance(users, list) else []
         return incoming_users != local_users
     # Require same source, count/tip, *and* normalized reply_users so an
@@ -322,6 +316,52 @@ def _needs_dated_thread_observation(
         if local_users == incoming_users:
             return False
     return True
+
+
+def _record_outbox_marker(
+    repo: SqliteRepository,
+    *,
+    hlc: str,
+    device_id: str,
+    entity: str,
+    entity_key: str,
+    op: str,
+    payload: dict[str, Any],
+    payload_sha256: str,
+    original_payload: dict[str, Any] | None = None,
+    old_sha: str = "",
+    new_sha: str = "",
+    persist_alias: bool = False,
+) -> bool:
+    """Begin → peer source → optional hash alias → insert change_log → commit.
+
+    Returns True when a new outbox row was inserted. Rolls back on duplicate.
+    """
+    try:
+        if not repo._conn.in_transaction:  # noqa: SLF001
+            repo._conn.execute("BEGIN")  # noqa: SLF001
+        _ensure_peer_source(repo, device_id)
+        if persist_alias and original_payload is not None:
+            _persist_hash_alias(repo, original_payload, old_sha, new_sha)
+        inserted = repo.insert_change_log_row(
+            hlc=hlc,
+            device_id=device_id,
+            entity=entity,
+            entity_key=entity_key,
+            op=op,
+            payload=payload,
+            payload_sha256=payload_sha256,
+            commit=False,
+        )
+        if inserted:
+            repo._conn.commit()  # noqa: SLF001
+        else:
+            repo._conn.rollback()  # noqa: SLF001
+        return inserted
+    except Exception:
+        with contextlib.suppress(Exception):
+            repo._conn.rollback()  # noqa: SLF001
+        raise
 
 
 def apply_change_row(
@@ -392,29 +432,20 @@ def apply_change_row(
         and not _needs_dated_thread_observation(repo, payload)
     ):
         if record_outbox:
-            try:
-                if not repo._conn.in_transaction:  # noqa: SLF001
-                    repo._conn.execute("BEGIN")  # noqa: SLF001
-                _ensure_peer_source(repo, device_id)
-                _persist_hash_alias(repo, original_payload, old_sha, new_sha)
-                inserted = repo.insert_change_log_row(
-                    hlc=hlc,
-                    device_id=device_id,
-                    entity=entity,
-                    entity_key=entity_key,
-                    op=op,
-                    payload=original_payload,
-                    payload_sha256=payload_sha,
-                    commit=False,
-                )
-                if inserted:
-                    repo._conn.commit()  # noqa: SLF001
-                else:
-                    repo._conn.rollback()  # noqa: SLF001
-            except Exception:
-                with contextlib.suppress(Exception):
-                    repo._conn.rollback()  # noqa: SLF001
-                raise
+            _record_outbox_marker(
+                repo,
+                hlc=hlc,
+                device_id=device_id,
+                entity=entity,
+                entity_key=entity_key,
+                op=op,
+                payload=original_payload,
+                payload_sha256=payload_sha,
+                original_payload=original_payload,
+                old_sha=old_sha,
+                new_sha=new_sha,
+                persist_alias=True,
+            )
         else:
             _ensure_peer_source(repo, device_id)
             _persist_hash_alias(repo, original_payload, old_sha, new_sha)
@@ -867,11 +898,8 @@ def _apply_channel(
         prev_assoc and _hlc_dominates(prev_assoc, hlc)
     )
     if do_reset and existing is not None and existing["updated_hlc"]:
-        try:
-            existing_raw = json.loads(existing["raw_json"] or "{}")
-        except json.JSONDecodeError:
-            existing_raw = {}
-        existing_stub = isinstance(existing_raw, dict) and (
+        existing_raw = _loads_dict(existing["raw_json"]) or {}
+        existing_stub = bool(
             existing_raw.get("isNonExistent") or existing_raw.get("is_non_existent")
         )
         # Older repair must not wipe associations already established by a newer

@@ -29,6 +29,7 @@ dev = [
     "pytest-socket>=0.7.0",
     "pytest-cov>=6.0.0",
     "hypothesis>=6.135.0",
+    "pytest-xdist>=3.6.0",
     "import-linter>=2.3",
 ]
 
@@ -53,6 +54,7 @@ dev-dependencies = [
     "pytest-socket>=0.7.0",
     "pytest-cov>=6.0.0",
     "hypothesis>=6.135.0",
+    "pytest-xdist>=3.6.0",
     "import-linter>=2.3",
     "pyinstaller>=6.22.3",
 ]
@@ -97,6 +99,16 @@ disable_error_code = ["untyped-decorator"]
 
 [[tool.mypy.overrides]]
 module = [
+    "slack_cache_mcp.store.sqlite.migrate",
+    "slack_cache_mcp.store.sqlite.messages",
+    "slack_cache_mcp.store.sqlite.directory",
+    "slack_cache_mcp.store.sqlite.changelog",
+]
+# Mixins intentionally call sibling-mixin / core methods via the composed class.
+disable_error_code = ["attr-defined", "arg-type"]
+
+[[tool.mypy.overrides]]
+module = [
     "ccl_chromium_reader",
     "ccl_chromium_reader.*",
     "ccl_simplesnappy",
@@ -116,7 +128,7 @@ follow_imports = "skip"
 
 [tool.pytest.ini_options]
 minversion = "8.0"
-addopts = "--disable-socket --allow-hosts=127.0.0.1,::1 -q"
+addopts = "--disable-socket --allow-hosts=127.0.0.1,::1 -q -n logical"
 testpaths = ["tests"]
 pythonpath = ["src", "."]
 
