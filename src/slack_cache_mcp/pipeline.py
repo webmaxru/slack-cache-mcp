@@ -686,22 +686,46 @@ def _ingest_profile(
                     [(seq, kind) for seq, kind, _rec, _payload in hist_ingest_recs]
                 )
                 # Seq-less tip payload → epoch map (issue #29). Advance epoch only
-                # when the tip payload for a *stable* key changes so cross-snapshot
-                # A→B→A stays distinct; idle re-harvests reuse. Ambiguous keys
-                # (empty / numeric object_store_id) stay content-addressed at
-                # epoch 0 so unrelated rows cannot share an epoch counter (R4 #2).
+                # when the tip payload for a slot key changes so cross-snapshot
+                # A→B→A stays distinct; idle re-harvests reuse. Slot keys prefer
+                # the IDB key (incl. numeric), else message channel|ts, else a
+                # per-store singleton (R5 #2).
                 seqless_epochs_dirty: dict[str, tuple[str, int]] = {}
 
-                def _stable_seqless_key(raw_key: str) -> str | None:
-                    k = str(raw_key or "").strip()
-                    if not k or k.isdigit():
-                        return None
-                    return k
+                def _seqless_slot_key(
+                    *,
+                    kind: str,
+                    rec: Any,
+                    payload: dict[str, Any] | Any,
+                ) -> str:
+                    """Stable tip/epoch slot for a seq-less IDB record (issue #29 R5).
+
+                    Non-empty keys (including numeric) are first-class. Empty keys
+                    fall back to message ``channel|ts`` or a per-store singleton
+                    slot for state blobs so A→B→A still advances epoch.
+                    """
+                    db = str(rec.database or "")
+                    store = str(rec.store or "")
+                    raw = str(rec.key or "").strip()
+                    if raw:
+                        return f"{db}\0{store}\0{raw}"
+                    if kind == "message" and isinstance(payload, dict):
+                        cid = payload.get("channel")
+                        ts = payload.get("ts")
+                        if cid and ts:
+                            return f"{db}\0{store}\0msg:{cid}|{ts}"
+                    return f"{db}\0{store}\0__empty__"
 
                 def _persist_seqless_epoch(sk: str, tip_fp: str, epoch: int) -> None:
-                    """Write tip/epoch on the open connection (same txn as ingest)."""
-                    repo.set_meta(f"idb_seqless_tip:{source_id}:{sk}", tip_fp)
-                    repo.set_meta(f"idb_seqless_epoch:{source_id}:{sk}", str(epoch))
+                    """Write tip/epoch without committing (same txn as ingest)."""
+                    repo.set_meta(
+                        f"idb_seqless_tip:{source_id}:{sk}", tip_fp, commit=False
+                    )
+                    repo.set_meta(
+                        f"idb_seqless_epoch:{source_id}:{sk}",
+                        str(epoch),
+                        commit=False,
+                    )
 
                 for (idb_seq, kind, rec, payload), (_seq, _kind, dense_rank) in zip(
                     hist_ingest_recs, rank_plan, strict=True
@@ -715,28 +739,22 @@ def _ingest_profile(
                     )
                     rec_seq = int(rec.seq) if rec.seq is not None else None
                     seqless_epoch = 0
-                    seqless_sk: str | None = None
                     if rec_seq is None:
-                        stable_key = _stable_seqless_key(str(rec.key or ""))
-                        if stable_key is not None:
-                            seqless_sk = (
-                                f"{rec.database or ''}\0{rec.store or ''}\0{stable_key}"
-                            )
-                            tip_meta = f"idb_seqless_tip:{source_id}:{seqless_sk}"
-                            epoch_meta = f"idb_seqless_epoch:{source_id}:{seqless_sk}"
-                            if seqless_sk in seqless_epochs_dirty:
-                                tip_fp, seqless_epoch = seqless_epochs_dirty[seqless_sk]
-                            else:
-                                tip_fp = repo.get_meta(tip_meta) or ""
-                                seqless_epoch = int(repo.get_meta(epoch_meta) or "0")
-                            if tip_fp and tip_fp != payload_fp:
-                                seqless_epoch += 1
-                            seqless_epochs_dirty[seqless_sk] = (payload_fp, seqless_epoch)
-                            # Persist before ingest so a crash mid-harvest cannot
-                            # leave observations without matching epoch (R4 #3).
-                            _persist_seqless_epoch(
-                                seqless_sk, payload_fp, seqless_epoch
-                            )
+                        seqless_sk = _seqless_slot_key(
+                            kind=kind, rec=rec, payload=payload
+                        )
+                        tip_meta = f"idb_seqless_tip:{source_id}:{seqless_sk}"
+                        epoch_meta = f"idb_seqless_epoch:{source_id}:{seqless_sk}"
+                        if seqless_sk in seqless_epochs_dirty:
+                            tip_fp, seqless_epoch = seqless_epochs_dirty[seqless_sk]
+                        else:
+                            tip_fp = repo.get_meta(tip_meta) or ""
+                            seqless_epoch = int(repo.get_meta(epoch_meta) or "0")
+                        if tip_fp and tip_fp != payload_fp:
+                            seqless_epoch += 1
+                        seqless_epochs_dirty[seqless_sk] = (payload_fp, seqless_epoch)
+                        # Stage tip/epoch on the open txn before ingest (R5 #1).
+                        _persist_seqless_epoch(seqless_sk, payload_fp, seqless_epoch)
                     hist_gen_id = _idb_record_generation_id(
                         database=str(rec.database or ""),
                         store=str(rec.store or ""),
