@@ -23,6 +23,7 @@ from slack_cache_mcp.desktop.snapshot import _is_linkish, _resolved_under
 
 # Activity markers under data_dir / backups_dir — housekeeping skips when fresh.
 MIGRATE_IN_PROGRESS_NAME = ".migrate.in_progress"
+MIGRATE_IN_PROGRESS_PREFIX = ".migrate.in_progress."
 SYNC_PULL_IN_PROGRESS_NAME = ".sync-pull.in_progress"
 SYNC_PULL_IN_PROGRESS_PREFIX = ".sync-pull.in_progress."
 HOUSEKEEP_STATE_NAME = ".housekeeping_last_run"
@@ -166,6 +167,23 @@ def sync_pull_in_progress_markers(data_dir: Path) -> list[Path]:
     return out
 
 
+def migrate_in_progress_markers(data_dir: Path) -> list[Path]:
+    """Legacy fixed + per-invocation migrate markers under ``data_dir``."""
+    out: list[Path] = []
+    if not data_dir.is_dir():
+        return out
+    try:
+        entries = list(data_dir.iterdir())
+    except OSError:
+        return out
+    for entry in entries:
+        name = entry.name
+        if name == MIGRATE_IN_PROGRESS_NAME or name.startswith(MIGRATE_IN_PROGRESS_PREFIX):
+            if entry.is_file() and not entry.is_symlink():
+                out.append(entry)
+    return out
+
+
 def activity_blocks_housekeeping(settings: Settings) -> str | None:
     """Return a reason string when migrate/backup/sync-pull appears active."""
     data_dir = settings.data_dir
@@ -175,9 +193,9 @@ def activity_blocks_housekeeping(settings: Settings) -> str | None:
     for marker in backup_in_progress_markers(backups_dir):
         if marker_lock_held(marker) or _marker_active(marker, max_age_s=max_age):
             return "backup_in_progress"
-    migrate = data_dir / MIGRATE_IN_PROGRESS_NAME
-    if marker_lock_held(migrate) or _marker_active(migrate, max_age_s=max_age):
-        return "migrate_in_progress"
+    for marker in migrate_in_progress_markers(data_dir):
+        if marker_lock_held(marker) or _marker_active(marker, max_age_s=max_age):
+            return "migrate_in_progress"
     for marker in sync_pull_in_progress_markers(data_dir):
         if marker_lock_held(marker) or _marker_active(marker, max_age_s=max_age):
             return "sync_pull_in_progress"
@@ -253,9 +271,17 @@ def begin_sync_pull_marker(data_dir: Path) -> _SyncPullMarker:
 
 
 def begin_migrate_marker(data_dir: Path) -> _SyncPullMarker:
-    """Locked ``.migrate.in_progress`` for the full migration repair window."""
+    """Per-invocation locked migrate marker for the full repair window.
+
+    Unique paths so overlapping migrations cannot clear each other's marker.
+    """
+    import os
+    import uuid
+
     data_dir.mkdir(parents=True, exist_ok=True)
-    return _begin_locked_marker(data_dir / MIGRATE_IN_PROGRESS_NAME)
+    stamp = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    path = data_dir / f"{MIGRATE_IN_PROGRESS_PREFIX}{stamp}"
+    return _begin_locked_marker(path)
 
 
 def end_sync_pull_marker(marker: _SyncPullMarker | Path) -> None:
@@ -721,6 +747,9 @@ def _collect_retention_candidates(
         legacy_queued: set[Path] = set()
         legacy_hold: set[Path] = set()
         for _mtime, entry in legacy:
+            # Fill keep_n first; skip integrity scans for extras (age pass verifies).
+            if len(legacy_keepers) >= keep_n:
+                continue
             status = _legacy_folder_status(entry)
             if status == "no_archive":
                 legacy_hold.add(entry.resolve())
@@ -731,8 +760,6 @@ def _collect_retention_candidates(
                         "reason": "legacy_no_archive_hold",
                     }
                 )
-                continue
-            if len(legacy_keepers) >= keep_n:
                 continue
             if status == "corrupt":
                 candidates.append(
@@ -853,18 +880,27 @@ def _legacy_archive_db(folder: Path) -> Path | None:
 
 
 def _legacy_folder_status(folder: Path) -> str:
-    """``ok`` if any archive verifies; ``unverifiable`` / ``corrupt`` / ``no_archive``."""
+    """Folder status across *all* archives.
+
+    ``unverifiable`` wins over ``ok`` (do not wipe a folder that still has a
+    locked/unreadable sibling). ``ok`` only overrides pure ``corrupt``.
+    """
     dbs = _legacy_archive_dbs(folder)
     if not dbs:
         return "no_archive"
+    saw_ok = False
     saw_unverifiable = False
     for archive in dbs:
         status = integrity_status(archive)
         if status == "ok":
-            return "ok"
-        if status == "unverifiable":
+            saw_ok = True
+        elif status == "unverifiable":
             saw_unverifiable = True
-    return "unverifiable" if saw_unverifiable else "corrupt"
+    if saw_unverifiable:
+        return "unverifiable"
+    if saw_ok:
+        return "ok"
+    return "corrupt"
 
 
 def plan_cleanup(settings: Settings) -> CleanupReport:

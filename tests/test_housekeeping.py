@@ -618,3 +618,62 @@ def test_migrate_marker_lock_survives_stale_mtime(tmp_path: Path) -> None:
     finally:
         end_migrate_marker(marker)
     assert activity_blocks_housekeeping(settings) is None
+
+
+def test_overlapping_migrate_markers_do_not_clear_peer(tmp_path: Path) -> None:
+    """Ending one migrate marker must not drop a peer migration's signal."""
+    from slack_cache_mcp.housekeeping import begin_migrate_marker, end_migrate_marker
+
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.orphan_tmp_min_age_hours = 0.0
+    data.mkdir(parents=True)
+    first = begin_migrate_marker(data)
+    second = begin_migrate_marker(data)
+    assert first.path != second.path
+    try:
+        os.utime(first.path, (1.0, 1.0))
+        os.utime(second.path, (1.0, 1.0))
+        end_migrate_marker(second)
+        assert second.path.exists() is False
+        assert first.path.is_file()
+        assert activity_blocks_housekeeping(settings) == "migrate_in_progress"
+    finally:
+        end_migrate_marker(first)
+    assert activity_blocks_housekeeping(settings) is None
+
+
+def test_legacy_unverifiable_sibling_preserves_folder(tmp_path: Path) -> None:
+    """A locked/unverifiable sibling must prevent wiping a folder with one ok archive."""
+    from slack_cache_mcp import housekeeping as hk
+
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.backup_keep_per_schema = 1
+    settings.backup_max_age_days = 14
+    data.mkdir(parents=True)
+    folder = data / "backup-pre-issue29-20261101"
+    folder.mkdir()
+    good = folder / "archive-20260101-000000-000.db"
+    locked = folder / "archive-20260110-000000-000.db"
+    _tiny_db(good)
+    locked.write_bytes(b"x" * 64)
+    _touch_old(good, hours_ago=24 * 20)
+    _touch_old(locked, hours_ago=1)
+    _touch_old(folder, hours_ago=24 * 20)
+
+    real = hk.integrity_status
+
+    def _status(path: Path) -> str:
+        if path.resolve() == locked.resolve():
+            return "unverifiable"
+        return real(path)
+
+    hk.integrity_status = _status  # type: ignore[assignment]
+    try:
+        report = run_cleanup(settings, dry_run=False)
+    finally:
+        hk.integrity_status = real  # type: ignore[assignment]
+    assert folder.is_dir()
+    assert good.is_file()
+    assert not any(Path(d["path"]).resolve() == folder.resolve() for d in report.deleted)
