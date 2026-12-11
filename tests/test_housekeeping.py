@@ -598,9 +598,7 @@ def test_legacy_corrupt_newest_sibling_keeps_folder(tmp_path: Path) -> None:
     report = run_cleanup(settings, dry_run=False)
     assert folder.is_dir()
     assert good.is_file()
-    assert not any(
-        Path(d["path"]).resolve() == folder.resolve() for d in report.deleted
-    )
+    assert not any(Path(d["path"]).resolve() == folder.resolve() for d in report.deleted)
 
 
 def test_migrate_marker_lock_survives_stale_mtime(tmp_path: Path) -> None:
@@ -673,6 +671,91 @@ def test_live_archive_alias_target_not_pruned(
     assert target.is_file()
     assert not any(Path(d["path"]).resolve() == target.resolve() for d in report.deleted)
     assert any(k.get("reason") == "live_archive_protected" for k in report.kept)
+
+
+def test_live_alias_newest_excluded_from_keep_n(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live alias as newest must not fill keep_n and age-delete the only rollback."""
+    from slack_cache_mcp import housekeeping as hk
+
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.backup_keep_per_schema = 1
+    settings.backup_max_age_days = 14
+    data.mkdir(parents=True)
+    backups = settings.backups_dir
+    backups.mkdir(parents=True)
+    # Independent older rollback past max_age.
+    older = backups / "archive-v11-20260101-000000-000.db"
+    # Newest backup is also the live archive target.
+    newest = backups / "archive-v11-20260110-000000-000.db"
+    _tiny_db(older)
+    _tiny_db(newest)
+    _touch_old(older, hours_ago=24 * 20)
+    _touch_old(newest, hours_ago=1)
+    monkeypatch.setattr(
+        hk,
+        "_live_archive_protected_resolved",
+        lambda *_a, **_k: frozenset({newest.resolve()}),
+    )
+
+    report = run_cleanup(settings, dry_run=False)
+    assert older.is_file(), "independent rollback must remain as keep-N keeper"
+    assert newest.is_file()
+    assert not any(Path(d["path"]).resolve() == older.resolve() for d in report.deleted)
+    assert any(
+        Path(k["path"]).resolve() == older.resolve() and k.get("reason") == "newest_per_schema"
+        for k in report.kept
+    )
+    assert any(
+        Path(k["path"]).resolve() == newest.resolve()
+        and k.get("reason") == "live_archive_protected"
+        for k in report.kept
+    )
+
+
+def test_legacy_live_alias_excluded_from_keep_n(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Legacy folder containing the live archive must not fill keep_n."""
+    from slack_cache_mcp import housekeeping as hk
+
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.backup_keep_per_schema = 1
+    settings.backup_max_age_days = 14
+    data.mkdir(parents=True)
+    live_folder = data / "backup-pre-issue29-20261110"
+    older_folder = data / "backup-pre-issue29-20261101"
+    live_folder.mkdir()
+    older_folder.mkdir()
+    live_db = live_folder / "archive-20260110-000000-000.db"
+    older_db = older_folder / "archive-20260101-000000-000.db"
+    _tiny_db(live_db)
+    _tiny_db(older_db)
+    _touch_old(live_folder, hours_ago=1)
+    _touch_old(older_folder, hours_ago=24 * 20)
+    monkeypatch.setattr(
+        hk,
+        "_live_archive_protected_resolved",
+        lambda *_a, **_k: frozenset({live_db.resolve()}),
+    )
+
+    report = run_cleanup(settings, dry_run=False)
+    assert older_folder.is_dir(), "independent legacy rollback must remain"
+    assert live_folder.is_dir()
+    assert not any(Path(d["path"]).resolve() == older_folder.resolve() for d in report.deleted)
+    assert any(
+        Path(k["path"]).resolve() == older_folder.resolve()
+        and k.get("reason") == "newest_legacy_keep_n"
+        for k in report.kept
+    )
+    assert any(
+        Path(k["path"]).resolve() == live_folder.resolve()
+        and k.get("reason") == "live_archive_protected"
+        for k in report.kept
+    )
 
 
 def test_live_archive_symlink_target_not_pruned(tmp_path: Path) -> None:

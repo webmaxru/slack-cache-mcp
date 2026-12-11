@@ -600,6 +600,10 @@ def _collect_retention_candidates(
     max_age = timedelta(days=max(int(settings.backup_max_age_days), 0))
     candidates: list[CleanupCandidate] = []
     kept: list[dict[str, Any]] = []
+    # Exclude live archive alias targets from inventory *before* keep-N so a
+    # symlinked newest backup cannot fill the quota and age-prune the only
+    # independent rollback.
+    live_protected = _live_archive_protected_resolved(data_dir, archive_db=settings.archive_db)
 
     # Group product backups under backups/: label -> [(mtime, path)]
     by_label: dict[str, list[tuple[float, Path]]] = {}
@@ -616,6 +620,15 @@ def _collect_retention_candidates(
             if not entry.name.lower().endswith(".db"):
                 continue
             if entry.name.lower().endswith(".db.tmp"):
+                continue
+            if _touches_live_archive(entry, live_protected):
+                kept.append(
+                    {
+                        "path": str(entry),
+                        "label": _parse_backup_label(entry.name) or "_unlabeled",
+                        "reason": "live_archive_protected",
+                    }
+                )
                 continue
             label = _parse_backup_label(entry.name) or "_unlabeled"
             by_label.setdefault(label, []).append((_backup_mtime(entry), entry))
@@ -644,6 +657,15 @@ def _collect_retention_candidates(
         if not path.is_file():
             continue
         if not _safe_under_data_dir(path, data_dir):
+            continue
+        if _touches_live_archive(path, live_protected):
+            kept.append(
+                {
+                    "path": str(path),
+                    "label": "migrate",
+                    "reason": "live_archive_protected",
+                }
+            )
             continue
         prune_after = _parse_iso(meta.get(prune_key))
         if prune_after is None:
@@ -782,6 +804,15 @@ def _collect_retention_candidates(
             if not _LEGACY_BACKUP_DIR_RE.match(entry.name):
                 continue
             if not _safe_under_data_dir(entry, data_dir):
+                continue
+            if _touches_live_archive(entry, live_protected):
+                kept.append(
+                    {
+                        "path": str(entry),
+                        "label": "legacy_pre_issue",
+                        "reason": "live_archive_protected",
+                    }
+                )
                 continue
             legacy.append((_backup_mtime(entry), entry))
         legacy.sort(key=lambda t: t[0], reverse=True)
@@ -960,9 +991,7 @@ def plan_cleanup(settings: Settings) -> CleanupReport:
     now_dt = _utcnow()
     orphans = _collect_orphan_tmp(settings, now=now)
     retention, kept = _collect_retention_candidates(settings, now_dt=now_dt)
-    protected = _live_archive_protected_resolved(
-        settings.data_dir, archive_db=settings.archive_db
-    )
+    protected = _live_archive_protected_resolved(settings.data_dir, archive_db=settings.archive_db)
     # Deduplicate by resolved path; never queue live archive alias targets.
     seen: set[str] = set()
     for c in [*orphans, *retention]:
