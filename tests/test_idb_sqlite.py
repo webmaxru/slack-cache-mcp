@@ -72,11 +72,38 @@ def test_scan_prefers_key_over_object_store_id(tmp_path: Path) -> None:
     conn.close()
 
     backend = SqliteIdbBackend(mirror)
-    keys = sorted(r.key for r in backend.iter_records() if r.store == "msgs")
-    assert keys == [
+    rows = sorted(
+        (r for r in backend.iter_records() if r.store == "msgs"),
+        key=lambda r: r.key,
+    )
+    assert [r.key for r in rows] == ["rec-a", "rec-b"]
+    assert [r.identity_key for r in rows] == [
         _encode_idb_record_key(["rec-a"]),
         _encode_idb_record_key(["rec-b"]),
     ]
+
+
+def test_scan_preserves_logical_syncer_key_for_canvas(tmp_path: Path) -> None:
+    """Canvas syncer.* filter needs the raw logical key, not typed JSON (#29 R11)."""
+    mirror = tmp_path / "mirror"
+    idb = mirror / "IndexedDB"
+    idb.mkdir(parents=True)
+    db_path = idb / "synth.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE docs(key TEXT PRIMARY KEY, value BLOB)")
+    conn.execute(
+        "INSERT INTO docs(key, value) VALUES (?, ?)",
+        ("syncer.Document/D123", b"garbage"),
+    )
+    conn.commit()
+    conn.close()
+
+    backend = SqliteIdbBackend(mirror)
+    rows = [r for r in backend.iter_records() if r.store == "docs"]
+    assert len(rows) == 1
+    assert rows[0].key == "syncer.Document/D123"
+    assert rows[0].key.startswith("syncer.")
+    assert rows[0].identity_key == _encode_idb_record_key(["syncer.Document/D123"])
 
 
 def test_scan_empty_key_when_only_object_store_id(tmp_path: Path) -> None:
@@ -102,6 +129,7 @@ def test_scan_empty_key_when_only_object_store_id(tmp_path: Path) -> None:
     rows = [r for r in backend.iter_records() if r.store == "blobs"]
     assert len(rows) == 2
     assert all(r.key == "" for r in rows)
+    assert all(r.identity_key is None for r in rows)
 
 
 def test_scan_uses_integer_primary_key_not_object_store_id(tmp_path: Path) -> None:
@@ -126,8 +154,12 @@ def test_scan_uses_integer_primary_key_not_object_store_id(tmp_path: Path) -> No
     conn.close()
 
     backend = SqliteIdbBackend(mirror)
-    keys = sorted(r.key for r in backend.iter_records() if r.store == "msgs")
-    assert keys == [
+    rows = sorted(
+        (r for r in backend.iter_records() if r.store == "msgs"),
+        key=lambda r: r.key,
+    )
+    assert [r.key for r in rows] == ["10", "11"]
+    assert [r.identity_key for r in rows] == [
         _encode_idb_record_key([10]),
         _encode_idb_record_key([11]),
     ]
@@ -157,8 +189,11 @@ def test_scan_full_composite_pk_includes_object_store_id(tmp_path: Path) -> None
     conn.close()
 
     backend = SqliteIdbBackend(mirror)
-    keys = sorted(r.key for r in backend.iter_records() if r.store == "msgs")
-    assert keys == [
+    rows = sorted(
+        (r for r in backend.iter_records() if r.store == "msgs"),
+        key=lambda r: r.identity_key or "",
+    )
+    assert [r.identity_key for r in rows] == [
         _encode_idb_record_key([1, "same"]),
         _encode_idb_record_key([2, "same"]),
     ]
@@ -181,7 +216,8 @@ def test_scan_without_rowid_falls_back_to_values(tmp_path: Path) -> None:
     backend = SqliteIdbBackend(mirror)
     rows = [r for r in backend.iter_records() if r.store == "wr"]
     assert len(rows) == 1
-    assert rows[0].key == _encode_idb_record_key(["a"])
+    assert rows[0].key == "a"
+    assert rows[0].identity_key == _encode_idb_record_key(["a"])
 
 
 def test_scan_composite_pk_encoding_unambiguous(tmp_path: Path) -> None:
@@ -206,7 +242,9 @@ def test_scan_composite_pk_encoding_unambiguous(tmp_path: Path) -> None:
     conn.close()
 
     backend = SqliteIdbBackend(mirror)
-    keys = sorted(r.key for r in backend.iter_records() if r.store == "comp")
+    keys = sorted(
+        r.identity_key for r in backend.iter_records() if r.store == "comp"
+    )
     assert len(keys) == 2
     assert keys[0] != keys[1]
     assert keys == [
@@ -235,5 +273,5 @@ def test_scan_blob_composite_pk_does_not_abort(tmp_path: Path) -> None:
     backend = SqliteIdbBackend(mirror)
     rows = [r for r in backend.iter_records() if r.store == "blobpk"]
     assert len(rows) == 1
-    assert rows[0].key == _encode_idb_record_key([b"\x01\x02", "x"])
+    assert rows[0].identity_key == _encode_idb_record_key([b"\x01\x02", "x"])
     assert rows[0].error is None or "key-encode" not in (rows[0].error or "")

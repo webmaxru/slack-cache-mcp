@@ -245,10 +245,11 @@ class SqliteIdbBackend:
                     continue
             for row in cur:
                 raw_val = row[blob_idx]
+                identity_key: str | None = None
                 if q_keys:
                     parts = [row[i] for i in range(len(q_keys))]
                     try:
-                        key_s = _encode_idb_record_key(parts)
+                        identity_key = _encode_idb_record_key(parts)
                     except (TypeError, ValueError) as exc:
                         # Never abort the harvest on one bad key row (R10).
                         yield IdbRecord(
@@ -262,6 +263,17 @@ class SqliteIdbBackend:
                             error=f"key-encode:{type(exc).__name__}: {exc}",
                         )
                         continue
+                    # Logical key for canvas/syncer and other consumers: keep a
+                    # single string column as-is; otherwise fall back to the
+                    # typed identity encoding.
+                    if len(parts) == 1 and isinstance(parts[0], str):
+                        key_s = parts[0]
+                    elif len(parts) == 1 and parts[0] is None:
+                        key_s = ""
+                    elif len(parts) == 1:
+                        key_s = str(parts[0])
+                    else:
+                        key_s = identity_key
                 else:
                     key_s = ""
                 decoded: Any | None = None
@@ -281,4 +293,5 @@ class SqliteIdbBackend:
                     state="live",
                     source="idb.sqlite",
                     error=err,
+                    identity_key=identity_key,
                 )

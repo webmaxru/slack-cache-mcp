@@ -226,6 +226,14 @@ def _idb_record_generation_id(
     return hashlib.sha256(base.encode("utf-8")).hexdigest()[:32]
 
 
+def _record_identity_key(rec: Any) -> str:
+    """Generation identity key: typed ``identity_key`` when present, else ``key``."""
+    ident = getattr(rec, "identity_key", None)
+    if ident is not None and str(ident) != "":
+        return str(ident)
+    return str(getattr(rec, "key", "") or "")
+
+
 def _seqless_slot_key(
     *,
     kind: str,
@@ -756,7 +764,7 @@ def _ingest_profile(
                                 kind=kind,
                                 database=str(rec.database or ""),
                                 store=str(rec.store or ""),
-                                key=str(rec.key or ""),
+                                key=_record_identity_key(rec),
                                 payload=payload,
                                 payload_fp=payload_fp,
                             )
@@ -778,7 +786,7 @@ def _ingest_profile(
                         hist_gen_id = _idb_record_generation_id(
                             database=str(rec.database or ""),
                             store=str(rec.store or ""),
-                            key=str(rec.key or ""),
+                            key=_record_identity_key(rec),
                             seq=rec_seq,
                             payload_fp=payload_fp,
                             source_id=source_id,

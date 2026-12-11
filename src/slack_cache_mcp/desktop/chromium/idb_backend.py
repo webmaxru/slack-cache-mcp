@@ -23,6 +23,10 @@ class IdbRecord:
     source: str  # idb.leveldb | idb.leveldb.historical | idb.sqlite | idb.sidecar
     error: str | None = None
     blob_ref: str | None = None
+    # Typed / unambiguous key for generation identity (issue #29). When set,
+    # pipeline generation uses this; ``key`` stays the logical Slack/IDB key
+    # for canvas ``syncer.*`` filters and other consumers.
+    identity_key: str | None = None
 
 
 class IdbBackend(Protocol):
