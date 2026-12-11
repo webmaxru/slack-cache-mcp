@@ -1764,6 +1764,18 @@ class SqliteRepository:
     def _migrate_issue25_schema(self) -> None:
         """Schema v11: leftover chimera/lag cleanup, ingested_at MIN, orphans (issue #25)."""
         if self.get_meta("issue25_observation_integrity_v11") == "1":
+            # Archives that completed v11 before R23 still need a one-shot
+            # multi-version reproject (hist-inflated projections stay stale).
+            if self.get_meta("issue25_multi_version_reprojected") is None:
+                n = self._reproject_multi_version_messages_v11()
+                self._conn.execute(
+                    """
+                    INSERT INTO meta(key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                    """,
+                    ("issue25_multi_version_reprojected", str(n)),
+                )
+                self._conn.commit()
             return
         # Best-effort local backup before destructive observation/change-log repair.
         # v10 archives skip the v10 backup path, so v11 must take its own snapshot.
@@ -1785,6 +1797,10 @@ class SqliteRepository:
         orphans_fixed = self._repair_orphan_snapshot_refs_v11()
         hlc_fixed = self._repair_change_log_hlc_monotonic_v10()
         rehashed = self._rehash_change_log_canonical_identity_v11()
+        # Selection rules changed under v11 (live_selection_last_seen); rebuild
+        # multi-version projections + search docs before the completion marker
+        # so reads are not stuck on a hist-inflated winner (R23 #1).
+        reprojected = self._reproject_multi_version_messages_v11()
         for k, v in (
             ("issue25_observation_integrity_v11", "1"),
             ("issue25_v11_backup_path", backup_path),
@@ -1793,6 +1809,7 @@ class SqliteRepository:
             ("issue25_orphan_snapshots_repaired", str(orphans_fixed)),
             ("issue25_hlc_monotonic_fixed", str(hlc_fixed)),
             ("issue25_change_log_rehashed", str(rehashed)),
+            ("issue25_multi_version_reprojected", str(reprojected)),
         ):
             self._conn.execute(
                 """
@@ -1802,6 +1819,35 @@ class SqliteRepository:
                 (k, v),
             )
         self._conn.commit()
+
+    def _reproject_multi_version_messages_v11(self) -> int:
+        """Rebuild projections for messages with rival versions (issue #25 R23 #1)."""
+        rows = self._conn.execute(
+            """
+            SELECT channel_id, ts FROM message_versions
+            GROUP BY channel_id, ts
+            HAVING COUNT(*) > 1
+            ORDER BY channel_id, ts
+            """
+        ).fetchall()
+        count = 0
+        for i, r in enumerate(rows, 1):
+            channel_id = str(r["channel_id"])
+            ts = str(r["ts"])
+            meta = self.reproject_message(channel_id, ts, commit=False)
+            if meta is None:
+                continue
+            self.refresh_message_search_docs(
+                channel_id,
+                ts,
+                previous_thread_ts=meta.get("previous_thread_ts"),
+                is_new_msg=bool(meta.get("is_new_msg")),
+                commit=False,
+            )
+            count += 1
+            if i % 200 == 0:
+                self._conn.commit()
+        return count
 
     def _delete_chimera_and_lag_observations_v11(self) -> int:
         """Delete raw-source rows where reply_count ≠ captured replies ≤ latest_reply.

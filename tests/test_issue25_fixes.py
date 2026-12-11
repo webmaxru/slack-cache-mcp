@@ -7041,3 +7041,71 @@ def test_copilot_r22_content_hash_rewrite_salts_aba(tmp_path: Path) -> None:
     assert shas[0] != shas[2]
     assert shas[0] != shas[1]
     repo.close()
+
+
+def test_copilot_r23_v11_reprojects_multi_version_messages(
+    tmp_path: Path,
+) -> None:
+    """v11 migration must rebuild stale multi-version projections (R23 #1)."""
+    db = tmp_path / "r23-reproject.db"
+    repo = SqliteRepository(db)
+    _setup(repo)
+    ts = "1795443569.208079"
+    t1 = "2026-12-01T01:00:00.000000Z"
+    t2 = "2026-12-01T02:00:00.000000Z"
+    obs_b = _msg("C09J9G50PSQ", ts, "B", source="redux.messages")
+    obs_a = _msg("C09J9G50PSQ", ts, "A", source="redux.messages")
+    sha_b = obs_b.content_sha256
+    sha_a = obs_a.content_sha256
+    # Older B then newer A — choose_current should pick A by last_seen.
+    repo.ingest_observation(
+        obs_b,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s1",
+        seen_at=t1,
+        hlc="1-0-dev1",
+    )
+    repo.ingest_observation(
+        obs_a,
+        device_id="dev1",
+        snapshot_id="snap1",
+        state_sha256="s2",
+        seen_at=t2,
+        hlc="2-0-dev1",
+    )
+    # Simulate a hist-inflated / stale projection left on B.
+    repo._conn.execute(  # noqa: SLF001
+        """
+        UPDATE messages SET current_sha256=?, text='B', search_text='B'
+        WHERE channel_id=? AND ts=?
+        """,
+        (sha_b, "C09J9G50PSQ", ts),
+    )
+    repo._conn.execute(  # noqa: SLF001
+        "DELETE FROM meta WHERE key IN ("
+        "'issue25_observation_integrity_v11',"
+        "'issue25_multi_version_reprojected'"
+        ")"
+    )
+    repo._conn.commit()  # noqa: SLF001
+    assert (
+        repo._conn.execute(  # noqa: SLF001
+            "SELECT current_sha256 FROM messages WHERE channel_id=? AND ts=?",
+            ("C09J9G50PSQ", ts),
+        ).fetchone()["current_sha256"]
+        == sha_b
+    )
+    repo.close()
+
+    migrated = SqliteRepository(db)
+    assert migrated.get_meta("issue25_observation_integrity_v11") == "1"
+    assert migrated.get_meta("issue25_multi_version_reprojected") is not None
+    assert int(migrated.get_meta("issue25_multi_version_reprojected") or "0") >= 1
+    cur = migrated._conn.execute(  # noqa: SLF001
+        "SELECT current_sha256, text FROM messages WHERE channel_id=? AND ts=?",
+        ("C09J9G50PSQ", ts),
+    ).fetchone()
+    assert cur["current_sha256"] == sha_a
+    assert cur["text"] == "A"
+    migrated.close()
