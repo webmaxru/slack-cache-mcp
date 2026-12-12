@@ -426,6 +426,7 @@ fn reject_of(row: &Observation, reason: &str, cap: Option<i64>) -> Reject {
         first_seen: row.first_seen.clone(),
         last_seen: row.last_seen.clone(),
         n: 1,
+        device_id: row.device_id.clone(),
     }
 }
 
@@ -447,6 +448,7 @@ mod tests {
             sightings: 9,
             generation_id: None,
             snapshot_id: None,
+            device_id: String::new(),
         }
     }
 

@@ -402,6 +402,7 @@ fn read_observations(conn: &Connection) -> Result<Vec<Observation>> {
             sightings: 1,
             generation_id: empty_none(r.9),
             snapshot_id: None,
+            device_id: String::new(),
         });
     }
     Ok(out)

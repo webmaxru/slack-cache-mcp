@@ -83,6 +83,9 @@ pub struct Observation {
     pub sightings: i64,
     pub generation_id: Option<String>,
     pub snapshot_id: Option<String>,
+    /// Filled from the device directory at load. Not written into the file.
+    #[serde(skip)]
+    pub device_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -97,6 +100,9 @@ pub struct Reject {
     pub first_seen: String,
     pub last_seen: String,
     pub n: i64,
+    /// Filled from the device directory at load. Not written into the file.
+    #[serde(skip)]
+    pub device_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

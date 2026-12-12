@@ -242,16 +242,42 @@ pub(crate) fn thread_view(cat: &Catalog, args: &Value) -> Value {
         .iter()
         .filter(|o| o.channel_id == channel && o.thread_ts == thread)
         .collect();
+    // Each laptop stores its own copy. The reader sees one row per pair.
+    observations.sort_by(|a, b| {
+        a.source
+            .cmp(&b.source)
+            .then(a.reply_count.cmp(&b.reply_count))
+            .then(a.latest_reply.cmp(&b.latest_reply))
+            .then(a.first_seen.cmp(&b.first_seen))
+            .then(a.device_id.cmp(&b.device_id))
+    });
+    observations.dedup_by(|a, b| {
+        a.source == b.source && a.reply_count == b.reply_count && a.latest_reply == b.latest_reply
+    });
     observations.sort_by(|a, b| {
         a.latest_reply
             .cmp(&b.latest_reply)
             .then(a.source.cmp(&b.source))
     });
-    let anomalies: Vec<_> = cat
+    let mut anomalies: Vec<_> = cat
         .rejects
         .iter()
         .filter(|r| r.channel_id == channel && r.thread_ts == thread)
         .collect();
+    anomalies.sort_by(|a, b| {
+        a.source
+            .cmp(&b.source)
+            .then(a.reason.cmp(&b.reason))
+            .then(a.reply_count.cmp(&b.reply_count))
+            .then(a.latest_reply.cmp(&b.latest_reply))
+            .then(a.first_seen.cmp(&b.first_seen))
+    });
+    anomalies.dedup_by(|a, b| {
+        a.source == b.source
+            && a.reason == b.reason
+            && a.reply_count == b.reply_count
+            && a.latest_reply == b.latest_reply
+    });
     json!({"observations": observations, "anomalies": anomalies})
 }
 

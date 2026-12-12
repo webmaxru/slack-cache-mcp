@@ -241,6 +241,7 @@ fn record_root(
             first_seen: now.into(),
             last_seen: now.into(),
             n: 1,
+            device_id: String::new(),
         })?;
     } else {
         writer.put_observation(&Observation {
@@ -256,6 +257,7 @@ fn record_root(
             sightings: 1,
             generation_id: None,
             snapshot_id: None,
+            device_id: String::new(),
         })?;
     }
     Ok(())

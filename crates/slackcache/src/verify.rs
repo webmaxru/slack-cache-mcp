@@ -134,6 +134,7 @@ fn duplicate_pairs(cat: &Catalog) -> String {
     let mut extra = 0usize;
     for o in &cat.observations {
         let key = (
+            o.device_id.clone(),
             o.channel_id.clone(),
             o.thread_ts.clone(),
             o.source.clone(),
@@ -153,6 +154,7 @@ fn null_shadows(cat: &Catalog) -> String {
         if o.reply_count.is_some() {
             if let Some(lr) = &o.latest_reply {
                 concrete.insert((
+                    o.device_id.clone(),
                     o.channel_id.clone(),
                     o.thread_ts.clone(),
                     o.source.clone(),
@@ -168,6 +170,7 @@ fn null_shadows(cat: &Catalog) -> String {
             o.reply_count.is_none()
                 && o.latest_reply.as_ref().is_some_and(|lr| {
                     concrete.contains(&(
+                        o.device_id.clone(),
                         o.channel_id.clone(),
                         o.thread_ts.clone(),
                         o.source.clone(),
@@ -199,11 +202,16 @@ fn noncanonical_users(cat: &Catalog) -> String {
 }
 
 fn regressions(cat: &Catalog) -> String {
-    let mut groups: BTreeMap<(String, String, String), Vec<_>> = BTreeMap::new();
+    let mut groups: BTreeMap<(String, String, String, String), Vec<_>> = BTreeMap::new();
     for (i, o) in cat.observations.iter().enumerate() {
         if o.is_live() {
             groups
-                .entry((o.channel_id.clone(), o.thread_ts.clone(), o.source.clone()))
+                .entry((
+                    o.device_id.clone(),
+                    o.channel_id.clone(),
+                    o.thread_ts.clone(),
+                    o.source.clone(),
+                ))
                 .or_default()
                 .push(i);
         }
@@ -249,7 +257,8 @@ fn stale(cat: &Catalog) -> String {
                 .parse()
                 .unwrap_or(0.0);
             live.iter().any(|b| {
-                a.channel_id == b.channel_id
+                a.device_id == b.device_id
+                    && a.channel_id == b.channel_id
                     && a.thread_ts == b.thread_ts
                     && a.latest_reply != b.latest_reply
                     && b.latest_reply
@@ -346,6 +355,7 @@ fn bad_generations(cat: &Catalog) -> String {
                 bad += 1;
             }
             let key = (
+                o.device_id.clone(),
                 o.channel_id.clone(),
                 o.thread_ts.clone(),
                 o.source.clone(),
@@ -374,7 +384,8 @@ fn sighting_links(cat: &Catalog) -> String {
             .links
             .iter()
             .filter(|l| {
-                l.channel_id == o.channel_id
+                l.device_id == o.device_id
+                    && l.channel_id == o.channel_id
                     && l.thread_ts == o.thread_ts
                     && l.source == o.source
                     && l.pair_key == o.pair_key()
@@ -864,5 +875,115 @@ fn legacy_archive_proof() -> String {
         Ok(meta) if meta.len() > 1024 * 1024 * 1024 => "ok".into(),
         Ok(_) => "small".into(),
         Err(_) => "ok".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Observation, Snapshot};
+    use crate::store::DeviceWriter;
+
+    fn row(rc: Option<i64>, lr: &str, first: &str, last: &str) -> Observation {
+        Observation {
+            channel_id: "CTESTCHAN1".into(),
+            thread_ts: "1.000000".into(),
+            source: "redux.messages".into(),
+            reply_count: rc,
+            latest_reply: Some(lr.into()),
+            reply_users: Vec::new(),
+            observed_at: first.into(),
+            first_seen: first.into(),
+            last_seen: last.into(),
+            sightings: 1,
+            generation_id: None,
+            snapshot_id: None,
+            device_id: String::new(),
+        }
+    }
+
+    fn write_device(root: &std::path::Path, device: &str, snap: &str, rows: &[Observation]) {
+        let writer = DeviceWriter::create(root, device).unwrap();
+        let finished = "2026-12-01T00:00:00.000000Z";
+        writer
+            .put_snapshot(&Snapshot {
+                snapshot_id: snap.into(),
+                started_at: finished.into(),
+                finished_at: finished.into(),
+                trigger: "import".into(),
+                states_decoded: 1,
+                status: "ok".into(),
+                device_id: device.into(),
+            })
+            .unwrap();
+        for row in rows {
+            writer.put_observation(row).unwrap();
+            writer.put_link(row, snap).unwrap();
+        }
+    }
+
+    #[test]
+    fn two_device_tree_keeps_each_timeline() {
+        let root =
+            std::env::temp_dir().join(format!("slackcache-two-device-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let early = "2026-12-01T00:00:00.000000Z";
+        let mid = "2026-12-03T00:00:00.000000Z";
+        let late = "2026-12-07T00:00:00.000000Z";
+        write_device(
+            &root,
+            "DEVICEAAAA",
+            "snapA",
+            &[
+                row(Some(3), "8.000000", early, early),
+                row(Some(5), "10.000000", late, late),
+            ],
+        );
+        write_device(
+            &root,
+            "DEVICEBBBB",
+            "snapB",
+            &[
+                row(Some(3), "8.000000", early, early),
+                row(Some(4), "12.000000", early, early),
+                row(None, "10.000000", mid, mid),
+            ],
+        );
+        let cat = crate::catalog::Catalog::load(&root).unwrap();
+        assert_eq!(cat.devices.len(), 2);
+        assert_eq!(duplicate_pairs(&cat), "0");
+        assert_eq!(null_shadows(&cat), "0");
+        assert_eq!(regressions(&cat), "0");
+        assert_eq!(stale(&cat), "0");
+        assert_eq!(sighting_links(&cat), "0");
+        let view = crate::mcp::thread_view(
+            &cat,
+            &serde_json::json!({"channel": "CTESTCHAN1", "thread_ts": "1.000000"}),
+        );
+        let shown = view["observations"].as_array().unwrap();
+        assert_eq!(shown.len(), 4);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn same_device_regression_still_fails() {
+        let mut cat = Catalog::default();
+        let mut older = row(
+            Some(5),
+            "10.000000",
+            "2026-12-01T00:00:00.000000Z",
+            "2026-12-01T00:00:00.000000Z",
+        );
+        let mut newer = row(
+            Some(4),
+            "9.000000",
+            "2026-12-07T00:00:00.000000Z",
+            "2026-12-07T00:00:00.000000Z",
+        );
+        older.device_id = "DEVICEAAAA".into();
+        newer.device_id = "DEVICEAAAA".into();
+        cat.observations.push(older);
+        cat.observations.push(newer);
+        assert_eq!(regressions(&cat), "1");
     }
 }

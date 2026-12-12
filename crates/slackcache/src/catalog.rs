@@ -35,6 +35,9 @@ pub struct Link {
     pub source: String,
     pub pair_key: String,
     pub snapshot_id: String,
+    /// Filled from the device directory at load. Not written into the file.
+    #[serde(skip)]
+    pub device_id: String,
 }
 
 impl Catalog {
@@ -66,13 +69,25 @@ impl Catalog {
                     "message" => cat.messages.push(read_json(&path)?),
                     "version" => cat.versions.push(read_json(&path)?),
                     "sighting" => cat.sightings.push(read_json(&path)?),
-                    "thread" => cat.observations.push(read_json(&path)?),
-                    "reject" => cat.rejects.push(read_json(&path)?),
+                    "thread" => {
+                        let mut row: Observation = read_json(&path)?;
+                        row.device_id.clone_from(device);
+                        cat.observations.push(row);
+                    }
+                    "reject" => {
+                        let mut row: Reject = read_json(&path)?;
+                        row.device_id.clone_from(device);
+                        cat.rejects.push(row);
+                    }
                     "summary" => cat.threads.push(read_json(&path)?),
                     "snapshot" => cat.snapshots.push(read_json(&path)?),
                     "generation" => cat.generations.push(read_json(&path)?),
                     "directory" => cat.directory.push(read_json(&path)?),
-                    "link" => cat.links.push(read_json(&path)?),
+                    "link" => {
+                        let mut row: Link = read_json(&path)?;
+                        row.device_id.clone_from(device);
+                        cat.links.push(row);
+                    }
                     _ => {}
                 }
             }
@@ -124,6 +139,7 @@ fn dedup(cat: &mut Catalog) {
         std::mem::take(&mut cat.observations),
         |o| {
             (
+                o.device_id.clone(),
                 o.channel_id.clone(),
                 o.thread_ts.clone(),
                 o.source.clone(),
@@ -165,6 +181,7 @@ fn dedup(cat: &mut Catalog) {
         std::mem::take(&mut cat.links),
         |l| {
             (
+                l.device_id.clone(),
                 l.channel_id.clone(),
                 l.thread_ts.clone(),
                 l.source.clone(),
@@ -204,10 +221,21 @@ fn keep<T, K: Ord>(
 }
 
 fn dedup_rejects(items: Vec<Reject>) -> Vec<Reject> {
-    let mut map: BTreeMap<(String, String, String, String, Option<i64>, Option<String>), Reject> =
-        BTreeMap::new();
+    let mut map: BTreeMap<
+        (
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<i64>,
+            Option<String>,
+        ),
+        Reject,
+    > = BTreeMap::new();
     for item in items {
         let key = (
+            item.device_id.clone(),
             item.channel_id.clone(),
             item.thread_ts.clone(),
             item.source.clone(),
