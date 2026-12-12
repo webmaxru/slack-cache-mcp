@@ -1,4 +1,5 @@
 """SQLite ArchiveRepository implementation (composed mixins)."""
+
 from __future__ import annotations
 
 # Star-imported helpers keep mixin bodies readable.
@@ -64,13 +65,25 @@ class SqliteRepository(
     _LEGACY_EMBED_OP_OWNER_RE = re.compile(r"^(?:cli-rebuild|daemon)-(\d+)$")
     _EMBED_OP_LOCK_LEASE_S = 120.0
 
-    def __init__(self, path: Path, *, read_only: bool = False) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        read_only: bool = False,
+        backup_migrate_grace_hours: float | None = None,
+    ) -> None:
         self.path = Path(path)
         # Canonicalize so symlink aliases share lock identity within this build.
         with contextlib.suppress(OSError):
             if self.path.exists():
                 self.path = self.path.resolve()
         self.read_only = read_only
+        if backup_migrate_grace_hours is None:
+            from slack_cache_mcp.config import Settings
+
+            self._backup_migrate_grace_hours = float(Settings().backup_migrate_grace_hours)
+        else:
+            self._backup_migrate_grace_hours = float(backup_migrate_grace_hours)
         if read_only:
             if not self.path.exists():
                 raise FileNotFoundError(self.path)
@@ -101,11 +114,13 @@ class SqliteRepository(
         # Serialize overlapping read_txn callers on the shared connection.
         self._read_txn_lock = threading.RLock()
         self._read_txn_depth = 0
+
     def close(self) -> None:
         if self._embed_lock_fhs:
             with contextlib.suppress(Exception):
                 self._release_embed_file_lock()
         self._conn.close()
+
     def ensure_schema(self) -> None:
         # Upgrade path: build change_log_entity_key with stderr progress BEFORE
         # schema.sql's CREATE INDEX IF NOT EXISTS would block silently.
@@ -122,6 +137,7 @@ class SqliteRepository(
             (SCHEMA_VERSION,),
         )
         self._conn.commit()
+
     def _normalize_bare_iso_timestamps_v10(self) -> int:
         """Rewrite bare ``…:SSZ`` stamps to ``…:SS.000000Z`` for lexical order.
 
@@ -154,8 +170,7 @@ class SqliteRepository(
         ]
         for table, cols in targets:
             present = {
-                row[1]
-                for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+                row[1] for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
             }
             if not present:
                 continue
@@ -174,8 +189,7 @@ class SqliteRepository(
         # Repair inverted windows from mixed bare/padded coalescing.
         for table in ("thread_observations", "messages", "message_versions", "message_sightings"):
             present = {
-                row[1]
-                for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+                row[1] for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
             }
             if not {"first_seen", "last_seen"} <= present:
                 continue
@@ -207,6 +221,7 @@ class SqliteRepository(
             )
         self._conn.commit()
         return total
+
     def _delete_chimera_and_lag_observations_v11(self) -> int:
         """Delete raw-source rows where reply_count ≠ captured replies ≤ latest_reply.
 
@@ -246,9 +261,7 @@ class SqliteRepository(
                 deleted += int(cur.rowcount or 0)
                 touched.add((channel_id, thread_ts))
                 if lr:
-                    cleared_by_thread.setdefault((channel_id, thread_ts), set()).add(
-                        str(lr)
-                    )
+                    cleared_by_thread.setdefault((channel_id, thread_ts), set()).add(str(lr))
 
         # Lag: live replies only (deleted archived replies must not inflate lag).
         lag_rows = self._conn.execute(
@@ -307,11 +320,11 @@ class SqliteRepository(
                 cleared_tips=cleared_by_thread.get((channel_id, thread_ts)),
             )
         return deleted
+
     def _repair_orphan_snapshot_refs_v11(self) -> int:
         """Ensure every sighting snapshot id exists (null-safe insert of placeholders)."""
         sight_cols = {
-            row[1]
-            for row in self._conn.execute("PRAGMA table_info(message_sightings)").fetchall()
+            row[1] for row in self._conn.execute("PRAGMA table_info(message_sightings)").fetchall()
         }
         if not sight_cols:
             return 0
@@ -335,10 +348,12 @@ class SqliteRepository(
                 self._ensure_snapshot_for_sighting(sid, device_id or "orphan")
                 repaired += 1
         return repaired
+
     def _rebuild_thread_search_doc(self, channel_id: str, thread_ts: str) -> None:
         """Recreate a thread retrieval doc after artifact purge invalidated it."""
         self._queue_thread_doc_rebuild(channel_id, thread_ts)
         self._drain_pending_thread_doc_rebuilds()
+
     def _delete_search_doc_ids(self, ids: list[int]) -> None:
         if not ids:
             return
@@ -351,6 +366,7 @@ class SqliteRepository(
                 ids,
             )
         self._conn.execute(f"DELETE FROM search_docs WHERE doc_id IN ({placeholders})", ids)
+
     def _captured_floor_meta(
         self,
         channel_id: str,
@@ -396,6 +412,7 @@ class SqliteRepository(
         ):
             floor_obs_at = str(latest_row["last_seen"])
         return floor_latest, floor_obs_at
+
     def _refresh_thread_coverage(self, channel_id: str, thread_ts: str) -> None:
         """Recompute replies_captured + coverage_state after projection.
 
@@ -435,9 +452,7 @@ class SqliteRepository(
                 channel_id,
                 thread_ts,
                 fallback_last_reply=last_reply_ts,
-                fallback_obs_at=(
-                    row["reply_count_last_seen"] or row["reply_count_observed_at"]
-                ),
+                fallback_obs_at=(row["reply_count_last_seen"] or row["reply_count_observed_at"]),
             )
             if floor_latest and (
                 not last_reply_ts or _ts_num(floor_latest) > _ts_num(str(last_reply_ts))
@@ -491,6 +506,7 @@ class SqliteRepository(
             """,
             (captured, coverage, channel_id, thread_ts),
         )
+
     def _merge_version_rows(
         self,
         channel_id: str,
@@ -511,9 +527,7 @@ class SqliteRepository(
             """,
             (keeper_sha, channel_id, ts, loser_sha),
         )
-        self._retarget_message_sightings(
-            channel_id, ts, old_sha=loser_sha, new_sha=keeper_sha
-        )
+        self._retarget_message_sightings(channel_id, ts, old_sha=loser_sha, new_sha=keeper_sha)
         self._conn.execute(
             """
             UPDATE message_versions SET
@@ -548,6 +562,7 @@ class SqliteRepository(
             """,
             (channel_id, ts, loser_sha),
         )
+
     def _mark_phantoms_for_edited_ts(
         self, channel_id: str, edited_ts: str | None, user_id: str | None
     ) -> None:
@@ -577,8 +592,10 @@ class SqliteRepository(
         if any(_raw_has_blocks_or_files(v["raw_json"]) for v in vers):
             return
         self._mark_edit_artifact(channel_id, edited_ts)
+
     def set_directory_clock_epoch(self, epoch: int, *, commit: bool = False) -> None:
         self.set_meta(_DIRECTORY_CLOCK_EPOCH_META, str(int(epoch)), commit=commit)
+
     def invalidate_directory_field_clocks(self, *, commit: bool = False) -> None:
         """Pin every non-null directory field to ``*`` (epoch repair)."""
         specs: list[tuple[str, str, tuple[str, ...]]] = [
@@ -607,6 +624,7 @@ class SqliteRepository(
                 )
         if commit:
             self._conn.commit()
+
     def _pin_unknown_directory_field_hlcs(self) -> None:
         """Repair directory provenance via value recovery, then epoch bump.
 
@@ -704,11 +722,13 @@ class SqliteRepository(
         if current_epoch < _DIRECTORY_CLOCK_EPOCH_REPAIR:
             self.set_directory_clock_epoch(_DIRECTORY_CLOCK_EPOCH_REPAIR, commit=False)
         self.set_meta("field_hlcs_policy", "v8-pending-outbox-purge", commit=False)
+
     def list_devices(self) -> list[dict[str, Any]]:
         rows = self._conn.execute(
             "SELECT device_id, label, public_key, created_at FROM devices ORDER BY device_id"
         ).fetchall()
         return [dict(r) for r in rows]
+
     def advance_push_cursor_if_generation(
         self,
         peer: str,
@@ -770,12 +790,14 @@ class SqliteRepository(
             with contextlib.suppress(Exception):
                 self._conn.execute("ROLLBACK")
             raise
+
     def get_sync_peer_generation(self) -> int:
         raw = self.get_meta("sync_peer_generation")
         try:
             return int(raw) if raw is not None else 0
         except ValueError:
             return 0
+
     def reset_push_cursors(self) -> int:
         """Reset every push cursor so the next export re-sends full history."""
         cur = self._conn.execute(
@@ -807,21 +829,25 @@ class SqliteRepository(
         )
         self._conn.commit()
         return int(cur.rowcount or 0)
+
     def max_local_hlc(self, device_id: str) -> str | None:
         row = self._conn.execute(
             "SELECT hlc FROM change_log WHERE device_id=? ORDER BY seq DESC LIMIT 1",
             (device_id,),
         ).fetchone()
         return str(row["hlc"]) if row else None
+
     def get_device(self, device_id: str) -> dict[str, Any] | None:
         row = self._conn.execute(
             "SELECT device_id, label, public_key, created_at FROM devices WHERE device_id=?",
             (device_id,),
         ).fetchone()
         return dict(row) if row else None
+
     def get_meta(self, key: str) -> str | None:
         row = self._conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return str(row["value"]) if row else None
+
     def set_meta(self, key: str, value: str, *, commit: bool = True) -> None:
         self._conn.execute(
             """
@@ -832,8 +858,10 @@ class SqliteRepository(
         )
         if commit:
             self._conn.commit()
+
     def get_hlc_watermark(self) -> str | None:
         return self.get_meta("hlc_watermark")
+
     def set_hlc_watermark(self, hlc: str, *, commit: bool = True) -> None:
         """Monotonic HLC watermark with an atomic compare-and-swap.
 
@@ -865,6 +893,7 @@ class SqliteRepository(
                 with contextlib.suppress(Exception):
                     self._conn.rollback()
             raise
+
     def abort_unfinished_snapshots(self, *, reason: str = "superseded_by_new_cycle") -> int:
         """Mark any open snapshots as aborted. Called at the start of a new cycle."""
         snap_cols = {
@@ -905,6 +934,7 @@ class SqliteRepository(
             )
         self._conn.commit()
         return int(cur.rowcount or 0)
+
     def begin_snapshot(
         self,
         snapshot_id: str,
@@ -940,6 +970,7 @@ class SqliteRepository(
                 (snapshot_id, source_id, _utc_now(), trigger, stats_init),
             )
         self._conn.commit()
+
     def finish_snapshot(
         self,
         snapshot_id: str,
@@ -997,12 +1028,14 @@ class SqliteRepository(
                 ),
             )
         self._conn.commit()
+
     def has_state_generation(self, state_sha256: str) -> bool:
         row = self._conn.execute(
             "SELECT 1 FROM state_generations WHERE state_sha256=?",
             (state_sha256,),
         ).fetchone()
         return row is not None
+
     def touch_state_generation(
         self, state_sha256: str, seen_at: str, *, commit: bool = True
     ) -> None:
@@ -1012,6 +1045,7 @@ class SqliteRepository(
         )
         if commit:
             self._conn.commit()
+
     def insert_state_generation(
         self,
         state_sha256: str,
@@ -1044,12 +1078,14 @@ class SqliteRepository(
         )
         if commit:
             self._conn.commit()
+
     def set_state_vault_path(self, state_sha256: str, vault_path: str) -> None:
         self._conn.execute(
             "UPDATE state_generations SET vault_path=? WHERE state_sha256=?",
             (vault_path, state_sha256),
         )
         self._conn.commit()
+
     def upsert_coverage_range(
         self,
         channel_id: str,
@@ -1079,6 +1115,7 @@ class SqliteRepository(
                 (channel_id, s, e, cont, seen_at, seen_at),
             )
         self._conn.commit()
+
     def update_channel_status(
         self,
         channel_id: str,
@@ -1117,12 +1154,14 @@ class SqliteRepository(
             ),
         )
         self._conn.commit()
+
     def count_messages(self, channel_id: str) -> int:
         row = self._conn.execute(
             f"SELECT COUNT(*) AS c FROM messages WHERE channel_id=? AND {_NOT_EDIT_ARTIFACT}",
             (channel_id,),
         ).fetchone()
         return int(row["c"]) if row else 0
+
     def list_edge_sighted_ts(self, channel_id: str, candidates: set[str]) -> set[str]:
         """Return subset of ``candidates`` with a *live* ``edge.*`` sighting.
 
@@ -1149,6 +1188,7 @@ class SqliteRepository(
             ).fetchall()
             out.update(str(r["ts"]) for r in rows)
         return out
+
     def list_known_message_ts(
         self,
         channel_id: str,
@@ -1167,6 +1207,7 @@ class SqliteRepository(
             params.append(_ts_num(end_ts))
         rows = self._conn.execute(sql, params).fetchall()
         return {r["ts"] for r in rows}
+
     def apply_suspected_deletions(
         self,
         channel_id: str,
@@ -1252,6 +1293,7 @@ class SqliteRepository(
                         pass
         self._conn.commit()
         return marked
+
     def _persist_version_reply_users_in_raw(
         self,
         channel_id: str,
@@ -1288,6 +1330,7 @@ class SqliteRepository(
                 content_sha256,
             ),
         )
+
     def has_message(self, channel_id: str, ts: str) -> bool:
         """Return True if a message row already exists for (channel_id, ts)."""
         row = self._conn.execute(
@@ -1295,6 +1338,7 @@ class SqliteRepository(
             (channel_id, ts),
         ).fetchone()
         return row is not None
+
     def resolve_workspace_key(self, workspace: str) -> str:
         """Resolve workspace key/name/domain case-insensitively; raise LookupError if unknown."""
         q = workspace.strip()
@@ -1313,6 +1357,7 @@ class SqliteRepository(
         if not row:
             raise LookupError(f"unknown workspace: {workspace!r}")
         return str(row["workspace_key"])
+
     def list_workspaces(self) -> list[dict[str, Any]]:
         rows = self._conn.execute("SELECT * FROM workspaces ORDER BY name").fetchall()
         out = []
@@ -1336,6 +1381,7 @@ class SqliteRepository(
                 }
             )
         return out
+
     def list_channels(
         self,
         *,
@@ -1380,6 +1426,7 @@ class SqliteRepository(
             }
             for r in rows
         ]
+
     def _msg_dict(self, r: sqlite3.Row) -> dict[str, Any]:
         keys = set(r.keys())
         out: dict[str, Any] = {
@@ -1408,6 +1455,7 @@ class SqliteRepository(
             # Surface blocks/attachments text when bare text was empty.
             out["text"] = r["search_text"]
         return out
+
     def get_message(
         self,
         *,
@@ -1444,6 +1492,7 @@ class SqliteRepository(
             out["versions"] = [dict(v) for v in vers]
             out["sightings"] = [dict(s) for s in sights]
         return out
+
     def read_channel(
         self,
         channel: str,
@@ -1506,6 +1555,7 @@ class SqliteRepository(
             "limit": lim,
             "resolved": resolved_bounds_dict(since=since_b, until=until_b, tz=tz),
         }
+
     def get_thread(
         self,
         channel: str,
@@ -1553,9 +1603,7 @@ class SqliteRepository(
             (channel, thread_ts),
         ).fetchone()
         obs_lim = max(0, int(max_observations))
-        observations = self._fetch_thread_observations(
-            channel, thread_ts, limit=obs_lim
-        )
+        observations = self._fetch_thread_observations(channel, thread_ts, limit=obs_lim)
         reported = meta["reply_count_reported"] if meta else None
         count_source = meta["count_source"] if meta else None
         coverage = (
@@ -1565,9 +1613,7 @@ class SqliteRepository(
                 reported,
                 captured_total,
                 last_reply_ts=meta["last_reply_ts"] if meta else None,
-                reply_users=_parse_reply_users_json(
-                    meta["reply_users_json"] if meta else None
-                ),
+                reply_users=_parse_reply_users_json(meta["reply_users_json"] if meta else None),
             )
         )
         count_verified = _is_count_verified(
@@ -1584,9 +1630,7 @@ class SqliteRepository(
             "replies_returned": len(replies),
             "replies_has_more": replies_has_more,
             "reply_count_reported": reported,
-            "reply_count_reported_source": (
-                meta["reply_count_reported_source"] if meta else None
-            ),
+            "reply_count_reported_source": (meta["reply_count_reported_source"] if meta else None),
             "count_source": count_source,
             "count_verified": count_verified,
             "coverage_state": coverage,
@@ -1602,6 +1646,7 @@ class SqliteRepository(
             ),
             "observations": observations,
         }
+
     def get_context(
         self,
         channel: str,
@@ -1636,6 +1681,7 @@ class SqliteRepository(
             "has_more_before": len(earlier) == before,
             "has_more_after": len(later) == after,
         }
+
     def resolve(
         self,
         name_or_id: str,
@@ -1717,6 +1763,7 @@ class SqliteRepository(
                 )
         out.sort(key=lambda x: -x["confidence"])
         return out
+
     def get_user(self, user: str, workspace: str | None = None) -> dict[str, Any] | None:
         row = self._conn.execute("SELECT * FROM users WHERE user_id=?", (user,)).fetchone()
         if not row:
@@ -1745,6 +1792,7 @@ class SqliteRepository(
             "is_external": bool(row["is_external"]),
             "workspaces": wss,
         }
+
     def cache_status(
         self, workspace: str | None = None, channel: str | None = None
     ) -> dict[str, Any]:
@@ -1851,11 +1899,7 @@ class SqliteRepository(
         hist_errors = self._historical_error_classes()
         hist_errors_last_run = self._historical_error_classes_last_run()
         yield_report = self.source_yield_report()
-        hist_sources = [
-            y
-            for y in yield_report
-            if "historical" in str(y.get("source_name") or "")
-        ]
+        hist_sources = [y for y in yield_report if "historical" in str(y.get("source_name") or "")]
         # Distinct historical records (not the sum of per-run totals).
         hist_distinct = self._conn.execute(
             """
@@ -1918,8 +1962,7 @@ class SqliteRepository(
                 age_h = (datetime.now(UTC) - latest_dt).total_seconds() / 3600.0
                 if age_h >= 24:
                     staleness_warning = (
-                        f"No new state generation since {latest_gen_at} "
-                        f"({age_h:.1f}h ago)"
+                        f"No new state generation since {latest_gen_at} ({age_h:.1f}h ago)"
                     )
             except ValueError:
                 pass
@@ -1950,6 +1993,7 @@ class SqliteRepository(
             "last_new_generation_by_workspace": last_new_by_ws,
             "staleness_warning": staleness_warning,
         }
+
     def _latest_cycle_snapshot_ids(self) -> set[str]:
         """Return all snapshot_ids belonging to the most recent snapshot cycle."""
         # Exclude auto_sighting and recovered_orphan placeholders so they never
@@ -1984,6 +2028,7 @@ class SqliteRepository(
             (latest_cycle,),
         ).fetchall()
         return {str(r["snapshot_id"]) for r in rows} or {latest_id}
+
     def _rank_error_classes(
         self, totals: dict[str, int], *, limit: int = 10
     ) -> list[dict[str, Any]]:
@@ -1995,6 +2040,7 @@ class SqliteRepository(
         if rest:
             out.append({"class": "other", "count": rest})
         return out
+
     def _historical_error_classes(self, *, limit: int = 10) -> list[dict[str, Any]]:
         """Top decode-error classes from source_yield extras (lifetime)."""
         totals: dict[str, int] = {}
@@ -2014,9 +2060,8 @@ class SqliteRepository(
                         with contextlib.suppress(TypeError, ValueError):
                             totals[str(k)] = totals.get(str(k), 0) + int(v)
         return self._rank_error_classes(totals, limit=limit)
-    def _historical_error_classes_last_run(
-        self, *, limit: int = 10
-    ) -> list[dict[str, Any]]:
+
+    def _historical_error_classes_last_run(self, *, limit: int = 10) -> list[dict[str, Any]]:
         """Top decode-error classes across all snapshots in the latest cycle."""
         cycle_snaps = sorted(self._latest_cycle_snapshot_ids())
         if not cycle_snaps:
@@ -2043,6 +2088,7 @@ class SqliteRepository(
                         with contextlib.suppress(TypeError, ValueError):
                             totals[str(k)] = totals.get(str(k), 0) + int(v)
         return self._rank_error_classes(totals, limit=limit)
+
     def search_fts(
         self,
         match_sql: str,
@@ -2068,6 +2114,7 @@ class SqliteRepository(
         except sqlite3.OperationalError:
             return []
         return [{**self._msg_dict(r), "score": -float(r["rank"])} for r in rows]
+
     def search_trigram(
         self,
         needle: str,
@@ -2094,6 +2141,7 @@ class SqliteRepository(
         except sqlite3.OperationalError:
             return []
         return [self._msg_dict(r) for r in rows]
+
     def search_filtered(
         self,
         *,
@@ -2117,6 +2165,7 @@ class SqliteRepository(
         """
         rows = self._conn.execute(sql, [*fparams, limit]).fetchall()
         return [self._msg_dict(r) for r in rows]
+
     def _nonstub_channel_payloads(self, channel_id: str) -> list[dict[str, Any]]:
         """Return non-stub channel change_log payloads ordered by row HLC (desc).
 
@@ -2161,6 +2210,7 @@ class SqliteRepository(
             scored.append((score, payload))
         scored.sort(key=lambda item: item[0], reverse=True)
         return [payload for _score, payload in scored]
+
     @staticmethod
     def _payload_observed_workspace(payload: dict[str, Any]) -> str | None:
         """Workspace that extracted the channel; fall back for older log rows.
@@ -2177,6 +2227,7 @@ class SqliteRepository(
         if isinstance(primary, str) and primary:
             return primary
         return None
+
     def _stub_observed_workspaces(self, channel_id: str) -> set[str]:
         """Workspaces that only appeared via isNonExistent stub channel facts."""
         out: set[str] = set()
@@ -2201,6 +2252,7 @@ class SqliteRepository(
             if key:
                 out.add(key)
         return out
+
     def _workspace_keys_from_payloads(
         self, payloads: list[dict[str, Any]], *, stub_workspaces: set[str] | None = None
     ) -> list[str]:
@@ -2225,6 +2277,7 @@ class SqliteRepository(
             for item in payload.get("workspace_keys") or []:
                 _add(item)
         return keys
+
     def _replace_channel_workspaces(self, channel_id: str, workspace_keys: list[str]) -> None:
         self._conn.execute("DELETE FROM channel_workspaces WHERE channel_id=?", (channel_id,))
         for wk in workspace_keys:
@@ -2235,6 +2288,7 @@ class SqliteRepository(
                 """,
                 (channel_id, wk),
             )
+
     def _force_restore_channel_from_payload(
         self,
         *,
@@ -2296,6 +2350,7 @@ class SqliteRepository(
             workspace_keys=keys,
         )
         return keys
+
     def _emit_channel_association_repair(
         self,
         *,
@@ -2371,6 +2426,7 @@ class SqliteRepository(
                 "clock_repair": True,
             },
         )
+
     def repair_nonexistent_channel_stubs(
         self,
         *,
@@ -2514,6 +2570,7 @@ class SqliteRepository(
             "skipped": skipped,
             "associations_fixed": associations_fixed,
         }
+
     def rebuild_fts(self) -> dict[str, int]:
         """Rebuild messages_fts and messages_trigram from the current messages view."""
         self._conn.execute("DELETE FROM messages_fts")
@@ -2539,6 +2596,7 @@ class SqliteRepository(
             n += 1
         self._conn.commit()
         return {"rows": n}
+
     def embedding_coverage(self) -> dict[str, Any]:
         from slack_cache_mcp.store.sqlite.vec import try_load_sqlite_vec
 
@@ -2570,6 +2628,7 @@ class SqliteRepository(
             "pending": pending,
             "embedded": embedded,
         }
+
     def _merge_file_raw(self, file_id: str, incoming: dict[str, Any]) -> dict[str, Any]:
         """Merge a (possibly ID-only) file payload into any stored raw_json."""
         row = self._conn.execute(
@@ -2591,6 +2650,7 @@ class SqliteRepository(
                 merged[k] = v
         merged.setdefault("id", file_id)
         return merged
+
     def _upsert_file_row(
         self, f: FileMeta, hlc: str, seen_at: str, *, commit: bool = False
     ) -> None:
@@ -2642,13 +2702,11 @@ class SqliteRepository(
         )
         if commit:
             self._conn.commit()
-    def upsert_file(
-        self, f: FileMeta, hlc: str, seen_at: str, *, commit: bool = True
-    ) -> None:
+
+    def upsert_file(self, f: FileMeta, hlc: str, seen_at: str, *, commit: bool = True) -> None:
         self._upsert_file_row(f, hlc, seen_at, commit=commit)
-    def upsert_reaction(
-        self, rx: ReactionSet, hlc: str, *, commit: bool = True
-    ) -> None:
+
+    def upsert_reaction(self, rx: ReactionSet, hlc: str, *, commit: bool = True) -> None:
         self._conn.execute(
             """
             INSERT INTO reactions(channel_id, ts, emoji, count, users_json, observed_hlc)
@@ -2662,9 +2720,8 @@ class SqliteRepository(
         )
         if commit:
             self._conn.commit()
-    def upsert_saved_item(
-        self, item: SavedItem, seen_at: str, *, commit: bool = True
-    ) -> None:
+
+    def upsert_saved_item(self, item: SavedItem, seen_at: str, *, commit: bool = True) -> None:
         self._conn.execute(
             """
             INSERT INTO saved_items(
@@ -2694,6 +2751,7 @@ class SqliteRepository(
         )
         if commit:
             self._conn.commit()
+
     def upsert_canvas(self, doc: CanvasDoc, seen_at: str) -> None:
         self._conn.execute(
             """
@@ -2728,6 +2786,7 @@ class SqliteRepository(
             (doc.canvas_id, doc.content_sha256, doc.text, seen_at),
         )
         self._conn.commit()
+
     def upsert_draft(self, draft: Draft, seen_at: str) -> None:
         self._conn.execute(
             """
@@ -2753,6 +2812,7 @@ class SqliteRepository(
             ),
         )
         self._conn.commit()
+
     def record_source_yield(
         self,
         snapshot_id: str,
@@ -2800,6 +2860,7 @@ class SqliteRepository(
             ),
         )
         self._conn.commit()
+
     @staticmethod
     def _canonical_yield_source(source_name: str) -> str:
         if source_name == "idb.historical":
@@ -2807,6 +2868,7 @@ class SqliteRepository(
         if source_name == "edge.idb.historical":
             return "edge.idb.leveldb.historical"
         return source_name
+
     def source_yield_report(self, *, limit: int = 50) -> list[dict[str, Any]]:
         canon_expr = """
             CASE
@@ -2944,6 +3006,7 @@ class SqliteRepository(
                 )
 
         return list(by_source.values())
+
     def list_files(
         self,
         *,
@@ -2992,6 +3055,7 @@ class SqliteRepository(
         for r in rows:
             r["message_refs"] = refs_by_file.get(str(r["file_id"]), [])
         return rows
+
     def list_saved(
         self,
         *,
@@ -3010,6 +3074,7 @@ class SqliteRepository(
         sql += " ORDER BY last_seen DESC LIMIT ?"
         params.append(limit)
         return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+
     def list_canvases(
         self,
         *,
@@ -3029,11 +3094,13 @@ class SqliteRepository(
         sql += " ORDER BY last_seen DESC LIMIT ?"
         params.append(limit)
         return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+
     def get_canvas(self, canvas_id: str) -> dict[str, Any] | None:
         row = self._conn.execute(
             "SELECT * FROM canvases WHERE canvas_id=?", (canvas_id,)
         ).fetchone()
         return dict(row) if row else None
+
     def list_messages_for_export(
         self,
         *,
@@ -3049,6 +3116,7 @@ class SqliteRepository(
             sql += " AND deleted_state='none'"
         sql += " ORDER BY channel_id, ts_num"
         return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+
     def upsert_search_doc(
         self,
         *,
@@ -3110,6 +3178,7 @@ class SqliteRepository(
             ),
         )
         return int(cur.lastrowid or 0)
+
     def _hit_passes_filters(
         self,
         hit: dict[str, Any],
@@ -3154,6 +3223,7 @@ class SqliteRepository(
             if not row:
                 return False
         return True
+
     def search_vector(
         self,
         query_vec: Any,
@@ -3361,6 +3431,7 @@ class SqliteRepository(
         ranked = sorted(best.items(), key=lambda x: x[1])
         _consume(ranked, out=out, seen=seen)
         return out
+
     def _doc_to_search_hit(self, doc: dict[str, Any], *, distance: float) -> dict[str, Any] | None:
         score = 1.0 / (1.0 + max(0.0, float(distance)))
         if doc["kind"] == "message" and doc.get("channel_id") and doc.get("anchor_ts"):
@@ -3403,6 +3474,7 @@ class SqliteRepository(
             "doc_kind": doc["kind"],
             "doc_id": doc["doc_id"],
         }
+
     def list_threads(
         self,
         *,
@@ -3476,6 +3548,7 @@ class SqliteRepository(
                 )
             out.append(d)
         return out
+
     def whats_new(
         self,
         *,
@@ -3572,9 +3645,7 @@ class SqliteRepository(
                       AND {_NOT_EDIT_ARTIFACT}
                 """
                 params = [cur_ing, insert_bound]
-            order = (
-                f" ORDER BY {ingested_expr} ASC, channel_id ASC, ts ASC LIMIT ?"
-            )
+            order = f" ORDER BY {ingested_expr} ASC, channel_id ASC, ts ASC LIMIT ?"
         if workspace:
             try:
                 wk = self.resolve_workspace_key(workspace)
@@ -3587,6 +3658,7 @@ class SqliteRepository(
         raw = list(self._conn.execute(sql, params).fetchall())
         has_more = len(raw) > lim
         page = raw[:lim]
+
         def _row_ingested(r: sqlite3.Row) -> str:
             # Must match SQL COALESCE(NULLIF(ingested_at,''), first_seen).
             with contextlib.suppress(IndexError, KeyError):
@@ -3618,8 +3690,7 @@ class SqliteRepository(
             elif has_more:
                 last_ing = _row_ingested(last)
                 new_mark = (
-                    f"ingested:{last_ing}|{last['channel_id']}|{last['ts']}"
-                    f"#rowbound:{insert_bound}"
+                    f"ingested:{last_ing}|{last['channel_id']}|{last['ts']}#rowbound:{insert_bound}"
                 )
             else:
                 # Timestamp order drained — hand off to insertion-order (rowid) cursor.
@@ -3670,9 +3741,11 @@ class SqliteRepository(
             "messages": rows,
             "by_channel": grouped,
         }
+
     def _max_message_rowid(self) -> int:
         row = self._conn.execute("SELECT MAX(rowid) AS r FROM messages").fetchone()
         return int(row["r"] or 0)
+
     def _dirty_window_map(self) -> dict[str, int]:
         """channel_id -> dirty generation (list form treated as generation 1)."""
         key = "window_dirty_channels"
@@ -3690,6 +3763,7 @@ class SqliteRepository(
             if isinstance(parsed, list):
                 return {str(c): 1 for c in parsed}
         return {}
+
     def _write_dirty_window_map(self, data: dict[str, int]) -> None:
         key = "window_dirty_channels"
         self._conn.execute(
@@ -3699,6 +3773,7 @@ class SqliteRepository(
             """,
             (key, json.dumps(data)),
         )
+
     @contextmanager
     def read_txn(self) -> Iterator[None]:
         """Snapshot-isolated read transaction for MCP tools (issue #12 P1-6).
@@ -3732,6 +3807,7 @@ class SqliteRepository(
                         self._conn.execute("COMMIT")
         finally:
             self._read_txn_lock.release()
+
     def ensure_wal(self) -> str:
         """Confirm WAL journal mode is active; return the mode string."""
         row = self._conn.execute("PRAGMA journal_mode").fetchone()
@@ -3740,6 +3816,7 @@ class SqliteRepository(
             row2 = self._conn.execute("PRAGMA journal_mode=WAL").fetchone()
             mode = str(row2[0] if row2 else mode)
         return mode
+
     def stats(
         self,
         workspace: str,
@@ -3829,8 +3906,7 @@ class SqliteRepository(
         if exclude_system_subtypes:
             # Keep roots with no message row; filter known system subtypes.
             thr_where += (
-                f" AND (m.ts IS NULL OR m.subtype IS NULL"
-                f" OR m.subtype NOT IN ({placeholders}))"
+                f" AND (m.ts IS NULL OR m.subtype IS NULL OR m.subtype NOT IN ({placeholders}))"
             )
             thr_params.extend(sorted(_SYSTEM_SUBTYPES))
 
@@ -3872,9 +3948,7 @@ class SqliteRepository(
             win_params + thr_params,
         ).fetchall()
 
-        def _is_last_reply_uncaptured(
-            cid: str, tts: str, last_reply: str | None
-        ) -> bool:
+        def _is_last_reply_uncaptured(cid: str, tts: str, last_reply: str | None) -> bool:
             if not last_reply:
                 return False
             found = self._conn.execute(
@@ -3887,7 +3961,9 @@ class SqliteRepository(
             ).fetchone()
             return found is None
 
-        def _obs_pair_at_or_before(cid: str, tts: str, edge_epoch: float | None) -> tuple[int | None, str | None]:
+        def _obs_pair_at_or_before(
+            cid: str, tts: str, edge_epoch: float | None
+        ) -> tuple[int | None, str | None]:
             """Highest raw observation (rc, lr) at or before a window edge."""
             if edge_epoch is None:
                 row = self._conn.execute(
@@ -3940,11 +4016,7 @@ class SqliteRepository(
                 in_until = until_epoch is None or lr_num < until_epoch
                 last_in_win = in_since and in_until
                 last_out_win = not last_in_win
-            last_uncap = (
-                _is_last_reply_uncaptured(cid, tts, last_reply)
-                if last_reply
-                else False
-            )
+            last_uncap = _is_last_reply_uncaptured(cid, tts, last_reply) if last_reply else False
             has_cap_out = captured_in_win < captured_n
             tts_num = _ts_num(str(tts))
             root_in_win = (since_epoch is None or tts_num >= since_epoch) and (
@@ -3952,10 +4024,7 @@ class SqliteRepository(
             )
             bounded_until_ok = (until_epoch is None) or last_in_win
             all_in_win = (
-                root_in_win
-                and bounded_until_ok
-                and (not last_out_win)
-                and (not has_cap_out)
+                root_in_win and bounded_until_ok and (not last_out_win) and (not has_cap_out)
             )
             if all_in_win:
                 min_c = miss
@@ -4055,8 +4124,7 @@ class SqliteRepository(
             older_params.append(since_b.epoch)
             if exclude_system_subtypes:
                 older_where += (
-                    f" AND (m.ts IS NULL OR m.subtype IS NULL"
-                    f" OR m.subtype NOT IN ({placeholders}))"
+                    f" AND (m.ts IS NULL OR m.subtype IS NULL OR m.subtype NOT IN ({placeholders}))"
                 )
                 older_params.extend(sorted(_SYSTEM_SUBTYPES))
             activity_parts: list[str] = []
@@ -4120,11 +4188,7 @@ class SqliteRepository(
                 LEFT JOIN channels c ON c.channel_id=t.channel_id
                 WHERE {older_where}
                 """,
-                (
-                    [since_b.epoch]
-                    + ([until_b.epoch] if until_b is not None else [])
-                    + older_params
-                ),
+                ([since_b.epoch] + ([until_b.epoch] if until_b is not None else []) + older_params),
             ).fetchall()
             older_active = len(older_rows)
             for r in older_rows:
@@ -4252,17 +4316,12 @@ class SqliteRepository(
                     candidates.append(str(thr_max["max_lr"]))
                 if thr_max["max_tts"]:
                     candidates.append(str(thr_max["max_tts"]))
-            newest_known = (
-                max(candidates, key=_ts_num) if candidates else None
-            )
+            newest_known = max(candidates, key=_ts_num) if candidates else None
             if not channel and newest_captured is None and newest_known is None:
                 continue
             possibly_incomplete = bool(
                 newest_known
-                and (
-                    not newest_captured
-                    or _ts_num(newest_known) > _ts_num(newest_captured)
-                )
+                and (not newest_captured or _ts_num(newest_known) > _ts_num(newest_captured))
             )
             channels_freshness[cid] = {
                 "newest_captured_ts": newest_captured,
@@ -4290,6 +4349,7 @@ class SqliteRepository(
             "resolved": resolved_bounds_dict(since=since_b, until=until_b, tz=tz),
             "exclude_system_subtypes": exclude_system_subtypes,
         }
+
     def _begin_immediate(self) -> bool:
         """Start BEGIN IMMEDIATE. True if we opened it (caller may commit).
 
@@ -4302,6 +4362,7 @@ class SqliteRepository(
             if "within a transaction" in str(exc).lower():
                 return False
             raise
+
     @staticmethod
     def _process_alive(pid: int) -> bool:
         """Best-effort liveness for legacy-only meta holders during upgrades."""
@@ -4329,6 +4390,7 @@ class SqliteRepository(
         except OSError:
             return False
         return True
+
     def _embed_lock_paths(self) -> list[Path]:
         """Sidecar paths deduplicated by file identity (not string equality).
 
@@ -4368,6 +4430,7 @@ class SqliteRepository(
             if not dup:
                 unique.append(p)
         return unique
+
     def _lock_embed_file(self, fh: TextIO) -> None:
         """Exclusive, non-blocking byte-range / flock; raises OSError if busy."""
         fh.seek(0)
@@ -4383,6 +4446,7 @@ class SqliteRepository(
             import fcntl
 
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def _unlock_embed_file(self, fh: TextIO) -> None:
         fh.seek(0)
         if sys.platform == "win32":
@@ -4395,6 +4459,7 @@ class SqliteRepository(
 
             with contextlib.suppress(OSError):
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
     def _probe_file_locks_busy(self) -> bool:
         """True if any dual-path sidecar is currently held by another process."""
         for path in self._embed_lock_paths():
@@ -4412,6 +4477,7 @@ class SqliteRepository(
             with contextlib.suppress(Exception):
                 fh.close()
         return False
+
     def _parse_legacy_embed_meta(
         self, raw: str | None
     ) -> tuple[str, int | None, str | None] | None:
@@ -4433,6 +4499,7 @@ class SqliteRepository(
         if m:
             return raw, int(m.group(1)), None
         return raw, None, None
+
     def _legacy_meta_blocks(self, owner: str, *, holding_files: bool) -> bool:
         """True if another live holder still owns the meta lock row.
 
@@ -4457,6 +4524,7 @@ class SqliteRepository(
             return self._process_alive(pid)
         # Opaque legacy row without PID: preserve exclusion.
         return True
+
     def _claim_legacy_meta(
         self, owner: str, *, holding_files: bool, lease_s: float | None = None
     ) -> bool:
@@ -4493,6 +4561,7 @@ class SqliteRepository(
                 with contextlib.suppress(sqlite3.Error):
                     self._conn.rollback()
             raise
+
     def _clear_legacy_meta(self, owner: str) -> None:
         started = self._begin_immediate()
         try:
@@ -4513,6 +4582,7 @@ class SqliteRepository(
                 with contextlib.suppress(sqlite3.Error):
                     self._conn.rollback()
             raise
+
     def _release_embed_file_lock(self) -> None:
         owner = self._embed_lock_owner
         fhs = list(self._embed_lock_fhs)
@@ -4526,6 +4596,7 @@ class SqliteRepository(
         if owner is not None:
             with contextlib.suppress(Exception):
                 self._clear_legacy_meta(owner)
+
     def embedding_op_lock_held(self) -> bool:
         """True when the OS file lock or a live legacy meta holder is present."""
         if self._embed_lock_fhs:
@@ -4534,9 +4605,11 @@ class SqliteRepository(
             if self._legacy_meta_blocks(owner="", holding_files=False):
                 return True
         return self._probe_file_locks_busy()
+
     def embedding_op_lock_owned(self, owner: str) -> bool:
         """True if this repository instance holds the lock for ``owner``."""
         return bool(self._embed_lock_fhs) and self._embed_lock_owner == owner
+
     def acquire_embedding_op_lock(self, owner: str, *, lease_s: float | None = None) -> bool:
         """Acquire crash-released OS file locks, then dual-protocol meta claim.
 
@@ -4570,6 +4643,7 @@ class SqliteRepository(
                 with contextlib.suppress(Exception):
                     self._clear_legacy_meta(owner)
             return False
+
     def renew_embedding_op_lock(self, owner: str, *, lease_s: float | None = None) -> bool:
         """Fence + refresh short meta lease while the OS lock is held.
 
@@ -4614,6 +4688,7 @@ class SqliteRepository(
                 with contextlib.suppress(sqlite3.Error):
                     self._conn.rollback()
             raise
+
     def heartbeat_embedding_op_lock(self) -> bool:
         """Renew the short meta lease if this instance holds the op lock.
 
@@ -4624,11 +4699,13 @@ class SqliteRepository(
         if not owner or not self._embed_lock_fhs:
             return True
         return self.renew_embedding_op_lock(owner)
+
     def release_embedding_op_lock(self, owner: str) -> None:
         """Release the OS file locks and dual-protocol meta row if owned."""
         if self._embed_lock_owner != owner:
             return
         self._release_embed_file_lock()
+
     def _ensure_dirty_seq_initialized(self) -> None:
         """Seed ``window_dirty_seq`` above legacy map gens; never overwrite."""
         key = "window_dirty_seq"
@@ -4642,6 +4719,7 @@ class SqliteRepository(
             "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)",
             (key, str(existing_max)),
         )
+
     def _next_dirty_generation(self) -> int:
         """Monotonic generation that never restarts after acknowledgements."""
         self._ensure_dirty_seq_initialized()
@@ -4658,6 +4736,7 @@ class SqliteRepository(
             (key, str(n)),
         )
         return n
+
     def mark_windows_dirty(self, channel_id: str) -> None:
         """Queue a channel for deferred window-doc rebuild (bump generation)."""
         started = self._begin_immediate()
@@ -4672,6 +4751,7 @@ class SqliteRepository(
                 with contextlib.suppress(sqlite3.Error):
                     self._conn.rollback()
             raise
+
     def peek_dirty_window_channels(self) -> list[tuple[str, int]]:
         """Return (channel_id, generation) without clearing."""
         started = self._begin_immediate()
@@ -4686,6 +4766,7 @@ class SqliteRepository(
                 with contextlib.suppress(sqlite3.Error):
                     self._conn.rollback()
             raise
+
     def ack_dirty_window_channel(self, channel_id: str, generation: int) -> None:
         """Ack only if ``generation`` still matches (newer marks stay dirty)."""
         started = self._begin_immediate()
@@ -4703,6 +4784,7 @@ class SqliteRepository(
                 with contextlib.suppress(sqlite3.Error):
                     self._conn.rollback()
             raise
+
     def _read_whats_new_cursor(self, meta_key: str, store: Path | None) -> str:
         default = "1970-01-01T00:00:00Z"
         if store is not None:
@@ -4718,6 +4800,7 @@ class SqliteRepository(
             if row:
                 return str(row["value"])
         return default
+
     def _write_whats_new_cursor(self, meta_key: str, value: str, store: Path | None) -> None:
         if store is not None:
             data: dict[str, Any] = {}
@@ -4737,6 +4820,7 @@ class SqliteRepository(
             (meta_key, value),
         )
         self._conn.commit()
+
     def scan_for_token_leak(self) -> list[str]:
         """Return table names where xox* bytes appear (should be empty)."""
         offenders: list[str] = []

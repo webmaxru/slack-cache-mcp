@@ -1,4 +1,5 @@
 """SqliteRepository mixin: MigrateMixin."""
+
 from __future__ import annotations
 
 # Star-imported helpers keep mixin bodies readable.
@@ -323,7 +324,9 @@ class MigrateMixin:
             if "reply_count_last_seen" not in thr_cols:
                 self._conn.execute("ALTER TABLE threads ADD COLUMN reply_count_last_seen TEXT")
             if "reply_count_reported_source" not in thr_cols:
-                self._conn.execute("ALTER TABLE threads ADD COLUMN reply_count_reported_source TEXT")
+                self._conn.execute(
+                    "ALTER TABLE threads ADD COLUMN reply_count_reported_source TEXT"
+                )
             if "count_source" not in thr_cols:
                 self._conn.execute("ALTER TABLE threads ADD COLUMN count_source TEXT")
             if "reply_users_json" not in thr_cols:
@@ -452,8 +455,14 @@ class MigrateMixin:
         keeper: dict[str, Any] | None = None
 
         def _seed_missing_child_sightings(
-            cid: str, tts: str, src: str, run_oa: str, target_oa: str,
-            fs: str, ls: str, sg: int,
+            cid: str,
+            tts: str,
+            src: str,
+            run_oa: str,
+            target_oa: str,
+            fs: str,
+            ls: str,
+            sg: int,
         ) -> None:
             existing_children = self._conn.execute(
                 """
@@ -485,11 +494,7 @@ class MigrateMixin:
                         (cid, tts, src, run_oa),
                     )
                 return
-            pairs = (
-                [(fs, max(1, sg - 1)), (ls, 1)]
-                if ls > fs and sg >= 2
-                else [(run_oa, sg)]
-            )
+            pairs = [(fs, max(1, sg - 1)), (ls, 1)] if ls > fs and sg >= 2 else [(run_oa, sg)]
             for sa, cnt in pairs:
                 self._conn.execute(
                     """
@@ -641,133 +646,163 @@ class MigrateMixin:
     def _migrate_issue23_schema_main(self) -> None:
         """One-shot v10 repair/backfill (idempotent via meta flag)."""
         # Best-effort local backup before destructive observation repair.
+        # Hold a locked migrate marker for the full repair so housekeeping
+        # cannot race past the default one-hour activity window.
         backup_path = ""
+        migrate_marker: Any | None = None
         with contextlib.suppress(Exception):
             from slack_cache_mcp.backup import backup_archive
+            from slack_cache_mcp.housekeeping import begin_migrate_marker
 
             db_path = Path(self._conn.execute("PRAGMA database_list").fetchone()[2] or "")
             if db_path.is_file():
+                migrate_marker = begin_migrate_marker(db_path.parent)
                 backups_dir = db_path.parent / "backups"
                 result = backup_archive(db_path, backups_dir)
                 if result.get("ok"):
                     backup_path = str(result.get("path") or "")
 
-        # Additive columns
-        msg_cols = {
-            row[1] for row in self._conn.execute("PRAGMA table_info(messages)").fetchall()
-        }
-        if msg_cols and "ingested_at" not in msg_cols:
-            self._conn.execute(
-                "ALTER TABLE messages ADD COLUMN ingested_at TEXT NOT NULL DEFAULT ''"
-            )
-        ver_cols = {
-            row[1]
-            for row in self._conn.execute("PRAGMA table_info(message_versions)").fetchall()
-        }
-        if ver_cols and "ingested_at" not in ver_cols:
-            self._conn.execute(
-                "ALTER TABLE message_versions ADD COLUMN ingested_at TEXT NOT NULL DEFAULT ''"
-            )
-        sight_cols = {
-            row[1]
-            for row in self._conn.execute("PRAGMA table_info(message_sightings)").fetchall()
-        }
-        if sight_cols and "ingested_at" not in sight_cols:
-            self._conn.execute(
-                "ALTER TABLE message_sightings ADD COLUMN ingested_at TEXT NOT NULL DEFAULT ''"
-            )
-        snap_cols = {
-            row[1] for row in self._conn.execute("PRAGMA table_info(snapshots)").fetchall()
-        }
-        if snap_cols and "status" not in snap_cols:
-            self._conn.execute(
-                "ALTER TABLE snapshots ADD COLUMN status TEXT NOT NULL DEFAULT 'ok'"
-            )
-
-        # Backfill ingested_at from change_log seq order / nearest monotonic neighbour HLC.
-        ingested_backfilled = self._backfill_ingested_at_v10()
-
-        # Abort unfinished snapshots from prior crashes.
-        aborted = self._conn.execute(
-            """
-            UPDATE snapshots
-            SET finished_at=COALESCE(finished_at, started_at),
-                status='aborted',
-                stats_json=CASE
-                  WHEN json_valid(stats_json)
-                  THEN json_set(stats_json, '$.abort_reason', 'unfinished_at_v10_migration')
-                  ELSE json_object('abort_reason', 'unfinished_at_v10_migration')
-                END
-            WHERE finished_at IS NULL AND COALESCE(status, 'ok') != 'aborted'
-            """
-        ).rowcount
-
-        # Ensure orphan snapshot ids referenced by sightings exist.
-        orphan_inserted = 0
-        for col in ("first_snapshot_id", "last_snapshot_id"):
-            if col not in sight_cols and col not in {
+        try:
+            # Additive columns
+            msg_cols = {
+                row[1] for row in self._conn.execute("PRAGMA table_info(messages)").fetchall()
+            }
+            if msg_cols and "ingested_at" not in msg_cols:
+                self._conn.execute(
+                    "ALTER TABLE messages ADD COLUMN ingested_at TEXT NOT NULL DEFAULT ''"
+                )
+            ver_cols = {
+                row[1]
+                for row in self._conn.execute("PRAGMA table_info(message_versions)").fetchall()
+            }
+            if ver_cols and "ingested_at" not in ver_cols:
+                self._conn.execute(
+                    "ALTER TABLE message_versions ADD COLUMN ingested_at TEXT NOT NULL DEFAULT ''"
+                )
+            sight_cols = {
                 row[1]
                 for row in self._conn.execute("PRAGMA table_info(message_sightings)").fetchall()
-            }:
-                continue
-            orphans = self._conn.execute(
-                f"""
-                SELECT DISTINCT ms.{col} AS sid
-                FROM message_sightings ms
-                WHERE ms.{col} IS NOT NULL AND ms.{col} != ''
-                  AND NOT EXISTS (
-                    SELECT 1 FROM snapshots s WHERE s.snapshot_id = ms.{col}
-                  )
+            }
+            if sight_cols and "ingested_at" not in sight_cols:
+                self._conn.execute(
+                    "ALTER TABLE message_sightings ADD COLUMN ingested_at TEXT NOT NULL DEFAULT ''"
+                )
+            snap_cols = {
+                row[1] for row in self._conn.execute("PRAGMA table_info(snapshots)").fetchall()
+            }
+            if snap_cols and "status" not in snap_cols:
+                self._conn.execute(
+                    "ALTER TABLE snapshots ADD COLUMN status TEXT NOT NULL DEFAULT 'ok'"
+                )
+
+            # Backfill ingested_at from change_log seq order / nearest monotonic neighbour HLC.
+            ingested_backfilled = self._backfill_ingested_at_v10()
+
+            # Abort unfinished snapshots from prior crashes.
+            aborted = self._conn.execute(
                 """
-            ).fetchall()
-            for o in orphans:
-                sid = str(o["sid"])
-                # Prefer a real source_id; fall back to any device source.
-                src = self._conn.execute(
-                    "SELECT source_id FROM sources ORDER BY first_seen ASC LIMIT 1"
-                ).fetchone()
-                if src is None:
+                UPDATE snapshots
+                SET finished_at=COALESCE(finished_at, started_at),
+                    status='aborted',
+                    stats_json=CASE
+                      WHEN json_valid(stats_json)
+                      THEN json_set(stats_json, '$.abort_reason', 'unfinished_at_v10_migration')
+                      ELSE json_object('abort_reason', 'unfinished_at_v10_migration')
+                    END
+                WHERE finished_at IS NULL AND COALESCE(status, 'ok') != 'aborted'
+                """
+            ).rowcount
+
+            # Ensure orphan snapshot ids referenced by sightings exist.
+            orphan_inserted = 0
+            for col in ("first_snapshot_id", "last_snapshot_id"):
+                if col not in sight_cols and col not in {
+                    row[1]
+                    for row in self._conn.execute(
+                        "PRAGMA table_info(message_sightings)"
+                    ).fetchall()
+                }:
                     continue
+                orphans = self._conn.execute(
+                    f"""
+                    SELECT DISTINCT ms.{col} AS sid
+                    FROM message_sightings ms
+                    WHERE ms.{col} IS NOT NULL AND ms.{col} != ''
+                      AND NOT EXISTS (
+                        SELECT 1 FROM snapshots s WHERE s.snapshot_id = ms.{col}
+                      )
+                    """
+                ).fetchall()
+                for o in orphans:
+                    sid = str(o["sid"])
+                    # Prefer a real source_id; fall back to any device source.
+                    src = self._conn.execute(
+                        "SELECT source_id FROM sources ORDER BY first_seen ASC LIMIT 1"
+                    ).fetchone()
+                    if src is None:
+                        continue
+                    self._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO snapshots(
+                          snapshot_id, source_id, started_at, finished_at, trigger,
+                          stats_json, status
+                        ) VALUES (?, ?, ?, ?, 'recovered_orphan', ?, 'aborted')
+                        """,
+                        (
+                            sid,
+                            src["source_id"],
+                            _utc_now(),
+                            _utc_now(),
+                            json.dumps(
+                                {
+                                    "abort_reason": "orphan_sighting_ref",
+                                    "recovered_at_v10": True,
+                                },
+                                separators=(",", ":"),
+                            ),
+                        ),
+                    )
+                    orphan_inserted += 1
+
+            # Delete chimera raw-source observation rows (both v5 + strengthened invariants).
+            deleted = self._delete_chimera_thread_observations_v10()
+
+            for k, v in (
+                ("issue23_observation_integrity_v10", "1"),
+                ("issue23_v10_backup_path", backup_path),
+                ("issue23_v10_chimeras_deleted", str(deleted)),
+                ("issue23_v10_ingested_at_backfilled", str(ingested_backfilled)),
+                ("issue23_v10_snapshots_aborted", str(aborted)),
+                ("issue23_v10_orphan_snapshots_inserted", str(orphan_inserted)),
+                ("issue23_needs_observation_rederive", "1"),
+            ):
                 self._conn.execute(
                     """
-                    INSERT OR IGNORE INTO snapshots(
-                      snapshot_id, source_id, started_at, finished_at, trigger,
-                      stats_json, status
-                    ) VALUES (?, ?, ?, ?, 'recovered_orphan', ?, 'aborted')
+                    INSERT INTO meta(key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
                     """,
-                    (
-                        sid,
-                        src["source_id"],
-                        _utc_now(),
-                        _utc_now(),
-                        json.dumps(
-                            {"abort_reason": "orphan_sighting_ref", "recovered_at_v10": True},
-                            separators=(",", ":"),
-                        ),
-                    ),
+                    (k, v),
                 )
-                orphan_inserted += 1
+            # Schedule grace-period prune of the migrate backup (missing path is fine).
+            with contextlib.suppress(Exception):
+                from slack_cache_mcp.config import Settings
+                from slack_cache_mcp.housekeeping import set_migrate_backup_prune_after
 
-        # Delete chimera raw-source observation rows (both v5 + strengthened invariants).
-        deleted = self._delete_chimera_thread_observations_v10()
+                _grace = getattr(self, "_backup_migrate_grace_hours", None)
+                if _grace is None:
+                    _grace = Settings().backup_migrate_grace_hours
+                set_migrate_backup_prune_after(
+                    self._conn,
+                    meta_key="issue23_v10_backup_path",
+                    grace_hours=float(_grace),
+                )
+            self._conn.commit()
+        finally:
+            if migrate_marker is not None:
+                with contextlib.suppress(Exception):
+                    from slack_cache_mcp.housekeeping import end_migrate_marker
 
-        for k, v in (
-            ("issue23_observation_integrity_v10", "1"),
-            ("issue23_v10_backup_path", backup_path),
-            ("issue23_v10_chimeras_deleted", str(deleted)),
-            ("issue23_v10_ingested_at_backfilled", str(ingested_backfilled)),
-            ("issue23_v10_snapshots_aborted", str(aborted)),
-            ("issue23_v10_orphan_snapshots_inserted", str(orphan_inserted)),
-            ("issue23_needs_observation_rederive", "1"),
-        ):
-            self._conn.execute(
-                """
-                INSERT INTO meta(key, value) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value=excluded.value
-                """,
-                (k, v),
-            )
-        self._conn.commit()
+                    end_migrate_marker(migrate_marker)
 
     def _normalize_thread_observation_iso_pks(self) -> int:
         """Pad ``observed_at`` PK values, merging collisions into the padded row."""
@@ -1130,46 +1165,68 @@ class MigrateMixin:
             return
         # Best-effort local backup before destructive observation/change-log repair.
         # v10 archives skip the v10 backup path, so v11 must take its own snapshot.
+        # Hold a locked migrate marker for the full repair window.
         backup_path = ""
+        migrate_marker: Any | None = None
         with contextlib.suppress(Exception):
             from slack_cache_mcp.backup import backup_archive
+            from slack_cache_mcp.housekeeping import begin_migrate_marker
 
-            db_path = Path(
-                self._conn.execute("PRAGMA database_list").fetchone()[2] or ""
-            )
+            db_path = Path(self._conn.execute("PRAGMA database_list").fetchone()[2] or "")
             if db_path.is_file():
+                migrate_marker = begin_migrate_marker(db_path.parent)
                 backups_dir = db_path.parent / "backups"
                 # Distinct v11 label so a same-second v10 backup is not overwritten.
                 result = backup_archive(db_path, backups_dir, label="v11")
                 if result.get("ok"):
                     backup_path = str(result.get("path") or "")
-        deleted = self._delete_chimera_and_lag_observations_v11()
-        ingested_fixed = self._rebackfill_ingested_at_min_v11()
-        orphans_fixed = self._repair_orphan_snapshot_refs_v11()
-        hlc_fixed = self._repair_change_log_hlc_monotonic_v10()
-        rehashed = self._rehash_change_log_canonical_identity_v11()
-        # Selection rules changed under v11 (live_selection_last_seen); rebuild
-        # multi-version projections + search docs before the completion marker
-        # so reads are not stuck on a hist-inflated winner (R23 #1).
-        reprojected = self._reproject_multi_version_messages_v11()
-        for k, v in (
-            ("issue25_observation_integrity_v11", "1"),
-            ("issue25_v11_backup_path", backup_path),
-            ("issue25_chimeras_deleted", str(deleted)),
-            ("issue25_ingested_at_rebackfilled", str(ingested_fixed)),
-            ("issue25_orphan_snapshots_repaired", str(orphans_fixed)),
-            ("issue25_hlc_monotonic_fixed", str(hlc_fixed)),
-            ("issue25_change_log_rehashed", str(rehashed)),
-            ("issue25_multi_version_reprojected", str(reprojected)),
-        ):
-            self._conn.execute(
-                """
-                INSERT INTO meta(key, value) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value=excluded.value
-                """,
-                (k, v),
-            )
-        self._conn.commit()
+        try:
+            deleted = self._delete_chimera_and_lag_observations_v11()
+            ingested_fixed = self._rebackfill_ingested_at_min_v11()
+            orphans_fixed = self._repair_orphan_snapshot_refs_v11()
+            hlc_fixed = self._repair_change_log_hlc_monotonic_v10()
+            rehashed = self._rehash_change_log_canonical_identity_v11()
+            # Selection rules changed under v11 (live_selection_last_seen); rebuild
+            # multi-version projections + search docs before the completion marker
+            # so reads are not stuck on a hist-inflated winner (R23 #1).
+            reprojected = self._reproject_multi_version_messages_v11()
+            for k, v in (
+                ("issue25_observation_integrity_v11", "1"),
+                ("issue25_v11_backup_path", backup_path),
+                ("issue25_chimeras_deleted", str(deleted)),
+                ("issue25_ingested_at_rebackfilled", str(ingested_fixed)),
+                ("issue25_orphan_snapshots_repaired", str(orphans_fixed)),
+                ("issue25_hlc_monotonic_fixed", str(hlc_fixed)),
+                ("issue25_change_log_rehashed", str(rehashed)),
+                ("issue25_multi_version_reprojected", str(reprojected)),
+            ):
+                self._conn.execute(
+                    """
+                    INSERT INTO meta(key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                    """,
+                    (k, v),
+                )
+            # Grace prune: meta path may later be missing; housekeeping tolerates that.
+            with contextlib.suppress(Exception):
+                from slack_cache_mcp.config import Settings
+                from slack_cache_mcp.housekeeping import set_migrate_backup_prune_after
+
+                _grace = getattr(self, "_backup_migrate_grace_hours", None)
+                if _grace is None:
+                    _grace = Settings().backup_migrate_grace_hours
+                set_migrate_backup_prune_after(
+                    self._conn,
+                    meta_key="issue25_v11_backup_path",
+                    grace_hours=float(_grace),
+                )
+            self._conn.commit()
+        finally:
+            if migrate_marker is not None:
+                with contextlib.suppress(Exception):
+                    from slack_cache_mcp.housekeeping import end_migrate_marker
+
+                    end_migrate_marker(migrate_marker)
 
     def _migrate_issue29_schema(self) -> None:
         """Schema v12: IDB record/generation identity on thread observations (issue #29).
@@ -1180,8 +1237,7 @@ class MigrateMixin:
         if self.get_meta("issue29_generation_identity_v12") == "1":
             return
         print(
-            "slackcache: schema v12 — adding thread_observations.generation_id "
-            "(issue #29)...",
+            "slackcache: schema v12 — adding thread_observations.generation_id (issue #29)...",
             file=sys.stderr,
             flush=True,
         )
@@ -1191,9 +1247,7 @@ class MigrateMixin:
             for row in self._conn.execute("PRAGMA table_info(thread_observations)").fetchall()
         }
         if cols and "generation_id" not in cols:
-            self._conn.execute(
-                "ALTER TABLE thread_observations ADD COLUMN generation_id TEXT"
-            )
+            self._conn.execute("ALTER TABLE thread_observations ADD COLUMN generation_id TEXT")
         self._conn.execute(
             """
             CREATE INDEX IF NOT EXISTS thread_observations_generation
@@ -1525,9 +1579,7 @@ class MigrateMixin:
                         keeper_sha = refreshed["content_sha256"]
                 if keeper_sha != new_sha:
                     # Rename keeper sha → new_sha (no collision left in this group).
-                    self.record_content_sha_alias(
-                        channel_id, ts, str(keeper_sha), str(new_sha)
-                    )
+                    self.record_content_sha_alias(channel_id, ts, str(keeper_sha), str(new_sha))
                     # Retarget any prior loser→keeper aliases onto the final sha.
                     self._conn.execute(
                         """
@@ -1656,14 +1708,10 @@ class MigrateMixin:
                 for loser in group:
                     if str(loser["content_sha256"]) == keeper_sha:
                         continue
-                    self._merge_version_rows(
-                        channel_id, ts, keeper_sha=keeper_sha, loser=loser
-                    )
+                    self._merge_version_rows(channel_id, ts, keeper_sha=keeper_sha, loser=loser)
                     merged += 1
                 if keeper_sha != new_sha:
-                    self.record_content_sha_alias(
-                        channel_id, ts, keeper_sha, new_sha
-                    )
+                    self.record_content_sha_alias(channel_id, ts, keeper_sha, new_sha)
                     self._conn.execute(
                         """
                         UPDATE content_sha_aliases SET new_sha=?
@@ -1711,9 +1759,7 @@ class MigrateMixin:
                 for sha, raw in surviving:
                     if sha not in current_rows:
                         continue
-                    by_base.setdefault(_base_sha256(raw), []).append(
-                        (sha, _msg_file_ids(raw))
-                    )
+                    by_base.setdefault(_base_sha256(raw), []).append((sha, _msg_file_ids(raw)))
                 for items in by_base.values():
                     unfiled = [sha for sha, fids in items if not fids]
                     filed = [sha for sha, fids in items if fids]
@@ -1731,9 +1777,7 @@ class MigrateMixin:
                         u_row = current_rows.get(u_sha)
                         if u_row is None:
                             continue
-                        self._merge_version_rows(
-                            channel_id, ts, keeper_sha=target_sha, loser=u_row
-                        )
+                        self._merge_version_rows(channel_id, ts, keeper_sha=target_sha, loser=u_row)
                         file_enriched += 1
 
             self.reproject_message(channel_id, ts, commit=False)
@@ -1801,8 +1845,7 @@ class MigrateMixin:
                     thread_ts,
                     fallback_last_reply=last_reply_ts or None,
                     fallback_obs_at=(
-                        row["reply_count_last_seen"]
-                        or row["reply_count_observed_at"]
+                        row["reply_count_last_seen"] or row["reply_count_observed_at"]
                     ),
                 )
                 obs_at = floor_obs_at or _utc_now()
@@ -1872,9 +1915,7 @@ class MigrateMixin:
                             ),
                         )
                         b_src = str(best["source"])
-                        new_cs = (
-                            b_src if b_src in _EXPLICIT_COUNT_SOURCES else "observation"
-                        )
+                        new_cs = b_src if b_src in _EXPLICIT_COUNT_SOURCES else "observation"
                         new_rep_src = json.dumps(
                             {"source": b_src, "observed_at": best["observed_at"]},
                             separators=(",", ":"),
@@ -1904,8 +1945,7 @@ class MigrateMixin:
                             thread_ts,
                             fallback_last_reply=last_reply_ts or None,
                             fallback_obs_at=(
-                                row["reply_count_last_seen"]
-                                or row["reply_count_observed_at"]
+                                row["reply_count_last_seen"] or row["reply_count_observed_at"]
                             ),
                         )
                         obs_at = floor_obs_at or _utc_now()
@@ -1942,8 +1982,7 @@ class MigrateMixin:
                             (
                                 str(o["observed_at"])
                                 for o in obs_rows
-                                if o["observed_at"]
-                                and not _is_epoch_seen_at(str(o["observed_at"]))
+                                if o["observed_at"] and not _is_epoch_seen_at(str(o["observed_at"]))
                             ),
                             default="",
                         )
@@ -1981,8 +2020,7 @@ class MigrateMixin:
             # 2) Ensure non-empty last_reply_ts appears on a thread_observations row.
             if last_reply_ts:
                 has_lr = any(
-                    o["latest_reply"]
-                    and _ts_num(str(o["latest_reply"])) >= _ts_num(last_reply_ts)
+                    o["latest_reply"] and _ts_num(str(o["latest_reply"])) >= _ts_num(last_reply_ts)
                     for o in obs_rows
                 )
                 if not has_lr:
@@ -2007,8 +2045,7 @@ class MigrateMixin:
                             (
                                 str(o["observed_at"])
                                 for o in obs_rows
-                                if o["observed_at"]
-                                and not _is_epoch_seen_at(str(o["observed_at"]))
+                                if o["observed_at"] and not _is_epoch_seen_at(str(o["observed_at"]))
                             ),
                             default="",
                         )
@@ -2083,9 +2120,7 @@ class MigrateMixin:
                 if old_sha != new_sha:
                     remap[(channel_id, ts, old_sha)] = new_sha
             else:
-                new_sha = self.resolve_content_sha256(
-                    channel_id, ts, old_sha, remap=remap
-                )
+                new_sha = self.resolve_content_sha256(channel_id, ts, old_sha, remap=remap)
             if new_sha == old_sha:
                 continue
             new_payload = dict(payload)
@@ -2109,9 +2144,7 @@ class MigrateMixin:
             ).fetchone()
             if clash:
                 hlc_val = str(r["hlc"] or r["seq"])
-                salted = hashlib.sha256(
-                    f"{new_payload_sha}|{hlc_val}".encode()
-                ).hexdigest()
+                salted = hashlib.sha256(f"{new_payload_sha}|{hlc_val}".encode()).hexdigest()
                 still = self._conn.execute(
                     """
                     SELECT 1 FROM change_log
@@ -2121,9 +2154,7 @@ class MigrateMixin:
                     (r["device_id"], entity, new_key, salted, r["seq"]),
                 ).fetchone()
                 if still:
-                    self._conn.execute(
-                        "DELETE FROM change_log WHERE seq=?", (r["seq"],)
-                    )
+                    self._conn.execute("DELETE FROM change_log WHERE seq=?", (r["seq"],))
                     continue
                 new_payload_sha = salted
             self._conn.execute(

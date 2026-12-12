@@ -133,6 +133,19 @@ class Settings:
     poll_interval_s: float = 60.0
     full_pass_interval_s: float = 900.0
     watch_debounce_s: float = 2.0
+    # Retention / housekeeping (data-dir only; never live archive.db).
+    housekeeping_enabled: bool = True
+    housekeeping_interval_s: float = 86_400.0  # daily daemon sweep
+    backup_keep_per_schema: int = 1
+    backup_max_age_days: int = 14
+    backup_migrate_grace_hours: float = 24.0
+    orphan_tmp_min_age_hours: float = 1.0
+    # Budget: max(3× live archive, 30 GiB) unless data_dir_budget_bytes is set.
+    data_dir_budget_bytes: int | None = None
+    data_dir_budget_min_bytes: int = 30 * 1024**3
+    data_dir_budget_live_multiplier: float = 3.0
+    log_max_bytes: int = 50 * 1024 * 1024
+    log_backup_count: int = 14
 
     @property
     def archive_db(self) -> Path:

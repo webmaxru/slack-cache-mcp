@@ -40,12 +40,13 @@ uv run slackcache mcp --data-dir $env:TEMP\slackcache-dev
 
 ```powershell
 uv run slackcache daemon --source tests\fixtures\synthetic\profile --data-dir $env:TEMP\slackcache-dev --max-cycles 1 --no-ensure-single
-uv run slackcache backup --data-dir $env:TEMP\slackcache-dev
+uv run slackcache backup --label pre-issueNN --data-dir $env:TEMP\slackcache-dev
+uv run slackcache cleanup --data-dir $env:TEMP\slackcache-dev
 uv run slackcache task status
 uv run slackcache encryption-spike
 ```
 
-See `docs/PACKAGING.md` for PyInstaller onedir + firewall + Task Scheduler install.
+See `docs/PACKAGING.md` for PyInstaller onedir + firewall + Task Scheduler install, and for backup retention / `cleanup` defaults.
 
 ## Firewall (optional, admin PowerShell)
 

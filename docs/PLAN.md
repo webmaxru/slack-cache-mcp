@@ -705,7 +705,7 @@ Targets: p95 < 300 ms for hybrid at 200k messages on a laptop CPU (excluding fir
 - Vault objects and bundles: AES-256-GCM (via `cryptography`) / age; vault key in the same keystore.
 - File ACLs: data dir restricted to the current user.
 - Retention (configurable, default "keep forever"): `[retention] default_days`, per-workspace overrides, `purge --workspace` (e.g., when guest access ends or a workspace policy requires); vault retention separately (`[vault].keep_days`, default 30) because sanitized states duplicate the archive.
-- Backups: `slackcache backup` (SQLite backup API, borrowed from slackpipe) into `backups\` with the same encryption.
+- Backups: `slackcache backup [--label X]` (SQLite backup API, borrowed from slackpipe) into `backups\` (never ad-hoc `backup-pre-issue*` folders). Retention: keep newest N per label/schema (default 1), age-prune others (default 14d), orphan `*.db.tmp` / stray `-wal`/`-shm` sweeper (default ≥1h), migrate-backup grace prune after successful migrate; `slackcache cleanup [--dry-run|--apply --yes]`; daemon daily housekeeping (skips during backup/migrate/sync-pull); `doctor` reports data-dir size by category + budget warning.
 
 ### 12.3 Stage 2 cloud
 - Transport: TLS 1.2+ only, HSTS; MCP Streamable HTTP with Host/Origin allowlists, body caps, `Cache-Control: no-store` (slack-archive-mcp checklist).

@@ -59,11 +59,7 @@ def _watch_roots(profile: Path, *, edge_browser: bool = False) -> list[Path]:
         idb = profile / "IndexedDB"
         if _is_linkish(idb, up_to=profile):
             return []
-        return [
-            r
-            for r in roots
-            if r.exists() and not _is_linkish(r, up_to=profile)
-        ]
+        return [r for r in roots if r.exists() and not _is_linkish(r, up_to=profile)]
     # Desktop-only extras: never watch these for Edge (credential-adjacent).
     roots.extend(
         [
@@ -91,7 +87,11 @@ def run_daemon(
     stop_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Run the continuous sync loop. ``max_cycles`` is for tests."""
-    logger = setup_daemon_logging(settings.logs_dir)
+    logger = setup_daemon_logging(
+        settings.logs_dir,
+        backup_count=settings.log_backup_count,
+        max_bytes=settings.log_max_bytes,
+    )
     if ensure_single:
         try:
             acquire(lock_dir=settings.data_dir)
@@ -110,8 +110,49 @@ def run_daemon(
         "generations_new": 0,
         "messages_ingested": 0,
         "errors": 0,
+        "housekeeping_runs": 0,
     }
     last_full = 0.0
+    last_housekeep = 0.0
+
+    def _maybe_housekeep(*, force: bool = False) -> None:
+        nonlocal last_housekeep
+        if stop.is_set():
+            return
+        try:
+            from slack_cache_mcp.housekeeping import run_daemon_housekeeping
+
+            result = run_daemon_housekeeping(settings, force=force)
+            if result.get("ran"):
+                metrics["housekeeping_runs"] += 1
+                last_housekeep = time.monotonic()
+                cleanup = result.get("cleanup") or {}
+                log_event(
+                    logger,
+                    "housekeeping",
+                    deleted=len(cleanup.get("deleted") or []),
+                    deleted_bytes=cleanup.get("deleted_bytes"),
+                    candidate_bytes=cleanup.get("candidate_bytes"),
+                    errors=len(cleanup.get("errors") or []),
+                    ok=cleanup.get("ok"),
+                    over_budget=(result.get("sizes") or {}).get("over_budget"),
+                    log_rotated=len((result.get("log_rotation") or {}).get("rotated") or []),
+                )
+            elif result.get("skipped_reason"):
+                log_event(
+                    logger,
+                    "housekeeping_skip",
+                    reason=result.get("skipped_reason"),
+                )
+            elif not result.get("ok", True):
+                log_event(
+                    logger,
+                    "housekeeping_error",
+                    error=result.get("error") or "unknown",
+                    detail=result.get("detail"),
+                )
+        except Exception as exc:  # noqa: BLE001
+            log_event(logger, "housekeeping_error", error=type(exc).__name__)
 
     def _run(trigger: str) -> None:
         nonlocal last_full
@@ -156,7 +197,11 @@ def run_daemon(
                         # Also check the *persisted* archive model so a daemon
                         # restart with a temporary ONNX load failure cannot wipe
                         # the production index.
-                        repo = SqliteRepository(settings.archive_db, read_only=False)
+                        repo = SqliteRepository(
+                            settings.archive_db,
+                            read_only=False,
+                            backup_migrate_grace_hours=settings.backup_migrate_grace_hours,
+                        )
                         persisted_model = None
                         with contextlib.suppress(Exception):
                             prow = repo._conn.execute(  # noqa: SLF001
@@ -168,9 +213,7 @@ def run_daemon(
                         prev = getattr(_run, "_embedder", None)
                         demote_mem = (
                             prev is not None
-                            and not str(getattr(prev, "model_id", "")).startswith(
-                                "hashing"
-                            )
+                            and not str(getattr(prev, "model_id", "")).startswith("hashing")
                             and str(fresh.model_id).startswith("hashing")
                         )
                         demote_disk = (
@@ -193,9 +236,7 @@ def run_daemon(
                         # Acquire the same leased op lock as CLI rebuild so a
                         # daemon already mid-cycle cannot embed/promote under us.
                         lock_owner = f"daemon-{os.getpid()}"
-                        if not repo.acquire_embedding_op_lock(
-                            lock_owner, lease_s=900.0
-                        ):
+                        if not repo.acquire_embedding_op_lock(lock_owner, lease_s=900.0):
                             log_event(logger, "embed_skip_op_lock")
                         else:
                             try:
@@ -205,9 +246,7 @@ def run_daemon(
                                         SearchDocsBuilder,
                                     )
 
-                                    rebuilt = (
-                                        SearchDocsBuilder(repo).rebuild_dirty_windows()
-                                    )
+                                    rebuilt = SearchDocsBuilder(repo).rebuild_dirty_windows()
                                     if rebuilt:
                                         log_event(
                                             logger,
@@ -273,9 +312,7 @@ def run_daemon(
                                         "error": "embedder_unavailable",
                                     }
                                 else:
-                                    if not repo.renew_embedding_op_lock(
-                                        lock_owner, lease_s=900.0
-                                    ):
+                                    if not repo.renew_embedding_op_lock(lock_owner, lease_s=900.0):
                                         emb_result = {
                                             "ok": False,
                                             "embedded": 0,
@@ -396,6 +433,8 @@ def run_daemon(
 
     # Seed watchers for profiles valid at start, then run the first full pass.
     _reconcile_watchers()
+    # Quiet housekeeping at start (log only; skips if backup/migrate/sync active).
+    _maybe_housekeep(force=True)
     _run("full")
     # Edge Slack IDB may appear after the first ingest; pick up new roots.
     _reconcile_watchers()
@@ -418,6 +457,11 @@ def run_daemon(
                 _run("full")
             else:
                 _run("poll")
+            # Daily (configurable) retention + orphan sweep between cycles.
+            if settings.housekeeping_enabled and now - last_housekeep >= float(
+                settings.housekeeping_interval_s
+            ):
+                _maybe_housekeep(force=False)
             # Profiles / Slack IndexedDB dirs can appear between polls (e.g. first Edge open).
             _reconcile_watchers()
     finally:

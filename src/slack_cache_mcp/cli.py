@@ -120,9 +120,7 @@ def daemon_cmd(
     data_dir: Path | None = typer.Option(None, "--data-dir"),
     source: Path | None = typer.Option(None, "--source"),
     ensure_single: bool = typer.Option(True, "--ensure-single/--no-ensure-single"),
-    max_cycles: int | None = typer.Option(
-        None, "--max-cycles", help="Stop after N cycles (tests)"
-    ),
+    max_cycles: int | None = typer.Option(None, "--max-cycles", help="Stop after N cycles (tests)"),
     poll_interval: float | None = typer.Option(None, "--poll-interval"),
     full_interval: float | None = typer.Option(None, "--full-interval"),
 ) -> None:
@@ -149,16 +147,74 @@ def daemon_cmd(
 @app.command("backup")
 def backup_cmd(
     data_dir: Path | None = typer.Option(None, "--data-dir"),
+    label: str | None = typer.Option(
+        None,
+        "--label",
+        "-l",
+        help="Embed in filename (e.g. pre-issue29); lands under backups/ for retention",
+    ),
 ) -> None:
-    """Backup archive.db via SQLite backup API into backups/."""
+    """Backup archive.db via SQLite backup API into backups/ (not backup-pre-issue* folders)."""
     _boot()
     from slack_cache_mcp.backup import backup_archive
     from slack_cache_mcp.config import load_settings
 
     settings = load_settings(data_dir=data_dir)
-    result = backup_archive(settings.archive_db, settings.backups_dir)
+    result = backup_archive(settings.archive_db, settings.backups_dir, label=label)
     typer.echo(json.dumps(result, indent=2, default=str))
     if not result.get("ok"):
+        raise typer.Exit(1)
+
+
+@app.command("cleanup")
+def cleanup_cmd(
+    data_dir: Path | None = typer.Option(None, "--data-dir"),
+    dry_run: bool = typer.Option(
+        True,
+        "--dry-run/--apply",
+        help="List candidates only (default). Pass --apply to delete.",
+    ),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help="Required together with --apply to actually delete.",
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Machine-readable output"),
+) -> None:
+    """Prune stale backups/orphans under the data dir (never live archive.db)."""
+    _boot()
+    from slack_cache_mcp.config import load_settings
+    from slack_cache_mcp.housekeeping import run_cleanup
+
+    settings = load_settings(data_dir=data_dir)
+    apply = (not dry_run) and yes
+    if not dry_run and not yes:
+        typer.echo(
+            "Refusing --apply without --yes (default is dry-run). "
+            "Re-run with: slackcache cleanup --apply --yes",
+            err=True,
+        )
+        raise typer.Exit(2)
+    report = run_cleanup(settings, dry_run=not apply)
+    payload = report.as_dict()
+    if json_out:
+        typer.echo(json.dumps(payload, indent=2, default=str))
+    else:
+        if report.skipped_reason:
+            typer.echo(f"skipped: {report.skipped_reason}")
+        typer.echo(
+            f"{'dry-run' if report.dry_run else 'apply'}: "
+            f"{len(report.candidates)} candidate(s), "
+            f"{payload['candidate_bytes']} bytes"
+        )
+        for c in report.candidates:
+            typer.echo(f"  {c.size_bytes:>12}  {c.reason:<32}  {c.path}")
+        if not report.dry_run:
+            typer.echo(f"deleted: {len(report.deleted)}  errors: {len(report.errors)}")
+            for err in report.errors:
+                typer.echo(f"  error: {err}")
+    if report.errors and not report.dry_run:
         raise typer.Exit(1)
 
 
@@ -272,7 +328,11 @@ def rebuild_cmd(
     from slack_cache_mcp.store.sqlite.repo import SqliteRepository
 
     settings = load_settings(data_dir=data_dir)
-    repo = SqliteRepository(settings.archive_db, read_only=False)
+    repo = SqliteRepository(
+        settings.archive_db,
+        read_only=False,
+        backup_migrate_grace_hours=settings.backup_migrate_grace_hours,
+    )
     result: dict[str, object] = {"ok": True}
     do_all = all_derived or not (fts or embeddings or projection)
     explicit_hashing = os.environ.get("SLACKCACHE_EMBEDDER", "").lower() == "hashing"
@@ -452,7 +512,10 @@ def sync_init_cmd(
     from slack_cache_mcp.sync.bundle import ensure_local_device
 
     settings = load_settings(data_dir=data_dir)
-    repo = SqliteRepository(settings.archive_db)
+    repo = SqliteRepository(
+        settings.archive_db,
+        backup_migrate_grace_hours=settings.backup_migrate_grace_hours,
+    )
     identity = ensure_local_device(repo, settings.data_dir)
     repo.close()
     typer.echo(json.dumps(identity.public_info().to_dict(), indent=2))
@@ -488,7 +551,10 @@ def sync_peers_cmd(
     from slack_cache_mcp.sync.device import peer_from_dict
 
     settings = load_settings(data_dir=data_dir)
-    repo = SqliteRepository(settings.archive_db)
+    repo = SqliteRepository(
+        settings.archive_db,
+        backup_migrate_grace_hours=settings.backup_migrate_grace_hours,
+    )
     ensure_local_device(repo, settings.data_dir)
     if action == "list":
         typer.echo(json.dumps(repo.list_devices(), indent=2, default=str))
@@ -547,7 +613,10 @@ def sync_export_cmd(
     exchange = _resolve_exchange_dir(to_dir, create=True)
     peer_key = exchange_peer_key(exchange, peer)
     settings = load_settings(data_dir=data_dir)
-    repo = SqliteRepository(settings.archive_db)
+    repo = SqliteRepository(
+        settings.archive_db,
+        backup_migrate_grace_hours=settings.backup_migrate_grace_hours,
+    )
     identity = ensure_local_device(repo, settings.data_dir)
     result = export_bundle(repo, identity=identity, to_dir=exchange, peer=peer_key)
     result["exchange_dir"] = str(exchange)
@@ -570,6 +639,7 @@ def sync_import_cmd(
     """Import and apply peer age-encrypted bundles (idempotent)."""
     _boot()
     from slack_cache_mcp.config import load_settings
+    from slack_cache_mcp.housekeeping import begin_sync_pull_marker, end_sync_pull_marker
     from slack_cache_mcp.store.sqlite.repo import SqliteRepository
     from slack_cache_mcp.sync.bundle import ensure_local_device, import_bundles
     from slack_cache_mcp.sync.onedrive import exchange_peer_key
@@ -584,11 +654,21 @@ def sync_import_cmd(
         raise typer.Exit(1)
     peer_key = exchange_peer_key(exchange, peer)
     settings = load_settings(data_dir=data_dir)
-    repo = SqliteRepository(settings.archive_db)
-    identity = ensure_local_device(repo, settings.data_dir)
-    result = import_bundles(repo, identity=identity, from_dir=exchange, peer=peer_key)
-    result["exchange_dir"] = str(exchange)
-    repo.close()
+    marker = begin_sync_pull_marker(settings.data_dir)
+    result: dict[str, object]
+    try:
+        repo = SqliteRepository(
+            settings.archive_db,
+            backup_migrate_grace_hours=settings.backup_migrate_grace_hours,
+        )
+        try:
+            identity = ensure_local_device(repo, settings.data_dir)
+            result = import_bundles(repo, identity=identity, from_dir=exchange, peer=peer_key)
+            result["exchange_dir"] = str(exchange)
+        finally:
+            repo.close()
+    finally:
+        end_sync_pull_marker(marker)
     typer.echo(json.dumps(result, indent=2, default=str))
     if not result.get("ok"):
         raise typer.Exit(1)
@@ -743,9 +823,7 @@ def eval_cmd(
 
         path = P(os.environ.get("LOCALAPPDATA", "")) / "slackcache" / "eval" / "private.jsonl"
         # Metrics only — never print query text or expected refs.
-        result = run_private_eval(
-            settings.archive_db, path, models_dir=settings.models_dir
-        )
+        result = run_private_eval(settings.archive_db, path, models_dir=settings.models_dir)
         typer.echo(json.dumps(result, indent=2, default=str))
         if not result.get("ok"):
             raise typer.Exit(1)
