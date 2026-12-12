@@ -820,3 +820,46 @@ def test_legacy_unverifiable_sibling_preserves_folder(tmp_path: Path) -> None:
     assert folder.is_dir()
     assert good.is_file()
     assert not any(Path(d["path"]).resolve() == folder.resolve() for d in report.deleted)
+
+
+def test_verify_dir_with_fresh_child_not_swept(tmp_path: Path) -> None:
+    """Dir mtime alone must not queue an active verify-* workspace for deletion."""
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.orphan_tmp_min_age_hours = 3.0
+    data.mkdir(parents=True)
+    workspace = data / "verify-integrity-abc"
+    workspace.mkdir()
+    child = workspace / "scratch.db"
+    child.write_bytes(b"active" * 8)
+    # Directory looks old; child was touched just now (dir mtime often stays put).
+    _touch_old(workspace, hours_ago=4)
+    os.utime(child, None)
+
+    report = run_cleanup(settings, dry_run=False)
+    assert workspace.is_dir()
+    assert child.is_file()
+    assert not any(Path(d["path"]).resolve() == workspace.resolve() for d in report.deleted)
+    assert not any(c.reason == "abandoned_temp_verify_dir" for c in report.candidates)
+
+
+def test_abandoned_verify_dir_swept_when_tree_stale(tmp_path: Path) -> None:
+    """A verify-* dir whose descendants are all past min-age is safe to remove."""
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.orphan_tmp_min_age_hours = 1.0
+    data.mkdir(parents=True)
+    workspace = data / "tmp-scratch-xyz"
+    workspace.mkdir()
+    child = workspace / "old.bin"
+    child.write_bytes(b"stale" * 8)
+    _touch_old(child, hours_ago=3)
+    _touch_old(workspace, hours_ago=3)
+
+    report = run_cleanup(settings, dry_run=False)
+    assert not workspace.exists()
+    assert any(
+        Path(d["path"]).resolve() == workspace.resolve()
+        and d.get("reason") == "abandoned_temp_verify_dir"
+        for d in report.deleted
+    )

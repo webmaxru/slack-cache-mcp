@@ -120,6 +120,37 @@ def _path_size(path: Path) -> int:
     return 0
 
 
+def _tree_newest_mtime(path: Path, *, max_entries: int = 10_000) -> float | None:
+    """Newest mtime among ``path`` and non-symlink descendants (dir mtime alone is stale)."""
+    try:
+        newest = float(path.stat().st_mtime)
+    except OSError:
+        return None
+    if not path.is_dir() or path.is_symlink():
+        return newest
+    seen = 0
+    try:
+        for child in path.rglob("*"):
+            seen += 1
+            if seen > max_entries:
+                break
+            if child.is_symlink():
+                continue
+            with contextlib.suppress(OSError):
+                newest = max(newest, float(child.stat().st_mtime))
+    except OSError:
+        pass
+    return newest
+
+
+def _verify_dir_abandoned(path: Path, *, now: float, min_age_s: float) -> bool:
+    """True when a verify/tmp workspace has no recent descendant activity."""
+    newest = _tree_newest_mtime(path)
+    if newest is None:
+        return False
+    return (now - newest) >= min_age_s
+
+
 def _safe_under_data_dir(path: Path, data_dir: Path) -> bool:
     """True when path resolves under data_dir without symlink/junction escape."""
     try:
@@ -565,17 +596,14 @@ def _collect_orphan_tmp(
                 continue
 
             # Abandoned verify/tmp dirs at data_dir top level.
+            # Use descendant freshness: dir mtime does not bump when a child updates.
             if (
                 root == data_dir
                 and entry.is_dir()
                 and not entry.is_symlink()
                 and _VERIFY_DIR_RE.match(name)
             ):
-                try:
-                    age = now - entry.stat().st_mtime
-                except OSError:
-                    continue
-                if age < min_age_s:
+                if not _verify_dir_abandoned(entry, now=now, min_age_s=min_age_s):
                     continue
                 out.append(
                     CleanupCandidate(
@@ -1053,8 +1081,21 @@ def run_cleanup(
         return report
 
     data_dir = settings.data_dir
+    now = time.time()
+    min_age_s = float(settings.orphan_tmp_min_age_hours) * 3600.0
     for cand in report.candidates:
         try:
+            # Revalidate verify/tmp workspaces: activity may have resumed after plan.
+            if cand.category == "orphan_dir" and cand.reason == "abandoned_temp_verify_dir":
+                if not _verify_dir_abandoned(cand.path, now=now, min_age_s=min_age_s):
+                    report.kept.append(
+                        {
+                            "path": str(cand.path),
+                            "label": "_verify_dir",
+                            "reason": "verify_dir_still_active",
+                        }
+                    )
+                    continue
             _delete_candidate(cand.path, data_dir, archive_db=settings.archive_db)
             report.deleted.append(cand.as_dict())
         except Exception as exc:
