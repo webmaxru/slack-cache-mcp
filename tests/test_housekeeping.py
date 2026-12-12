@@ -863,3 +863,33 @@ def test_abandoned_verify_dir_swept_when_tree_stale(tmp_path: Path) -> None:
         and d.get("reason") == "abandoned_temp_verify_dir"
         for d in report.deleted
     )
+
+
+def test_verify_dir_scan_limit_preserves_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hitting the tree scan cap must not treat a partial result as abandoned."""
+    from slack_cache_mcp import housekeeping as hk
+
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.orphan_tmp_min_age_hours = 1.0
+    data.mkdir(parents=True)
+    workspace = data / "verify-huge-tree"
+    workspace.mkdir()
+    # All entries aged past min-age; without the None-on-cap rule this would delete.
+    for i in range(5):
+        child = workspace / f"f{i}.bin"
+        child.write_bytes(b"x")
+        _touch_old(child, hours_ago=3)
+    _touch_old(workspace, hours_ago=3)
+    real = hk._tree_newest_mtime
+
+    def _capped(path: Path, *, max_entries: int = 10_000) -> float | None:
+        return real(path, max_entries=2)
+
+    monkeypatch.setattr(hk, "_tree_newest_mtime", _capped)
+
+    report = run_cleanup(settings, dry_run=False)
+    assert workspace.is_dir(), "incomplete scan must preserve the workspace"
+    assert not any(Path(d["path"]).resolve() == workspace.resolve() for d in report.deleted)

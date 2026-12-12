@@ -121,7 +121,11 @@ def _path_size(path: Path) -> int:
 
 
 def _tree_newest_mtime(path: Path, *, max_entries: int = 10_000) -> float | None:
-    """Newest mtime among ``path`` and non-symlink descendants (dir mtime alone is stale)."""
+    """Newest mtime among ``path`` and non-symlink descendants (dir mtime alone is stale).
+
+    Returns ``None`` when the entry cap is hit so callers preserve incompletely
+    inspected trees instead of treating a partial scan as authoritative.
+    """
     try:
         newest = float(path.stat().st_mtime)
     except OSError:
@@ -133,13 +137,13 @@ def _tree_newest_mtime(path: Path, *, max_entries: int = 10_000) -> float | None
         for child in path.rglob("*"):
             seen += 1
             if seen > max_entries:
-                break
+                return None
             if child.is_symlink():
                 continue
             with contextlib.suppress(OSError):
                 newest = max(newest, float(child.stat().st_mtime))
     except OSError:
-        pass
+        return None
     return newest
 
 
