@@ -486,6 +486,7 @@ fn read_generations(
 }
 
 fn read_directory(conn: &Connection) -> Result<Vec<DirectoryRecord>> {
+    let memberships = read_user_workspaces(conn)?;
     let mut out = Vec::new();
     let mut users = conn.prepare("SELECT user_id, name, updated_hlc, raw_json FROM users")?;
     for row in users.query_map([], |row| {
@@ -497,11 +498,13 @@ fn read_directory(conn: &Connection) -> Result<Vec<DirectoryRecord>> {
         ))
     })? {
         let r = row?;
+        let spaces = memberships.get(&r.0).cloned().unwrap_or_default();
         out.push(DirectoryRecord {
             kind: "user".into(),
             id: r.0,
             name: r.1,
-            workspace_key: None,
+            workspace_key: spaces.first().cloned(),
+            workspaces: spaces,
             updated_hlc: r.2,
             raw: sanitize_raw(&r.3),
         });
@@ -523,6 +526,7 @@ fn read_directory(conn: &Connection) -> Result<Vec<DirectoryRecord>> {
             id: r.0,
             name: r.1,
             workspace_key: Some(r.2),
+            workspaces: Vec::new(),
             updated_hlc: r.3,
             raw: sanitize_raw(&r.4),
         });
@@ -543,9 +547,33 @@ fn read_directory(conn: &Connection) -> Result<Vec<DirectoryRecord>> {
             id: r.0.clone(),
             name: r.1,
             workspace_key: Some(r.0),
+            workspaces: Vec::new(),
             updated_hlc: r.2,
             raw: sanitize_raw(&r.3),
         });
+    }
+    Ok(out)
+}
+
+fn read_user_workspaces(conn: &Connection) -> Result<BTreeMap<String, Vec<String>>> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='user_workspaces'",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists == 0 {
+        return Ok(BTreeMap::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT user_id, workspace_key FROM user_workspaces ORDER BY user_id, workspace_key",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in rows {
+        let (user, workspace) = row?;
+        out.entry(user).or_default().push(workspace);
     }
     Ok(out)
 }
@@ -693,4 +721,33 @@ fn scrub_token(text: &str) -> String {
         i += text[i..].chars().next().unwrap().len_utf8();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_directory;
+    use rusqlite::Connection;
+
+    #[test]
+    fn user_workspaces_are_copied_onto_the_directory_row() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (user_id TEXT, name TEXT, updated_hlc TEXT, raw_json TEXT);
+             CREATE TABLE channels (
+               channel_id TEXT, name TEXT, workspace_key TEXT, updated_hlc TEXT, raw_json TEXT
+             );
+             CREATE TABLE workspaces (
+               workspace_key TEXT, name TEXT, updated_hlc TEXT, raw_json TEXT
+             );
+             CREATE TABLE user_workspaces (user_id TEXT, workspace_key TEXT);
+             INSERT INTO users VALUES ('U1', 'Ada', '1', '{}');
+             INSERT INTO user_workspaces VALUES ('U1', 'T2');
+             INSERT INTO user_workspaces VALUES ('U1', 'T1');",
+        )
+        .unwrap();
+        let rows = read_directory(&conn).unwrap();
+        let user = rows.iter().find(|row| row.kind == "user").unwrap();
+        assert_eq!(user.workspaces, vec!["T1".to_string(), "T2".to_string()]);
+        assert_eq!(user.workspace_key.as_deref(), Some("T1"));
+    }
 }

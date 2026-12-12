@@ -345,53 +345,93 @@ fn scan_dir(dir: &Path) -> Result<Vec<Value>> {
 pub fn extract_messages(bytes: &[u8]) -> Vec<Value> {
     let text = String::from_utf8_lossy(bytes);
     let mut out = Vec::new();
-    let mut rest = text.as_ref();
-    while let Some(at) = rest.find("\"ts\"") {
-        let head = &rest[..at];
-        let Some(start) = head.rfind('{') else {
-            rest = &rest[at + 4..];
-            continue;
-        };
-        if let Some(value) = parse_object(&rest[start..]) {
-            if value.get("text").is_some() || value.get("blocks").is_some() {
-                out.push(value);
-            }
-            rest = &rest[at + 4..];
-        } else {
-            rest = &rest[at + 4..];
-        }
-    }
-    out
-}
-
-fn parse_object(text: &str) -> Option<Value> {
-    let mut depth = 0i32;
+    let mut starts: Vec<usize> = Vec::new();
+    let mut saw_ts: Vec<bool> = Vec::new();
     let mut in_str = false;
     let mut escape = false;
+    let mut expect_key = false;
+    let mut reading_key = false;
+    let mut key_buf = String::new();
+    let mut pending_key: Option<String> = None;
     for (i, ch) in text.char_indices() {
         if in_str {
             if escape {
                 escape = false;
-            } else if ch == '\\' {
+                if reading_key {
+                    key_buf.push(ch);
+                }
+                continue;
+            }
+            if ch == '\\' {
                 escape = true;
-            } else if ch == '"' {
+                continue;
+            }
+            if ch == '"' {
                 in_str = false;
+                if reading_key {
+                    reading_key = false;
+                    pending_key = Some(std::mem::take(&mut key_buf));
+                }
+                continue;
+            }
+            if reading_key {
+                key_buf.push(ch);
             }
             continue;
         }
         match ch {
-            '"' => in_str = true,
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return serde_json::from_str(&text[..=i]).ok();
+            '"' => {
+                in_str = true;
+                if expect_key {
+                    reading_key = true;
+                    key_buf.clear();
+                    expect_key = false;
                 }
             }
-            _ => {}
+            '{' => {
+                starts.push(i);
+                saw_ts.push(false);
+                pending_key = None;
+                expect_key = true;
+            }
+            '}' => {
+                let start = starts.pop();
+                let top = saw_ts.pop().unwrap_or(false);
+                pending_key = None;
+                expect_key = false;
+                if top {
+                    if let Some(start) = start {
+                        if let Ok(value) = serde_json::from_str::<Value>(&text[start..=i]) {
+                            if value.get("ts").is_some()
+                                && (value.get("text").is_some() || value.get("blocks").is_some())
+                            {
+                                out.push(value);
+                            }
+                        }
+                    }
+                }
+            }
+            ':' => {
+                if pending_key.take().as_deref() == Some("ts") {
+                    if let Some(flag) = saw_ts.last_mut() {
+                        *flag = true;
+                    }
+                }
+            }
+            ',' => {
+                pending_key = None;
+                if !starts.is_empty() {
+                    expect_key = true;
+                }
+            }
+            c if c.is_whitespace() => {}
+            _ => {
+                pending_key = None;
+                expect_key = false;
+            }
         }
     }
-    None
+    out
 }
 
 #[cfg(test)]
@@ -404,6 +444,16 @@ mod tests {
         let found = extract_messages(blob);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0]["text"], "hello");
+    }
+
+    #[test]
+    fn nested_object_before_ts_keeps_the_enclosing_message() {
+        let blob = br#"noise {"blocks":[{"type":"rich_text","elements":[{"text":"inner"}]}],"ts":"10.100000","text":"outer","user":"U1","channel":"CTEST"} tail"#;
+        let found = extract_messages(blob);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["text"], "outer");
+        assert_eq!(found[0]["ts"], "10.100000");
+        assert_eq!(found[0]["channel"], "CTEST");
     }
 
     #[test]

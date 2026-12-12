@@ -145,6 +145,9 @@ pub struct DirectoryRecord {
     pub id: String,
     pub name: Option<String>,
     pub workspace_key: Option<String>,
+    /// Workspaces this user belongs to. Empty for channels and workspaces.
+    #[serde(default)]
+    pub workspaces: Vec<String>,
     pub updated_hlc: String,
     #[serde(default)]
     pub raw: Value,

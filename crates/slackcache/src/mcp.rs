@@ -235,8 +235,16 @@ fn resolve(cat: &Catalog, args: &Value) -> Value {
         if kind != "any" && row.kind != kind && !(kind == "channel" && row.kind == "im") {
             continue;
         }
-        if workspace.is_some() && row.workspace_key.as_deref() != workspace {
-            continue;
+        if let Some(workspace) = workspace {
+            let in_scope = if row.kind == "user" {
+                row.workspaces.iter().any(|item| item == workspace)
+                    || row.workspace_key.as_deref() == Some(workspace)
+            } else {
+                row.workspace_key.as_deref() == Some(workspace)
+            };
+            if !in_scope {
+                continue;
+            }
         }
         let name = row.name.as_deref().unwrap_or("");
         let exact = row.id == q || name == q;
@@ -447,4 +455,43 @@ fn write_message(out: &mut impl Write, value: &Value, newline: bool) -> crate::R
     out.write_all(&body)?;
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve;
+    use crate::catalog::Catalog;
+    use crate::model::DirectoryRecord;
+    use serde_json::json;
+
+    #[test]
+    fn resolve_user_uses_workspace_memberships() {
+        let mut cat = Catalog::default();
+        cat.directory.push(DirectoryRecord {
+            kind: "user".into(),
+            id: "UTESTUSER1".into(),
+            name: Some("ada".into()),
+            workspace_key: Some("T111".into()),
+            workspaces: vec!["T111".into(), "T222".into()],
+            updated_hlc: "1".into(),
+            raw: json!({}),
+        });
+        let hit = resolve(
+            &cat,
+            &json!({"name_or_id": "UTESTUSER1", "kind": "user", "workspace": "T222"}),
+        );
+        assert_eq!(hit.as_array().unwrap().len(), 1);
+        let miss = resolve(
+            &cat,
+            &json!({"name_or_id": "UTESTUSER1", "kind": "user", "workspace": "T999"}),
+        );
+        assert!(miss.as_array().unwrap().is_empty());
+        cat.directory[0].workspaces.clear();
+        cat.directory[0].workspace_key = None;
+        let unscoped = resolve(
+            &cat,
+            &json!({"name_or_id": "UTESTUSER1", "kind": "user", "workspace": "T111"}),
+        );
+        assert!(unscoped.as_array().unwrap().is_empty());
+    }
 }

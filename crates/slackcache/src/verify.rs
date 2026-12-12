@@ -413,29 +413,49 @@ fn bad_snapshots(cat: &Catalog) -> String {
         .to_string()
 }
 
+fn snapshot_known(cat: &Catalog, device_id: &str, snapshot_id: &str) -> bool {
+    cat.snapshots.iter().any(|snapshot| {
+        snapshot.snapshot_id == snapshot_id
+            && (device_id.is_empty()
+                || snapshot.device_id.is_empty()
+                || snapshot.device_id == device_id)
+    })
+}
+
 fn orphan_snapshots(cat: &Catalog) -> String {
-    let ids: BTreeSet<_> = cat
-        .snapshots
-        .iter()
-        .map(|s| s.snapshot_id.clone())
-        .collect();
     let mut n = 0usize;
-    for s in &cat.sightings {
-        if s.first_snapshot_id
+    for sighting in &cat.sightings {
+        if sighting
+            .first_snapshot_id
             .as_ref()
-            .is_some_and(|id| !ids.contains(id))
+            .is_some_and(|id| !snapshot_known(cat, &sighting.device_id, id))
         {
             n += 1;
         }
-        if s.last_snapshot_id
+        if sighting
+            .last_snapshot_id
             .as_ref()
-            .is_some_and(|id| !ids.contains(id))
+            .is_some_and(|id| !snapshot_known(cat, &sighting.device_id, id))
         {
             n += 1;
         }
     }
-    for g in &cat.generations {
-        if !ids.contains(&g.first_snapshot_id) {
+    for generation in &cat.generations {
+        if !snapshot_known(cat, &generation.device_id, &generation.first_snapshot_id) {
+            n += 1;
+        }
+    }
+    for observation in &cat.observations {
+        if observation
+            .snapshot_id
+            .as_ref()
+            .is_some_and(|id| !snapshot_known(cat, &observation.device_id, id))
+        {
+            n += 1;
+        }
+    }
+    for link in &cat.links {
+        if !snapshot_known(cat, &link.device_id, &link.snapshot_id) {
             n += 1;
         }
     }
@@ -985,5 +1005,32 @@ mod tests {
         cat.observations.push(older);
         cat.observations.push(newer);
         assert_eq!(regressions(&cat), "1");
+    }
+
+    #[test]
+    fn dangling_link_fails_orphan_snapshots() {
+        use crate::catalog::Link;
+        let mut cat = Catalog::default();
+        cat.links.push(Link {
+            channel_id: "CTESTCHAN1".into(),
+            thread_ts: "1.000000".into(),
+            source: "harvest".into(),
+            pair_key: "pair".into(),
+            snapshot_id: "missing".into(),
+            device_id: "DEVICEAAAA".into(),
+        });
+        assert_eq!(orphan_snapshots(&cat), "1");
+        cat.snapshots.push(Snapshot {
+            snapshot_id: "missing".into(),
+            started_at: "2026-12-01T00:00:00.000000Z".into(),
+            finished_at: "2026-12-01T00:00:00.000000Z".into(),
+            trigger: "harvest".into(),
+            states_decoded: 0,
+            status: "ok".into(),
+            device_id: "DEVICEAAAA".into(),
+        });
+        assert_eq!(orphan_snapshots(&cat), "0");
+        cat.snapshots[0].device_id = "DEVICEBBBB".into();
+        assert_eq!(orphan_snapshots(&cat), "1");
     }
 }
