@@ -35,6 +35,25 @@ jobs:
       - name: Pytest
         run: uv run pytest
 
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
   gitleaks:
     runs-on: ubuntu-latest
     permissions:

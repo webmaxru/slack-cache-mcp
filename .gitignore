@@ -21,6 +21,7 @@ Thumbs.db
 uv.toml
 
 .import_linter_cache/
+/target/
 
 
 unresolved-raw.json
