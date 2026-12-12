@@ -1,10 +1,11 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::model::{
-    DirectoryRecord, Generation, ImportReport, Message, Observation, Reject, Sighting, Snapshot,
-    ThreadInfo, Version,
+    hlc_cmp, DirectoryRecord, Generation, ImportReport, Message, Observation, Reject, Sighting,
+    Snapshot, ThreadInfo, Version,
 };
 use crate::store::{list_device_ids, read_json};
 
@@ -76,8 +77,157 @@ impl Catalog {
                 }
             }
         }
+        dedup(&mut cat);
         Ok(cat)
     }
+}
+
+/// Versions written under one device directory, ignoring every other laptop.
+pub fn device_version_digest(live_root: &Path, device_id: &str) -> Result<String> {
+    let root = live_root.join(device_id).join("version");
+    let mut files = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut bytes = 0u64;
+    collect(&root, &mut files, &mut conflicts, &mut bytes)?;
+    let mut versions = Vec::new();
+    for path in files {
+        versions.push(read_json(&path)?);
+    }
+    Ok(version_digest(&versions))
+}
+
+fn dedup(cat: &mut Catalog) {
+    cat.messages = keep(
+        std::mem::take(&mut cat.messages),
+        |m| (m.channel_id.clone(), m.ts.clone()),
+        |new, old| (&new.last_seen, &new.ingested_at) > (&old.last_seen, &old.ingested_at),
+    );
+    cat.versions = keep(
+        std::mem::take(&mut cat.versions),
+        |v| (v.channel_id.clone(), v.ts.clone(), v.content_sha256.clone()),
+        |new, old| new.text < old.text,
+    );
+    cat.sightings = keep(
+        std::mem::take(&mut cat.sightings),
+        |s| {
+            (
+                s.device_id.clone(),
+                s.channel_id.clone(),
+                s.ts.clone(),
+                s.content_sha256.clone(),
+                s.source.clone(),
+            )
+        },
+        |_, _| false,
+    );
+    cat.observations = keep(
+        std::mem::take(&mut cat.observations),
+        |o| {
+            (
+                o.channel_id.clone(),
+                o.thread_ts.clone(),
+                o.source.clone(),
+                o.reply_count,
+                o.latest_reply.clone(),
+            )
+        },
+        |new, old| (&new.first_seen, &new.last_seen) < (&old.first_seen, &old.last_seen),
+    );
+    cat.threads = keep(
+        std::mem::take(&mut cat.threads),
+        |t| (t.channel_id.clone(), t.thread_ts.clone()),
+        |new, old| {
+            (
+                coverage_rank(&new.coverage_state),
+                new.reply_count_reported.unwrap_or(0),
+            ) > (
+                coverage_rank(&old.coverage_state),
+                old.reply_count_reported.unwrap_or(0),
+            )
+        },
+    );
+    cat.snapshots = keep(
+        std::mem::take(&mut cat.snapshots),
+        |s| s.snapshot_id.clone(),
+        |_, _| false,
+    );
+    cat.generations = keep(
+        std::mem::take(&mut cat.generations),
+        |g| g.state_sha256.clone(),
+        |new, old| new.last_seen > old.last_seen,
+    );
+    cat.directory = keep(
+        std::mem::take(&mut cat.directory),
+        |d| (d.kind.clone(), d.id.clone()),
+        |new, old| hlc_cmp(&new.updated_hlc, &old.updated_hlc).is_some_and(|ord| ord.is_gt()),
+    );
+    cat.links = keep(
+        std::mem::take(&mut cat.links),
+        |l| {
+            (
+                l.channel_id.clone(),
+                l.thread_ts.clone(),
+                l.source.clone(),
+                l.pair_key.clone(),
+                l.snapshot_id.clone(),
+            )
+        },
+        |_, _| false,
+    );
+    cat.rejects = dedup_rejects(std::mem::take(&mut cat.rejects));
+}
+
+fn coverage_rank(state: &str) -> i32 {
+    match state {
+        "complete" => 4,
+        "partial" => 3,
+        "never_opened" => 2,
+        "no_replies" => 1,
+        _ => 0,
+    }
+}
+
+fn keep<T, K: Ord>(
+    items: Vec<T>,
+    key: impl Fn(&T) -> K,
+    replace: impl Fn(&T, &T) -> bool,
+) -> Vec<T> {
+    let mut map: BTreeMap<K, T> = BTreeMap::new();
+    for item in items {
+        let k = key(&item);
+        if map.get(&k).is_some_and(|old| !replace(&item, old)) {
+            continue;
+        }
+        map.insert(k, item);
+    }
+    map.into_values().collect()
+}
+
+fn dedup_rejects(items: Vec<Reject>) -> Vec<Reject> {
+    let mut map: BTreeMap<(String, String, String, String, Option<i64>, Option<String>), Reject> =
+        BTreeMap::new();
+    for item in items {
+        let key = (
+            item.channel_id.clone(),
+            item.thread_ts.clone(),
+            item.source.clone(),
+            item.reason.clone(),
+            item.reply_count,
+            item.latest_reply.clone(),
+        );
+        if let Some(old) = map.get_mut(&key) {
+            old.n += item.n;
+            if item.first_seen < old.first_seen {
+                old.first_seen.clone_from(&item.first_seen);
+            }
+            if item.last_seen > old.last_seen {
+                old.last_seen.clone_from(&item.last_seen);
+            }
+        } else {
+            map.insert(key, item);
+        }
+    }
+    map.into_values().collect()
 }
 
 fn collect(

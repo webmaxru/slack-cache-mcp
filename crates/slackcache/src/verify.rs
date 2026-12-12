@@ -449,19 +449,20 @@ fn bad_hlc(cat: &Catalog) -> String {
 }
 
 fn generation_stamps(cat: &Catalog) -> String {
-    let finished: BTreeSet<_> = cat
-        .snapshots
-        .iter()
-        .map(|s| s.finished_at.clone())
-        .collect();
     let mut first = 0usize;
     let mut last = 0usize;
     for g in &cat.generations {
-        if !finished.contains(&g.first_seen) {
-            first += 1;
+        let referenced = cat
+            .snapshots
+            .iter()
+            .find(|s| s.snapshot_id == g.first_snapshot_id);
+        match referenced {
+            Some(snapshot) if snapshot.finished_at == g.first_seen => {}
+            _ => first += 1,
         }
-        if !finished.contains(&g.last_seen) {
-            last += 1;
+        match referenced {
+            Some(snapshot) if snapshot.finished_at == g.last_seen => {}
+            _ => last += 1,
         }
     }
     format!("{first}/{last}")

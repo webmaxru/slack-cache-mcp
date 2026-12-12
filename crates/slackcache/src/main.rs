@@ -128,7 +128,9 @@ fn run() -> slackcache::Result<()> {
             live,
         } => {
             let live = live.unwrap_or_else(default_live);
-            let device = read_device_id(&default_data()).unwrap_or_default();
+            let device = read_device_id(&default_data())?;
+            slackcache::error::path_component(&device)?;
+            let _lock = slackcache::store::DeviceWriter::create(&live, &device)?;
             let root = live.join(&device);
             let mut removed = Vec::new();
             if root.is_dir() {

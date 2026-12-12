@@ -13,8 +13,10 @@ use serde_json::Value;
 use crate::catalog::Catalog;
 use crate::error::{Error, Result};
 use crate::hashmsg::content_sha256;
-use crate::model::{Message, Snapshot, Version};
+use crate::model::{Message, Observation, Reject, Snapshot, ThreadInfo, Version};
+use crate::settle::{captured_at, ReplyFact};
 use crate::stamp::normalize_stamp;
+use crate::stats::reply_facts;
 use crate::store::DeviceWriter;
 
 #[derive(Debug, serde::Serialize)]
@@ -27,7 +29,13 @@ pub struct HarvestReport {
 
 pub fn harvest_once(live_root: &Path, device_id: &str, roots: &[PathBuf]) -> Result<HarvestReport> {
     let catalog = Catalog::load(live_root)?;
-    let known: std::collections::BTreeSet<(String, String)> = catalog
+    let facts = reply_facts(&catalog);
+    let mut known: std::collections::BTreeSet<(String, String, String)> = catalog
+        .versions
+        .iter()
+        .map(|v| (v.channel_id.clone(), v.ts.clone(), v.content_sha256.clone()))
+        .collect();
+    let mut have_message: std::collections::BTreeSet<(String, String)> = catalog
         .messages
         .iter()
         .map(|m| (m.channel_id.clone(), m.ts.clone()))
@@ -55,16 +63,21 @@ pub fn harvest_once(live_root: &Path, device_id: &str, roots: &[PathBuf]) -> Res
             if ts.is_empty() {
                 continue;
             }
-            if known.contains(&(channel.to_string(), ts.clone())) {
+            let sha = content_sha256(&msg);
+            if !known.insert((channel.to_string(), ts.clone(), sha.clone())) {
                 skipped += 1;
                 continue;
             }
-            let sha = content_sha256(&msg);
             let text = msg
                 .get("text")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let raw_thread = msg
+                .get("thread_ts")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let thread_ts = raw_thread.filter(|t| t != &ts);
             let version = Version {
                 channel_id: channel.into(),
                 ts: ts.clone(),
@@ -72,10 +85,7 @@ pub fn harvest_once(live_root: &Path, device_id: &str, roots: &[PathBuf]) -> Res
                 text: text.clone(),
                 search_text: text.clone(),
                 user_id: msg.get("user").and_then(Value::as_str).map(str::to_string),
-                thread_ts: msg
-                    .get("thread_ts")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                thread_ts: thread_ts.clone(),
                 subtype: msg
                     .get("subtype")
                     .and_then(Value::as_str)
@@ -92,17 +102,18 @@ pub fn harvest_once(live_root: &Path, device_id: &str, roots: &[PathBuf]) -> Res
             if writer.put_version(&version)? {
                 versions_new += 1;
             }
-            let _ = writer.put_message(&Message {
+            let workspace = workspace_of(&catalog, channel, &msg);
+            let message = Message {
                 channel_id: channel.into(),
-                ts,
-                workspace_key: "unknown".into(),
+                ts: ts.clone(),
+                workspace_key: workspace.clone(),
                 user_id: version.user_id.clone(),
                 bot_id: msg
                     .get("bot_id")
                     .and_then(Value::as_str)
                     .map(str::to_string),
-                thread_ts: version.thread_ts.clone(),
-                is_reply: version.thread_ts.is_some(),
+                thread_ts: thread_ts.clone(),
+                is_reply: thread_ts.is_some(),
                 subtype: version.subtype.clone(),
                 text,
                 search_text: version.search_text.clone(),
@@ -112,29 +123,142 @@ pub fn harvest_once(live_root: &Path, device_id: &str, roots: &[PathBuf]) -> Res
                 ingested_at: now.clone(),
                 first_seen: now.clone(),
                 last_seen: now.clone(),
-                reply_count: None,
-                latest_reply: None,
+                reply_count: json_i64(msg.get("reply_count")),
+                latest_reply: msg
+                    .get("latest_reply")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 reply_users: Vec::new(),
-            })?;
+            };
+            if have_message.contains(&(message.channel_id.clone(), message.ts.clone())) {
+                writer.replace_message(&message)?;
+            } else {
+                writer.put_message(&message)?;
+                have_message.insert((message.channel_id.clone(), message.ts.clone()));
+            }
+            if thread_ts.is_none() {
+                record_root(&writer, &facts, &message, &now)?;
+            }
         }
         let _ = fs::remove_dir_all(&scratch);
     }
-    let snapshot = Snapshot {
-        snapshot_id: format!("snap{}", now.replace(['-', ':', '.'], "")),
+    let base = format!("snap{}", now.replace(['-', ':', '.'], ""));
+    let mut snapshot = Snapshot {
+        snapshot_id: base.clone(),
         started_at: now.clone(),
-        finished_at: now,
+        finished_at: now.clone(),
         trigger: "harvest".into(),
         states_decoded: seen as i64,
         status: "ok".into(),
         device_id: device_id.into(),
     };
-    writer.put_snapshot(&snapshot)?;
+    let mut n = 0u32;
+    loop {
+        if writer.put_snapshot(&snapshot)? {
+            break;
+        }
+        n += 1;
+        if n > 1000 {
+            return Err(Error::msg("snapshot id collision"));
+        }
+        snapshot.snapshot_id = format!("{base}-{n}");
+    }
     Ok(HarvestReport {
         snapshots: 1,
         versions_new,
         messages_seen: seen,
         skipped_known: skipped,
     })
+}
+
+fn json_i64(value: Option<&Value>) -> Option<i64> {
+    let value = value?;
+    value.as_i64().or_else(|| {
+        value
+            .as_u64()
+            .map(|n| n as i64)
+            .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+    })
+}
+
+fn workspace_of(cat: &Catalog, channel: &str, msg: &Value) -> String {
+    for key in ["workspace_key", "workspace", "team"] {
+        if let Some(text) = msg.get(key).and_then(Value::as_str) {
+            if !text.is_empty() {
+                return text.to_string();
+            }
+        }
+    }
+    cat.directory
+        .iter()
+        .find(|row| row.kind == "channel" && row.id == channel)
+        .and_then(|row| row.workspace_key.clone())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn record_root(
+    writer: &DeviceWriter,
+    facts: &[ReplyFact],
+    message: &Message,
+    now: &str,
+) -> Result<()> {
+    let Some(rc) = message.reply_count else {
+        return Ok(());
+    };
+    let coverage = if rc == 0 { "no_replies" } else { "partial" };
+    writer.put_thread(&ThreadInfo {
+        channel_id: message.channel_id.clone(),
+        thread_ts: message.ts.clone(),
+        workspace_key: message.workspace_key.clone(),
+        coverage_state: coverage.into(),
+        count_source: Some("harvest".into()),
+        reply_count_reported: Some(rc),
+        last_reply_ts: message.latest_reply.clone(),
+        reply_users: Vec::new(),
+    })?;
+    let Some(latest) = &message.latest_reply else {
+        return Ok(());
+    };
+    if rc <= 0 {
+        return Ok(());
+    }
+    let cap = captured_at(
+        facts,
+        &message.channel_id,
+        &message.ts,
+        latest.parse().unwrap_or(0.0),
+    );
+    if rc < cap {
+        writer.put_reject(&Reject {
+            channel_id: message.channel_id.clone(),
+            thread_ts: message.ts.clone(),
+            source: "harvest".into(),
+            reply_count: Some(rc),
+            latest_reply: Some(latest.clone()),
+            reason: "lag".into(),
+            cap: Some(cap),
+            first_seen: now.into(),
+            last_seen: now.into(),
+            n: 1,
+        })?;
+    } else {
+        writer.put_observation(&Observation {
+            channel_id: message.channel_id.clone(),
+            thread_ts: message.ts.clone(),
+            source: "harvest".into(),
+            reply_count: Some(rc),
+            latest_reply: Some(latest.clone()),
+            reply_users: Vec::new(),
+            observed_at: now.into(),
+            first_seen: now.into(),
+            last_seen: now.into(),
+            sightings: 1,
+            generation_id: None,
+            snapshot_id: None,
+        })?;
+    }
+    Ok(())
 }
 
 fn now_stamp() -> Result<String> {

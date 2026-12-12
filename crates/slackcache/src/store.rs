@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::canon::canonical_from;
-use crate::error::{join_under, Error, Result};
+use crate::error::{join_under, path_component, Error, Result};
 use crate::model::{
     DirectoryRecord, Generation, ImportReport, Message, Observation, Reject, Sighting, Snapshot,
     ThreadInfo, Version, FORMAT_VERSION,
@@ -213,9 +213,20 @@ impl DeviceWriter {
         Ok(())
     }
 
+    pub fn replace_message(&self, message: &Message) -> Result<()> {
+        let parent = join_under(&self.root, &["message", &message.channel_id])?;
+        let stem = path_component(&message.ts)?;
+        let path = parent.join(format!("{stem}.json"));
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        atomic_replace(&path, format!("{}\n", canonical_from(message)?).as_bytes())
+    }
+
     fn create_json<T: Serialize>(&self, parts: &[&str], _stem: &str, value: &T) -> Result<bool> {
         let parent = join_under(&self.root, &parts[..parts.len() - 1])?;
-        let path = parent.join(format!("{}.json", parts[parts.len() - 1]));
+        let stem = path_component(parts[parts.len() - 1])?;
+        let path = parent.join(format!("{stem}.json"));
         atomic_create(&path, format!("{}\n", canonical_from(value)?).as_bytes())
     }
 }

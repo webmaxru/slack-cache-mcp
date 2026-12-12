@@ -1,4 +1,7 @@
-//! Minimal MCP stdio server (Content-Length framing) over the live folder.
+//! MCP stdio server over the live folder.
+//!
+//! Accepts newline-delimited JSON-RPC and Content-Length framing, and answers
+//! in the same framing the request used.
 
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -14,7 +17,7 @@ pub fn serve(live: &Path) -> crate::Result<()> {
     let mut stdin = stdin.lock();
     let mut stdout = io::stdout().lock();
     loop {
-        let Some(body) = read_message(&mut stdin)? else {
+        let Some((body, newline)) = read_message(&mut stdin)? else {
             return Ok(());
         };
         let request: Value = serde_json::from_str(&body)?;
@@ -42,47 +45,36 @@ pub fn serve(live: &Path) -> crate::Result<()> {
             write_message(
                 &mut stdout,
                 &json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                newline,
             )?;
         }
     }
 }
 
 fn tools() -> Value {
+    let object = json!({"type": "object"});
     json!([
-        {"name": "stats", "description": "Workspace stats with anchor-interval-v1 bounds", "inputSchema": {"type": "object"}},
-        {"name": "search_messages", "description": "In-memory lexical search", "inputSchema": {"type": "object"}},
-        {"name": "read_channel", "description": "Messages in a channel", "inputSchema": {"type": "object"}},
-        {"name": "get_message", "description": "One message, with versions when requested", "inputSchema": {"type": "object"}},
-        {"name": "get_context", "description": "Messages around a timestamp", "inputSchema": {"type": "object"}},
-        {"name": "get_thread", "description": "Thread observations and anomalies", "inputSchema": {"type": "object"}},
-        {"name": "resolve", "description": "Directory lookup by id or name", "inputSchema": {"type": "object"}},
-        {"name": "whats_new", "description": "Messages with ingested_at at or after since", "inputSchema": {"type": "object"}},
-        {"name": "cache_status", "description": "Archive format and rejection counters", "inputSchema": {"type": "object"}},
-        {"name": "get_user", "description": "Directory user", "inputSchema": {"type": "object"}},
-        {"name": "list_threads", "description": "Threads in a workspace", "inputSchema": {"type": "object"}}
+        {"name": "stats", "description": "Workspace stats with anchor-interval-v1 bounds", "inputSchema": {"type": "object", "required": ["workspace"], "properties": {"workspace": {"type": "string"}, "since": {"description": "Epoch seconds or ISO"}, "until": {"description": "Epoch seconds or ISO"}, "tz": {"type": "string", "description": "IANA zone for naive ISO, including Europe/Stockholm"}, "exclude_system_subtypes": {"type": "boolean"}}}},
+        {"name": "search_messages", "description": "In-memory lexical search", "inputSchema": {"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}}},
+        {"name": "read_channel", "description": "Messages in a channel", "inputSchema": {"type": "object", "required": ["channel"], "properties": {"channel": {"type": "string"}, "limit": {"type": "integer"}}}},
+        {"name": "get_message", "description": "One message, with versions when requested", "inputSchema": {"type": "object", "properties": {"channel": {"type": "string"}, "ts": {"type": "string"}, "ref": {"type": "string"}, "versions": {"type": "boolean"}, "include_versions": {"type": "boolean"}}}},
+        {"name": "get_context", "description": "Messages around a timestamp", "inputSchema": {"type": "object", "required": ["channel", "ts"], "properties": {"channel": {"type": "string"}, "ts": {"type": "string"}, "before": {"type": "integer"}, "after": {"type": "integer"}}}},
+        {"name": "get_thread", "description": "Thread observations and anomalies", "inputSchema": {"type": "object", "required": ["channel", "thread_ts"], "properties": {"channel": {"type": "string"}, "thread_ts": {"type": "string"}}}},
+        {"name": "resolve", "description": "Directory lookup by id or name", "inputSchema": {"type": "object", "required": ["name_or_id"], "properties": {"name_or_id": {"type": "string"}, "kind": {"type": "string"}, "workspace": {"type": "string"}}}},
+        {"name": "whats_new", "description": "Messages with ingested_at at or after since", "inputSchema": {"type": "object", "required": ["since"], "properties": {"since": {"type": "string"}}}},
+        {"name": "cache_status", "description": "Archive format and rejection counters", "inputSchema": object},
+        {"name": "get_user", "description": "Directory user", "inputSchema": {"type": "object", "required": ["user_id"], "properties": {"user_id": {"type": "string"}}}},
+        {"name": "list_threads", "description": "Threads in a workspace", "inputSchema": {"type": "object", "required": ["workspace"], "properties": {"workspace": {"type": "string"}}}}
     ])
 }
 
 fn call_tool(live: &Path, name: &str, args: &Value) -> crate::Result<String> {
     let cat = Catalog::load(live)?;
     let text = match name {
-        "stats" => {
-            let ws = args.get("workspace").and_then(Value::as_str).unwrap_or("");
-            let start = args.get("since").and_then(Value::as_f64).unwrap_or(0.0);
-            let until = args
-                .get("until")
-                .and_then(Value::as_f64)
-                .unwrap_or(f64::MAX);
-            serde_json::to_string(&stats(
-                &cat,
-                ws,
-                start,
-                until,
-                args.get("exclude_system_subtypes")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            ))?
-        }
+        "stats" => match stats_query(&cat, args) {
+            Ok(body) => serde_json::to_string(&body)?,
+            Err(err) => serde_json::to_string(&json!({"error": err.to_string()}))?,
+        },
         "search_messages" => {
             let q = args.get("query").and_then(Value::as_str).unwrap_or("");
             serde_json::to_string(&search(&cat, q, 20))?
@@ -316,31 +308,90 @@ pub(crate) fn cache_status(cat: &Catalog) -> Value {
     })
 }
 
-fn read_message(input: &mut impl BufRead) -> crate::Result<Option<String>> {
-    let mut len = None;
+fn stats_query(cat: &Catalog, args: &Value) -> crate::Result<crate::stats::Stats> {
+    let workspace = args
+        .get("workspace")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| crate::Error::msg("stats requires workspace"))?;
+    let tz = args.get("tz").and_then(Value::as_str);
+    let start = bound_arg(args, &["since", "after"], tz, 0.0)?;
+    let until = bound_arg(args, &["until", "before"], tz, f64::MAX)?;
+    let exclude = args
+        .get("exclude_system_subtypes")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(stats(cat, workspace, start, until, exclude))
+}
+
+fn bound_arg(args: &Value, names: &[&str], tz: Option<&str>, default: f64) -> crate::Result<f64> {
+    for name in names {
+        let Some(value) = args.get(*name) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        if let Some(number) = value.as_f64() {
+            return Ok(number);
+        }
+        if let Some(text) = value.as_str() {
+            return crate::stamp::parse_bound(text, tz);
+        }
+        return Err(crate::Error::msg(format!(
+            "{name} must be a number or string"
+        )));
+    }
+    Ok(default)
+}
+
+fn read_message(input: &mut impl BufRead) -> crate::Result<Option<(String, bool)>> {
+    let mut header = String::new();
+    let n = input.read_line(&mut header)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let line = header.trim();
+    if line.is_empty() {
+        return read_message(input);
+    }
+    if line.starts_with('{') {
+        return Ok(Some((line.to_string(), true)));
+    }
+    let mut len = line
+        .strip_prefix("Content-Length:")
+        .and_then(|rest| rest.trim().parse::<usize>().ok());
     loop {
-        let mut line = String::new();
-        let n = input.read_line(&mut line)?;
+        let mut extra = String::new();
+        let n = input.read_line(&mut extra)?;
         if n == 0 {
             return Ok(None);
         }
-        let line = line.trim();
-        if line.is_empty() {
+        let extra = extra.trim();
+        if extra.is_empty() {
             break;
         }
-        if let Some(rest) = line.strip_prefix("Content-Length:") {
+        if let Some(rest) = extra.strip_prefix("Content-Length:") {
             len = rest.trim().parse().ok();
         }
     }
     let Some(len) = len else {
-        return Ok(None);
+        return Err(crate::Error::msg(
+            "mcp request is neither JSON nor Content-Length",
+        ));
     };
     let mut buf = vec![0u8; len];
     input.read_exact(&mut buf)?;
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    Ok(Some((String::from_utf8_lossy(&buf).into_owned(), false)))
 }
 
-fn write_message(out: &mut impl Write, value: &Value) -> crate::Result<()> {
+fn write_message(out: &mut impl Write, value: &Value, newline: bool) -> crate::Result<()> {
+    if newline {
+        serde_json::to_writer(&mut *out, value)?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        return Ok(());
+    }
     let body = serde_json::to_vec(value)?;
     write!(out, "Content-Length: {}\r\n\r\n", body.len())?;
     out.write_all(&body)?;

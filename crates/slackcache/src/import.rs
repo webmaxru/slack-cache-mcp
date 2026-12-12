@@ -20,6 +20,7 @@ use crate::store::DeviceWriter;
 
 pub fn import_archive(archive: &Path, live_root: &Path, device_id: &str) -> Result<ImportReport> {
     let conn = open_ro(archive)?;
+    conn.execute_batch("BEGIN DEFERRED")?;
     let messages = read_messages(&conn)?;
     let versions = read_versions(&conn)?;
     let digest_before = version_digest(&versions);
@@ -47,6 +48,7 @@ pub fn import_archive(archive: &Path, live_root: &Path, device_id: &str) -> Resu
     let generations = read_generations(&conn, device_id, &snapshots)?;
     let directory = read_directory(&conn)?;
     let embeddings = read_embeddings(&conn)?;
+    conn.execute_batch("ROLLBACK")?;
 
     let facts: Vec<ReplyFact> = messages
         .iter()
@@ -125,7 +127,7 @@ pub fn import_archive(archive: &Path, live_root: &Path, device_id: &str) -> Resu
         version_digest: digest_before.clone(),
         threads_lost_raw: settled.counts.threads_lost_raw,
     };
-    let digest_after = version_digest(&versions);
+    let digest_after = crate::catalog::device_version_digest(live_root, device_id)?;
     if digest_after != digest_before {
         return Err(Error::msg("version digest changed while copying"));
     }

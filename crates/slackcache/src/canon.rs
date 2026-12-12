@@ -67,10 +67,14 @@ fn push_string(out: &mut String, text: &str) {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
+            // Python json.dumps(ensure_ascii=False) escapes only U+0000..U+001F.
+            // U+007F..U+009F stay literal, matching hashing.py.
+            c if (c as u32) < 0x20 => {
                 use std::fmt::Write as _;
                 let _ = write!(out, "\\u{:04x}", u32::from(c));
             }
@@ -82,4 +86,15 @@ fn push_string(out: &mut String, text: &str) {
 
 pub fn parse_canonical(text: &str) -> Result<Value> {
     serde_json::from_str(text).map_err(Error::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_python_json_string_escapes() {
+        let value = serde_json::json!("\u{0008}\u{000c}\u{007f}");
+        assert_eq!(canonical_value(&value), "\"\\b\\f\u{007f}\"");
+    }
 }
