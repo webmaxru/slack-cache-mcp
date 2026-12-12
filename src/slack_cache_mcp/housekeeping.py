@@ -140,8 +140,11 @@ def _tree_newest_mtime(path: Path, *, max_entries: int = 10_000) -> float | None
                 return None
             if child.is_symlink():
                 continue
-            with contextlib.suppress(OSError):
+            try:
                 newest = max(newest, float(child.stat().st_mtime))
+            except OSError:
+                # Incomplete metadata → preserve workspace (same as scan-cap).
+                return None
     except OSError:
         return None
     return newest

@@ -893,3 +893,37 @@ def test_verify_dir_scan_limit_preserves_workspace(
     report = run_cleanup(settings, dry_run=False)
     assert workspace.is_dir(), "incomplete scan must preserve the workspace"
     assert not any(Path(d["path"]).resolve() == workspace.resolve() for d in report.deleted)
+
+
+def test_verify_dir_stat_error_preserves_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed descendant stat() must not age the tree from partial timestamps."""
+    from slack_cache_mcp import housekeeping as hk
+
+    data = tmp_path / "data"
+    settings = load_settings(data_dir=data)
+    settings.orphan_tmp_min_age_hours = 1.0
+    data.mkdir(parents=True)
+    workspace = data / "verify-stat-fail"
+    workspace.mkdir()
+    child = workspace / "locked.bin"
+    child.write_bytes(b"x")
+    _touch_old(child, hours_ago=3)
+    _touch_old(workspace, hours_ago=3)
+
+    real_stat = Path.stat
+
+    def _stat(self: Path, *args: object, **kwargs: object) -> object:
+        # Match by name only — resolve() itself may call stat.
+        if self.name == "locked.bin" and "verify-stat-fail" in self.parts:
+            raise OSError("simulated_stat_fail")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", _stat)
+    assert hk._tree_newest_mtime(workspace) is None
+    assert hk._verify_dir_abandoned(workspace, now=time.time(), min_age_s=3600.0) is False
+
+    report = run_cleanup(settings, dry_run=False)
+    assert workspace.is_dir(), "stat failure must preserve the workspace"
+    assert not any(Path(d["path"]).resolve() == workspace.resolve() for d in report.deleted)
