@@ -42,6 +42,8 @@ pub fn harvest_once(live_root: &Path, device_id: &str, roots: &[PathBuf]) -> Res
         .collect();
     let writer = DeviceWriter::create(live_root, device_id)?;
     let now = now_stamp()?;
+    let base = format!("snap{}", now.replace(['-', ':', '.'], ""));
+    let snapshot_id = writer.reserve_snapshot_id(&base)?;
     let mut seen = 0u64;
     let mut skipped = 0u64;
     let mut versions_new = 0u64;
@@ -137,14 +139,13 @@ pub fn harvest_once(live_root: &Path, device_id: &str, roots: &[PathBuf]) -> Res
                 have_message.insert((message.channel_id.clone(), message.ts.clone()));
             }
             if thread_ts.is_none() {
-                record_root(&writer, &facts, &message, &now)?;
+                record_root(&writer, &facts, &message, &now, &snapshot_id)?;
             }
         }
         let _ = fs::remove_dir_all(&scratch);
     }
-    let base = format!("snap{}", now.replace(['-', ':', '.'], ""));
-    let mut snapshot = Snapshot {
-        snapshot_id: base.clone(),
+    let snapshot = Snapshot {
+        snapshot_id,
         started_at: now.clone(),
         finished_at: now.clone(),
         trigger: "harvest".into(),
@@ -152,16 +153,8 @@ pub fn harvest_once(live_root: &Path, device_id: &str, roots: &[PathBuf]) -> Res
         status: "ok".into(),
         device_id: device_id.into(),
     };
-    let mut n = 0u32;
-    loop {
-        if writer.put_snapshot(&snapshot)? {
-            break;
-        }
-        n += 1;
-        if n > 1000 {
-            return Err(Error::msg("snapshot id collision"));
-        }
-        snapshot.snapshot_id = format!("{base}-{n}");
+    if !writer.put_snapshot(&snapshot)? {
+        return Err(Error::msg("reserved snapshot id was taken"));
     }
     Ok(HarvestReport {
         snapshots: 1,
@@ -202,6 +195,7 @@ fn record_root(
     facts: &[ReplyFact],
     message: &Message,
     now: &str,
+    snapshot_id: &str,
 ) -> Result<()> {
     let Some(rc) = message.reply_count else {
         return Ok(());
@@ -244,7 +238,7 @@ fn record_root(
             device_id: String::new(),
         })?;
     } else {
-        writer.put_observation(&Observation {
+        let obs = Observation {
             channel_id: message.channel_id.clone(),
             thread_ts: message.ts.clone(),
             source: "harvest".into(),
@@ -256,9 +250,12 @@ fn record_root(
             last_seen: now.into(),
             sightings: 1,
             generation_id: None,
-            snapshot_id: None,
+            snapshot_id: Some(snapshot_id.into()),
             device_id: String::new(),
-        })?;
+        };
+        if writer.put_observation(&obs)? {
+            writer.put_link(&obs, snapshot_id)?;
+        }
     }
     Ok(())
 }

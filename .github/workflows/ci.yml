@@ -54,11 +54,13 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
 
-      # windows-latest has the MSVC linker. The msvc target statically links
-      # the CRT, so the uploaded exe runs on a laptop without Visual Studio.
+      # windows-latest has the MSVC linker. crt-static keeps the uploaded exe
+      # off the VC redistributable.
       - name: Release binary
         if: runner.os == 'Windows'
         run: cargo build --release --locked
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
 
       - name: Upload Windows binary
         if: runner.os == 'Windows'

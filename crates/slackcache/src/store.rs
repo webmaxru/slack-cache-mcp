@@ -50,6 +50,24 @@ impl DeviceWriter {
         &self.root
     }
 
+    /// Pick a snapshot filename that does not exist yet. The file is written later.
+    pub fn reserve_snapshot_id(&self, base: &str) -> Result<String> {
+        let dir = self.root.join("snapshot");
+        fs::create_dir_all(&dir)?;
+        for n in 0..1001 {
+            let id = if n == 0 {
+                base.to_string()
+            } else {
+                format!("{base}-{n}")
+            };
+            path_component(&id)?;
+            if !dir.join(format!("{id}.json")).is_file() {
+                return Ok(id);
+            }
+        }
+        Err(Error::msg("snapshot id collision"))
+    }
+
     pub fn write_format(&self) -> Result<()> {
         let path = self.root.join("FORMAT");
         if path.exists() {

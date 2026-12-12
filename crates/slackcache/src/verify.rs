@@ -463,10 +463,10 @@ fn generation_stamps(cat: &Catalog) -> String {
     let mut first = 0usize;
     let mut last = 0usize;
     for g in &cat.generations {
-        let referenced = cat
-            .snapshots
-            .iter()
-            .find(|s| s.snapshot_id == g.first_snapshot_id);
+        let referenced = cat.snapshots.iter().find(|s| {
+            s.snapshot_id == g.first_snapshot_id
+                && (g.device_id.is_empty() || s.device_id.is_empty() || s.device_id == g.device_id)
+        });
         match referenced {
             Some(snapshot) if snapshot.finished_at == g.first_seen => {}
             _ => first += 1,

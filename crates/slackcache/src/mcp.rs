@@ -20,7 +20,21 @@ pub fn serve(live: &Path) -> crate::Result<()> {
         let Some((body, newline)) = read_message(&mut stdin)? else {
             return Ok(());
         };
-        let request: Value = serde_json::from_str(&body)?;
+        let request: Value = match serde_json::from_str(&body) {
+            Ok(value) => value,
+            Err(_) => {
+                write_message(
+                    &mut stdout,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {"code": -32700, "message": "parse error"}
+                    }),
+                    newline,
+                )?;
+                continue;
+            }
+        };
         let id = request.get("id").cloned();
         let method = request.get("method").and_then(Value::as_str).unwrap_or("");
         if method == "notifications/initialized" || method.starts_with("notifications/") {
@@ -68,6 +82,16 @@ fn tools() -> Value {
     ])
 }
 
+fn limit_of(args: &Value, default: usize) -> usize {
+    let raw = args.get("limit");
+    let n = raw.and_then(Value::as_u64).or_else(|| {
+        raw.and_then(Value::as_i64)
+            .filter(|n| *n > 0)
+            .map(|n| n as u64)
+    });
+    n.filter(|n| *n > 0).map(|n| n as usize).unwrap_or(default)
+}
+
 fn call_tool(live: &Path, name: &str, args: &Value) -> crate::Result<String> {
     let cat = Catalog::load(live)?;
     let text = match name {
@@ -77,11 +101,11 @@ fn call_tool(live: &Path, name: &str, args: &Value) -> crate::Result<String> {
         },
         "search_messages" => {
             let q = args.get("query").and_then(Value::as_str).unwrap_or("");
-            serde_json::to_string(&search(&cat, q, 20))?
+            serde_json::to_string(&search(&cat, q, limit_of(args, 20)))?
         }
         "read_channel" => {
             let ch = args.get("channel").and_then(Value::as_str).unwrap_or("");
-            serde_json::to_string(&read_channel(&cat, ch, 50))?
+            serde_json::to_string(&read_channel(&cat, ch, limit_of(args, 50)))?
         }
         "get_message" => serde_json::to_string(&get_message(&cat, args))?,
         "get_context" => serde_json::to_string(&get_context(&cat, args))?,

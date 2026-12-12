@@ -211,9 +211,10 @@ fn parse_offset(raw: &str) -> Result<i64> {
 }
 
 fn stockholm_offset_for_local(civil_as_utc: i64) -> i64 {
-    let cet = civil_as_utc - 3600;
     let cest = civil_as_utc - 7200;
-    if eu_dst(cest) && !eu_dst(cet) {
+    // CEST when the UTC instant for a +2 reading falls inside EU DST.
+    // Midsummer makes both the +1 and +2 candidates fall inside DST.
+    if eu_dst(cest) {
         7200
     } else {
         3600
@@ -329,6 +330,10 @@ mod tests {
         assert_eq!(
             parse_bound("2026-11-01T00:00:00", Some("Europe/Stockholm")).unwrap(),
             epoch
+        );
+        assert_eq!(
+            parse_bound("2026-07-01T12:00:00", Some("Europe/Stockholm")).unwrap(),
+            parse_bound("2026-07-01T10:00:00Z", None).unwrap()
         );
     }
 }

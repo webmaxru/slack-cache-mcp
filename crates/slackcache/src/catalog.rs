@@ -112,11 +112,7 @@ pub fn device_version_digest(live_root: &Path, device_id: &str) -> Result<String
 }
 
 fn dedup(cat: &mut Catalog) {
-    cat.messages = keep(
-        std::mem::take(&mut cat.messages),
-        |m| (m.channel_id.clone(), m.ts.clone()),
-        |new, old| (&new.last_seen, &new.ingested_at) > (&old.last_seen, &old.ingested_at),
-    );
+    cat.messages = merge_messages(std::mem::take(&mut cat.messages));
     cat.versions = keep(
         std::mem::take(&mut cat.versions),
         |v| (v.channel_id.clone(), v.ts.clone(), v.content_sha256.clone()),
@@ -164,7 +160,7 @@ fn dedup(cat: &mut Catalog) {
     );
     cat.snapshots = keep(
         std::mem::take(&mut cat.snapshots),
-        |s| s.snapshot_id.clone(),
+        |s| (s.device_id.clone(), s.snapshot_id.clone()),
         |_, _| false,
     );
     cat.generations = keep(
@@ -192,6 +188,46 @@ fn dedup(cat: &mut Catalog) {
         |_, _| false,
     );
     cat.rejects = dedup_rejects(std::mem::take(&mut cat.rejects));
+}
+
+fn merge_messages(items: Vec<crate::model::Message>) -> Vec<crate::model::Message> {
+    let mut map: BTreeMap<(String, String), crate::model::Message> = BTreeMap::new();
+    for item in items {
+        let key = (item.channel_id.clone(), item.ts.clone());
+        match map.get_mut(&key) {
+            Some(old) => {
+                let first_seen = min_stamp(&old.first_seen, &item.first_seen);
+                let ingested_at = min_stamp(&old.ingested_at, &item.ingested_at);
+                let last_seen = max_stamp(&old.last_seen, &item.last_seen);
+                if (&item.last_seen, &item.ingested_at) > (&old.last_seen, &old.ingested_at) {
+                    *old = item;
+                }
+                old.first_seen = first_seen;
+                old.ingested_at = ingested_at;
+                old.last_seen = last_seen;
+            }
+            None => {
+                map.insert(key, item);
+            }
+        }
+    }
+    map.into_values().collect()
+}
+
+fn min_stamp(a: &str, b: &str) -> String {
+    if a <= b {
+        a.into()
+    } else {
+        b.into()
+    }
+}
+
+fn max_stamp(a: &str, b: &str) -> String {
+    if a >= b {
+        a.into()
+    } else {
+        b.into()
+    }
 }
 
 fn coverage_rank(state: &str) -> i32 {
