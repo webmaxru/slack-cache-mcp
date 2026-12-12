@@ -44,7 +44,8 @@ def test_optional_node_parse_blob(tmp_path: Path) -> None:
     script = Path(__file__).resolve().parents[1] / "docs" / "reference" / "parse_blob.mjs"
     if not script.is_file():
         pytest.skip("parse_blob.mjs missing")
-    # snappyjs may be missing — skip soft-fail
+    # snappyjs may be missing, and a cold Node process on Windows CI can sit
+    # past the timeout. This cross-check is optional either way.
     try:
         proc = subprocess.run(
             [node, str(script), str(blob)],
@@ -55,6 +56,8 @@ def test_optional_node_parse_blob(tmp_path: Path) -> None:
         )
     except OSError:
         pytest.skip("node failed to run")
+    except subprocess.TimeoutExpired:
+        pytest.skip("node parse_blob.mjs timed out after 30s")
     if proc.returncode != 0:
         pytest.skip(f"node decode unavailable: {proc.stderr[:200]}")
     assert "offset" in proc.stdout

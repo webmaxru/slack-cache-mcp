@@ -35,6 +35,41 @@ jobs:
       - name: Pytest
         run: uv run pytest
 
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      # windows-latest has the MSVC linker. crt-static keeps the uploaded exe
+      # off the VC redistributable.
+      - name: Release binary
+        if: runner.os == 'Windows'
+        run: cargo build --release --locked
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+
+      - name: Upload Windows binary
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: slackcache-windows-x86_64
+          path: target/release/slackcache.exe
+          if-no-files-found: error
+
   gitleaks:
     runs-on: ubuntu-latest
     permissions:

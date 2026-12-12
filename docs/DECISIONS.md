@@ -160,19 +160,19 @@ Offline probe of Edge IDB showed reply **bodies** for threads where the desktop 
 - Known state generations still record multi-source sightings (desktop vs Edge provenance).
 - Doctor inventories Session/Local Storage / HTTP cache only on desktop profiles; Edge is Slack-IDB-only.
 
-## 2026-12-09 — Issue #25 schema v11 (Bug report #7)
+## 2026-12-12 — Live folder, no journal (issue #32)
 
-### P1-1(b) reply_count lag = artefact
-Verified on S1: Slack `reply_count` includes `bot_message` and `thread_broadcast`. Lag rows (`rc = captured_le_lr − 1`) and same-rc wrong-`latest_reply` chimeras are deleted in `_migrate_issue25_schema`. The write path rejects lag (`rc < live captured_le_lr`) always, rejects tip-before-all-replies, and rejects under-covered tips only when `coverage_state='complete'`; incomplete capture with `rc > captured_le_lr` is allowed.
+The archive is `live/{device_id}/` on OneDrive. Each laptop writes only its own device directory. There is no `change_log`, sha-alias table, or outbox. A17, A18, and the journal half of A19 pass because those files do not exist. Peer sync is reading the other device tree. A second read does not write it.
 
-### change_log identity
-`payload_sha256` hashes `canonical_payload_identity` (strips `first_seen`/`last_seen`/`snapshot_id`/`state_sha256`/`source` and `raw.__meta__`/`raw.version`; keeps `source_rank` so rank upgrades mint new facts). `message_version` outbox rows emit on new insert and on reply-meta / attachment upgrades; idle unchanged content inserts 0 rows via that identity. A→B→A reply-meta returns uniquify the final hash with `|hlc` when the canonical identity already exists after an intervening fact. Sightings likewise INSERT OR IGNORE. Peer apply skips only when local already dominates incoming mergeable metadata (reply pair, partial flag, rank, reply_users), and registers the peer in `sources`. v11 rehashes existing `change_log.payload_sha256` values to the canonical identity.
+### Countable replies (A01, M3)
+One rule, `is_countable`: a reply that is not an edit artifact and whose `deleted_state` is not `deleted`. `suspected` stays counted. `thread_broadcast`, `bot_message`, and `bot_id` with no subtype stay counted.
 
-### Observation re-stamp
-Covering and adjacent same-signature runs merge re-sights (no fabricated µs). Non-adjacent same-signature stays distinct so A→B→A transitions survive. Edge/historical sources never extend `last_seen` on re-sight. `_ordered_seen_at` dense-rank remains for initial historical harvest only.
+Evidence from the S1 archive, counts only: Spotify `C01E6N220KT 1789129550.030889` is 41 replies with no bot plus 1 `thread_broadcast`. DM `D0CJM8A2S3E 1796999256.683209` is 14 bot messages with no subtype, 3 human, and 3 `bot_message`. No subtype filter matches Slack `reply_count` on both threads. December LEGORA `C09J9G50PSQ 1795866889.189929` is `[4, 4]` only when three `suspected` replies stay in the captured set.
 
-### ingested_at
-v10 backfill used MAX HLC; v11 re-backfills with MIN(local HLC wall, first_seen). Only devices with real Slack profile kinds (`win-store`/`win-direct`/`win-edge`/`mac-*`/`linux*`/`override`/`test`, plus legacy `desktop`/`edge`) contribute HLC walls. `SCHEMA_VERSION=11`.
+A pair with `reply_count` below that count at or before `latest_reply` is a reject file, reason `lag`. It is not a thread observation. `get_thread` lists rejects under `anomalies`.
 
-### Write-path lag / chimera (Copilot R2/R3)
-Lag reject counts `deleted_state='none'` replies only. Migration lag uses live counts; under-cover uses all archived replies through the tip (including deleted). Under-covered / tip-before-all rejects require `coverage_state='complete'`. Strengthened v6 cleanup requires a strictly newer tip (`>`). Rejected reply pairs are withheld from version COALESCE and outbox emit. A→B→A outbox returns keep a salted sha; rehash migration salts instead of deleting returns; peer import preserves provided `payload_sha256`.
+### Pairs, stamps, generations
+Duplicate `(source, reply_count, latest_reply)` rows collapse to the earliest row, and that row keeps its own `last_seen` (A03, A07). A null `reply_count` beside a counted row for the same source and tip is dropped (A04). `reply_users` are sorted and deduped (A05). A live source does not regress to an older pair, and a stale re-stamp is a reject (A06, A07). Historical, derived, floor, and backup rows keep `sightings = 1` and `last_seen = first_seen` (A08, A11). Stamps are `YYYY-MM-DDTHH:MM:SS.mmm000Z` on or after `2026-11-01` (A09). IndexedDB observations without a 32-hex `generation_id` are dropped (A10). Generation `first_seen` and `last_seen` are the referenced snapshot `finished_at` (A20). Field clocks compare as `ms-counter-device` integers (A16).
+
+### Bounds and status (M1, M2, M5)
+Missing replies use anchor-interval-v1 over countable replies. `whats_new` filters on `ingested_at`. `cache_status` reports schema 13, `change_log.rows = 0`, `messages_sum_of_runs = omitted`, and rejection counts. Unclassified is not a residual of lifetime yield counters.
